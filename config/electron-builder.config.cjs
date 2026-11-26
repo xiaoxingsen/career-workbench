@@ -8,7 +8,7 @@
 // here breaks startup at runtime rather than at build time. Keep them in sync.
 
 const { execFileSync } = require('node:child_process');
-const { cpSync, existsSync, readdirSync } = require('node:fs');
+const { cpSync, existsSync, readdirSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 
 /**
@@ -26,13 +26,55 @@ function copyStandaloneNodeModules(resourcesDir, projectDir) {
   if (!existsSync(from)) {
     throw new Error(`Missing traced standalone node_modules at ${from} — run \`next build\` first`);
   }
-  // verbatimSymlinks: pnpm's default isolated layout is relative symlinks into
-  // .pnpm, which keep resolving once the whole tree is copied. Following them
-  // instead would resolve to absolutes and bake this machine's paths into the
-  // shipped app. CI sidesteps the question entirely with node-linker=hoisted —
-  // Windows links these as junctions, which are absolute and would not survive
-  // the copy at all.
-  cpSync(from, to, { recursive: true, verbatimSymlinks: true });
+  // macOS: pnpm's default isolated layout is relative symlinks into .pnpm, which
+  // keep resolving once the whole tree is copied, so copy them verbatim.
+  //
+  // Windows: pnpm links packages with ABSOLUTE junctions into the build machine's
+  // .pnpm store (`node_modules/next -> C:\...\node_modules\.pnpm\next@...`). There
+  // is nothing portable to preserve — a verbatim copy would ship links that only
+  // resolve on the machine that built them and dangle everywhere else. Dereference
+  // instead, so the packaged app carries real files. CI avoids the question with
+  // node-linker=hoisted; a local `dist:win` cannot, because the Next standalone
+  // output re-creates the project's links next to its own trimmed `.pnpm`.
+  //
+  // (Separately: `cpSync` with `verbatimSymlinks: true` aborts the process on some
+  // Node 22 builds — see docs/career/进度与执行计划.md. Dereferencing sidesteps it.)
+  const copyOptions =
+    process.platform === 'win32'
+      ? { recursive: true, dereference: true }
+      : { recursive: true, verbatimSymlinks: true };
+  cpSync(from, to, copyOptions);
+  completeTracedPackages(to, projectDir);
+}
+
+/**
+ * Packages whose CommonJS entry the file tracer leaves behind.
+ *
+ * `next build` traces the packages named in `serverExternalPackages` by following
+ * ESM imports, so a dual-format package ends up copied with only its `lib/esm`
+ * tree. Nothing notices at build time: the packaged server starts, pages render,
+ * and only the first `require()` walks `main` into the absent `lib/cjs`. That is
+ * how PDF export failed in the packaged app with
+ * `Cannot find module '<...>/puppeteer-core/lib/cjs/puppeteer/puppeteer-core.js'`,
+ * then `@puppeteer/browsers` one launch later. Copying these packages from the
+ * repository's own install restores both formats.
+ *
+ * Keep this list tight — `next` alone would add 127 MB — and re-run
+ * `node data/m1/complete-externals.mjs` against a fresh package if a new
+ * runtime dependency starts failing this way.
+ */
+const COMPLETE_PACKAGES = ['puppeteer-core', '@puppeteer/browsers'];
+
+function completeTracedPackages(nodeModulesDir, projectDir) {
+  for (const name of COMPLETE_PACKAGES) {
+    const source = join(projectDir, 'node_modules', name);
+    const target = join(nodeModulesDir, name);
+    if (!existsSync(source)) {
+      throw new Error(`Missing ${name} in ${join(projectDir, 'node_modules')} — run \`pnpm install\` first`);
+    }
+    rmSync(target, { recursive: true, force: true });
+    cpSync(source, target, { recursive: true, dereference: true });
+  }
 }
 
 // electron-builder hands afterPack an `Arch` enum member, not a string.
@@ -168,8 +210,8 @@ module.exports = {
     }
   },
 
-  appId: 'com.jadeai.desktop',
-  productName: 'JadeAI',
+  appId: 'com.careerworkbench.desktop',
+  productName: 'CareerWorkbench',
   directories: {
     buildResources: 'resources/build',
     output: 'release',
@@ -245,7 +287,7 @@ module.exports = {
   },
 
   dmg: {
-    artifactName: 'JadeAI-${version}-mac-${arch}.${ext}',
+    artifactName: 'CareerWorkbench-${version}-mac-${arch}.${ext}',
   },
 
   win: {
@@ -262,7 +304,7 @@ module.exports = {
     oneClick: false,
     perMachine: false,
     allowToChangeInstallationDirectory: true,
-    shortcutName: 'JadeAI',
-    artifactName: 'JadeAI-${version}-win-${arch}-setup.${ext}',
+    shortcutName: '岗位简历工作台',
+    artifactName: 'CareerWorkbench-${version}-win-${arch}-setup.${ext}',
   },
 };

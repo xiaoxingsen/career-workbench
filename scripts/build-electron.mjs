@@ -25,10 +25,10 @@ import * as esbuild from 'esbuild';
 const require = createRequire(import.meta.url);
 const electronPath = require('electron');
 
-const APP_NAME = 'JadeAI';
+const APP_NAME = 'CareerWorkbench';
 // Dev-only identity. Kept distinct from Electron's own so LaunchServices does not
 // serve the name it cached for `com.github.Electron`.
-const DEV_BUNDLE_ID = 'com.jadeai.desktop.dev';
+const DEV_BUNDLE_ID = 'com.careerworkbench.desktop.dev';
 
 /**
  * Stage a renamed copy of Electron.app so the dev app is called JadeAI.
