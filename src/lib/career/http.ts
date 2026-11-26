@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { resolveUser, getUserIdFromRequest } from '@/lib/auth/helpers';
 import type { ImportInput } from './service';
+import { TransferError } from './transfer';
 
 /** The one local user in desktop mode, resolved the same way every other route does. */
 export async function requireUser(request: NextRequest): Promise<string | null> {
@@ -18,6 +19,18 @@ export function failure(error: unknown) {
   }
   const message = error instanceof Error ? error.message : String(error);
   return NextResponse.json({ error: message || '操作失败' }, { status: 400 });
+}
+
+/**
+ * Answers for the master exchange: a refused file needs its list of problems and
+ * a non-empty target needs the counts the user is about to replace, neither of
+ * which `failure` carries.
+ */
+export function transferFailure(error: unknown) {
+  if (error instanceof TransferError) {
+    return NextResponse.json({ error: error.message, code: error.code, problems: error.problems, existing: error.existing }, { status: error.status });
+  }
+  return failure(error);
 }
 
 /** The client sends either a file with its last-modified time, or text, or a JadeAI résumé JSON. */

@@ -8,7 +8,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Notice } from './notice';
 import { CONFLICT_TYPE, Sources, StatusBadge } from './sources';
 import { EDITED_NOTE } from '@/lib/career/types';
-import { formatTime, post, put, request } from '@/lib/career/client';
+import { downloadMasterBackup, formatTime, post, put, request } from '@/lib/career/client';
 import type { Conflict, Fact } from '@/lib/career/types';
 
 /**
@@ -57,6 +57,8 @@ export function MasterPage() {
   const [edit, setEdit] = useState<{ id: string; text: string } | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  /** The backup file picker: same page, separate input, because the two imports mean different things. */
+  const restoreInput = useRef<HTMLInputElement>(null);
   const [pasted, setPasted] = useState('');
   const [queue, setQueue] = useState<ImportItem[]>([]);
   const [adopt, setAdopt] = useState(true);
@@ -173,6 +175,49 @@ export function MasterPage() {
     }
   };
 
+  const exportBackup = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const name = await downloadMasterBackup();
+      setMessage(`已导出 ${name}。请把它存到本机之外（网盘、U 盘或另一台机器），重装后再导入。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '导出失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const restoreBackup = async (file: File) => {
+    setBusy(true);
+    setError('');
+    try {
+      const payload = JSON.parse(await file.text());
+      const send = (replace: boolean) => post<{ message: string }>('/api/career/master/restore', { exchange: payload, replace });
+      let result: { message: string };
+      try {
+        result = await send(false);
+      } catch (err) {
+        const typed = err as Error & { status?: number };
+        if (typed.status !== 409) throw err;
+        const local = master ? `\n这台机器上现在是第 ${master.revision} 次修订、${master.facts.length} 段。` : '';
+        const confirmed = window.confirm(`${typed.message}${local}\n\n恢复会用备份替换现有母简历，且无法撤销。确定继续吗？`);
+        if (!confirmed) {
+          setMessage('已取消恢复，现有母简历没有改动。');
+          return;
+        }
+        result = await send(true);
+      }
+      setMessage(result.message);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '恢复失败，母简历没有改动');
+    } finally {
+      setBusy(false);
+      if (restoreInput.current) restoreInput.current.value = '';
+    }
+  };
+
   const visible = useMemo(() => (master?.facts ?? []).filter((fact) => !fact.archived), [master]);
   const hidden = useMemo(() => (master?.facts ?? []).filter((fact) => fact.archived), [master]);
   const openConflicts = master?.conflicts.filter((conflict) => !conflict.chosenFactId) ?? [];
@@ -208,6 +253,32 @@ export function MasterPage() {
           <p className="mt-1 text-sm text-zinc-500">支持 .docx、文字版 .pdf、.md/.txt；也可以直接粘贴文字。</p>
         </div>
       )}
+
+      <section className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
+        <h2 className="mb-1 text-sm font-semibold text-zinc-800 dark:text-zinc-200">备份与恢复</h2>
+        <p className="mb-3 text-sm text-zinc-500">
+          母简历只存在这台机器上，重装或换机前先导出这份备份。恢复时把文件选回来，历史修订、每段出处和你的核准一并回来；模型密钥、岗位稿、已定稿的投递件不在备份里。
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => void exportBackup()} disabled={busy || !master}>
+            导出母稿备份
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => restoreInput.current?.click()} disabled={busy}>
+            恢复母稿备份
+          </Button>
+          <input
+            ref={restoreInput}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) void restoreBackup(file);
+            }}
+          />
+          <span className="text-xs text-zinc-500">.json 文件，恢复时整份替换现有母简历</span>
+        </div>
+      </section>
 
       <section className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
         <h2 className="mb-3 text-sm font-semibold text-zinc-800 dark:text-zinc-200">导入旧材料或补充内容</h2>

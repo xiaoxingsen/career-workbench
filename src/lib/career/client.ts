@@ -69,6 +69,27 @@ export async function downloadFinal(finalId: string, format: 'docx' | 'pdf'): Pr
   return name;
 }
 
+/** Saves the whole master history as one file, so it can come back after a reinstall. */
+export async function downloadMasterBackup(): Promise<string> {
+  const res = await fetch('/api/career/master/export', { headers: localHeaders() });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || '导出失败');
+  }
+  const disposition = res.headers.get('content-disposition') ?? '';
+  const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1] ?? /filename="?([^";]+)"?/.exec(disposition)?.[1];
+  const name = encoded ? decodeURIComponent(encoded) : '母简历备份.json';
+  const url = URL.createObjectURL(await res.blob());
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = name;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  return name;
+}
+
 export const formatTime = (value: string | Date) => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { hour12: false });
