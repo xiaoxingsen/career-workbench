@@ -8,7 +8,7 @@
 import { copyFileSync, mkdirSync, statSync } from 'node:fs';
 
 const base = process.argv[2] ?? 'http://127.0.0.1:30570';
-const OUT = 'C:/Users/14011/Documents/岗位简历工作台/预览_待核准';
+const OUT = 'C:/Users/14011/Desktop/岗位简历工作台/交付/预览_待核准';
 const TAGS = { Udesk: '岗位A_Udesk_产品经理', 新时达: '岗位B_新时达具身智能_产品经理' };
 
 const tag = (job) => {

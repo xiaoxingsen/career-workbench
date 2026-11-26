@@ -52,3 +52,5 @@ release-next/
 # Playwright CLI 的会话产物（页面快照与截图）
 .playwright-cli/
 .vscode
+# 交付物（导出的简历稿等）：留在项目内便于查看，但二进制不入库
+交付/
