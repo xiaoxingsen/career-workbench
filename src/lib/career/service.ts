@@ -23,6 +23,7 @@ import { suggestRewrites } from './model';
 import { canonicalSection, parseEntryMeta } from './structure';
 import { detectDelivery, extractNumbers, stableFactId } from './text';
 import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type Job, type Overrides, type Pick, type Requirement } from './types';
+import type { InterviewerConfig } from '@/types/interview';
 
 /**
  * Everything the career pages do, in one place. Routes only parse the request
@@ -800,7 +801,7 @@ export async function getFinalFile(userId: string, finalId: string, format: 'doc
 export async function startInterview(
   userId: string,
   finalId: string,
-  interviewers: { type: string; name?: string }[],
+  interviewers: InterviewerConfig[],
 ): Promise<{ sessionId: string }> {
   await dbReady;
   const final = await getFinal(userId, finalId);

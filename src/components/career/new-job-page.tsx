@@ -83,14 +83,17 @@ export function NewJobPage() {
 
   const generate = async () => {
     if (!job) return;
+    if (busy === 'generate') return;
     if (useModel && !window.confirm('将把这批段落和招聘要求发送给你配置的模型，请它提出改写建议；每句建议都会与原文核对，数字、时间、否定词或交付状态不同的一律不采用。公司名称、岗位名称也会一并发送。继续吗？')) return;
     setBusy('generate');
     setError('');
     setNotice('');
     setResult(null);
     try {
+      // `/drafts` is the route that creates a version; `/generate` never existed,
+      // so this button 404'd in every build up to 714b19e.
       const made = await post<GenerateResult>(
-        `/api/career/jobs/${job.id}/generate`,
+        `/api/career/jobs/${job.id}/drafts`,
         { pages, allowModel: useModel, allowProvisional },
         useModel ? modelHeaders() : undefined,
       );

@@ -24,10 +24,19 @@ const SECTION_TITLES: Record<string, string> = {
   项目经历: '项目经历',
 };
 
+/** A heading or line that says the entry was an internship, not a job. */
+const INTERNSHIP = /实习|Intern(?:ship)?\b/i;
+
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 
-function fieldValue(facts: Fact[], label: string): string {
-  const fact = facts.find((item) => item.section === '基本信息' && item.group === label && item.kind === 'field');
+function fieldValue(facts: Fact[], label: string, preferred: Fact[] = []): string {
+  // The line under the name is printed from the value this draft actually
+  // selected, so a paragraph the tailor left out (an old email, say) cannot
+  // reappear in the header. Falls back to the whole master only when the draft
+  // picked no such field at all.
+  const match = (list: Fact[]) =>
+    list.find((item) => item.section === '基本信息' && item.group === label && item.kind === 'field');
+  const fact = match(preferred) ?? match(facts);
   if (!fact) return '';
   return fact.text.replace(/^[^：:]+[：:]\s*/, '').trim();
 }
@@ -78,6 +87,10 @@ const squash = (text: string) => text.replace(/\s+/g, ' ').trim();
 export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): ResumeSection[] {
   const picked = picks.filter((pick) => facts.some((fact) => fact.id === pick.factId));
   const factOf = new Map(facts.map((fact) => [fact.id, fact]));
+  // What this draft chose, in pick order — the header reads from here first.
+  const pickedFacts = picked
+    .map((pick) => factOf.get(pick.factId))
+    .filter((fact): fact is Fact => Boolean(fact));
   const sections: ResumeSection[] = [];
 
   sections.push({
@@ -86,11 +99,11 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
     visible: true,
     content: {
       // The line under the name is the job applied for, never a past title.
-      fullName: fieldValue(facts, '姓名'),
+      fullName: fieldValue(facts, '姓名', pickedFacts),
       jobTitle: jobTitle,
-      email: fieldValue(facts, '邮箱'),
-      phone: fieldValue(facts, '电话'),
-      location: fieldValue(facts, '住址'),
+      email: fieldValue(facts, '邮箱', pickedFacts),
+      phone: fieldValue(facts, '电话', pickedFacts),
+      location: fieldValue(facts, '住址', pickedFacts),
     },
   });
 
@@ -122,6 +135,7 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
   for (const [section, type] of itemSections) {
     const groups = [...new Set(facts.filter((fact) => fact.section === section).map((fact) => fact.group))];
     const items: Record<string, unknown>[] = [];
+    const internItems: Record<string, unknown>[] = [];
     for (const group of groups) {
       const members = facts.filter((fact) => fact.group === group);
       const titlePicks = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'header');
@@ -152,11 +166,25 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
         // separator and no parseable org; printing the same line as both would
         // repeat it. The heading is kept once, as the position.
         const company = parts.org && parts.org !== position ? parts.org : '';
-        items.push({ ...common, company, position, location: '' });
+        // Files often list an internship under the "工作经历" heading. Printing
+        // it as a full-time job overstates it, so it moves to 实习经历 and says
+        // so on the line (the review asked for exactly this). Only 工作经历 is
+        // split — anything already under 实习经历 is known to be one.
+        const intern = section === '工作经历' && INTERNSHIP.test(
+          [title?.text ?? '', parts.role, parts.name, ...bullets.map((pick) => pick.text)].join(' '),
+        );
+        const entry = {
+          ...common,
+          company,
+          position: intern && !INTERNSHIP.test(position) ? `${position}（实习）` : position,
+          location: '',
+        };
+        (intern ? internItems : items).push(entry);
       } else {
         items.push({ ...common, name: parts.name, url: '' });
       }
     }
+    if (internItems.length > 0) sections.push({ type, title: SECTION_TITLES['实习经历'], visible: true, content: { items: internItems } });
     if (items.length > 0) sections.push({ type, title: SECTION_TITLES[section] ?? SECTION_TITLES[type], visible: true, content: { items } });
   }
 
