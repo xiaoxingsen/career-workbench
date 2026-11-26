@@ -8,8 +8,36 @@
 // here breaks startup at runtime rather than at build time. Keep them in sync.
 
 const { execFileSync } = require('node:child_process');
-const { cpSync, existsSync, readdirSync, rmSync } = require('node:fs');
-const { join } = require('node:path');
+const { cpSync, existsSync, readdirSync, rmSync, statSync } = require('node:fs');
+const { join, relative, sep } = require('node:path');
+
+/**
+ * Files that must never ride inside an installer.
+ *
+ * The standalone output is a copy of the project tree, so anything the app
+ * WRITES while it runs can be picked up by the next build: a local SQLite
+ * database, the Word/PDF drafts it exported, a nested packaging output. An
+ * independent review found exactly that on 2026-11-26 — the 714b19e installer
+ * shipped four of the author's real resumes (12 DOCX and 12 PDF paths, half of
+ * them duplicated inside a nested win-unpacked tree).
+ *
+ * Two independent layers enforce this, because a filter is easy to lose:
+ *   - EXTRA_RESOURCES_FILTER drops the paths while copying;
+ *   - assertNoPrivatePayload() re-scans the packaged tree afterwards and fails
+ *     the build if anything slipped through (a new extraResources entry, a
+ *     changed Next output layout, a hand-run `cp`).
+ */
+const FORBIDDEN_DIRS = ['data', 'release', 'release-next', 'release-old', 'win-unpacked', '交付'];
+const FORBIDDEN_EXTENSIONS = ['.db', '.db-wal', '.db-shm', '.docx', '.doc', '.pdf'];
+
+/** electron-builder filter strings for the standalone copy. */
+const EXTRA_RESOURCES_FILTER = [
+  '**/*',
+  ...FORBIDDEN_DIRS.map((dir) => `!${dir}`).concat(
+    FORBIDDEN_DIRS.map((dir) => `!${dir}/**/*`),
+  ),
+  ...FORBIDDEN_EXTENSIONS.map((ext) => `!**/*${ext}`),
+];
 
 /**
  * Copy the standalone server's node_modules into the packaged Resources tree.
@@ -190,6 +218,52 @@ function adhocSignMacApp(appPath) {
   execFileSync('codesign', ['--verify', '--deep', '--strict', appPath], { stdio: 'inherit' });
 }
 
+/**
+ * Fail the build if the packaged resources carry anything personal.
+ *
+ * Runs on the RESULT rather than on the intent, so it holds even when the copy
+ * path changes. The check is deliberately about path shape, not file contents:
+ * a `data/career-exports/*.docx` is wrong no matter what it contains, and a
+ * filename scan stays cheap on a 800 MB tree.
+ */
+function assertNoPrivatePayload(resourcesDir) {
+  const hits = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      const rel = relative(resourcesDir, full).split(sep).join('/');
+      if (entry.isDirectory()) {
+        if (FORBIDDEN_DIRS.includes(entry.name)) {
+          hits.push(`${rel}/ (directory)`);
+          continue;
+        }
+        walk(full);
+        continue;
+      }
+      const lower = entry.name.toLowerCase();
+      if (FORBIDDEN_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+        hits.push(`${rel} (${statSync(full).size} bytes)`);
+      }
+    }
+  };
+  walk(resourcesDir);
+
+  if (hits.length > 0) {
+    throw new Error(
+      `Packaged app carries ${hits.length} private/build artefact(s) — a personal ` +
+        `resume or database would ship to users. Fix the source of the copy, do not ` +
+        `just delete the file:\n  ${hits.slice(0, 20).join('\n  ')}` +
+        (hits.length > 20 ? `\n  …and ${hits.length - 20} more` : ''),
+    );
+  }
+}
+
 /** @type {import('electron-builder').Configuration} */
 module.exports = {
   afterPack: async (context) => {
@@ -201,6 +275,7 @@ module.exports = {
 
     copyStandaloneNodeModules(resourcesDir, context.packager.projectDir);
     verifyPackagedLayout(resourcesDir, context.electronPlatformName, context.arch);
+    assertNoPrivatePayload(resourcesDir);
     console.log(`  • packaged layout verified (${prebuildTriple(context.electronPlatformName, context.arch)})`);
 
     // Last, so the signature seals everything copied above.
@@ -247,7 +322,12 @@ module.exports = {
   extraResources: [
     // The Next standalone server, forked by the main process in production.
     // node_modules is copied separately in afterPack — extraResources drops it.
-    { from: '.next/standalone', to: 'standalone' },
+    //
+    // Filtered rather than copied wholesale: the standalone tree mirrors the
+    // project root, so a `data/` directory holding the author's own export
+    // drafts (or a nested `release/`) would otherwise be sealed into the
+    // installer. assertNoPrivatePayload() re-checks the result.
+    { from: '.next/standalone', to: 'standalone', filter: EXTRA_RESOURCES_FILTER },
     // Next requires these two beside the standalone server; it does not copy
     // them itself (documented Next behaviour, not an oversight here).
     { from: '.next/static', to: 'standalone/.next/static' },
