@@ -91,7 +91,26 @@ function copyStandaloneNodeModules(resourcesDir, projectDir) {
  * `node data/m1/complete-externals.mjs` against a fresh package if a new
  * runtime dependency starts failing this way.
  */
-const COMPLETE_PACKAGES = ['puppeteer-core', '@puppeteer/browsers'];
+/**
+ * Packages Next traces only partially and the app cannot start without.
+ *
+ * `puppeteer-core` / `@puppeteer/browsers` are dual-format: Next traces the ESM
+ * entry only, while the packaged server `require()`s the CJS one, so the whole
+ * package is copied instead of the traced subset.
+ *
+ * `semver` is the same failure one level down: `@puppeteer/browsers/lib/esm/
+ * browser-data/chrome.js` imports it, Next traced only `classes/`, `functions/`
+ * and `internal/`, and `semver/package.json` points at the missing `index.js`.
+ * The 2026-11-26 independent review hit exactly that: every request touching the
+ * career service — plain text import included — answered 500 with
+ * "Cannot find package …/node_modules/semver/index.js", so the shipped app could
+ * not import a single résumé. A file list cannot catch this class of bug: the
+ * directory and package.json were both present and correct.
+ *
+ * Adding a name here is a last resort — prefer fixing the trace. Never add
+ * `next` (127 MB) or anything the app does not import at runtime.
+ */
+const COMPLETE_PACKAGES = ['puppeteer-core', '@puppeteer/browsers', 'semver'];
 
 function completeTracedPackages(nodeModulesDir, projectDir) {
   for (const name of COMPLETE_PACKAGES) {
@@ -264,6 +283,44 @@ function assertNoPrivatePayload(resourcesDir) {
   }
 }
 
+/**
+ * Import what the server imports, with the packaged runtime, before we ship.
+ *
+ * The 2026-11-26 review found the installer could be built, signed, installed and
+ * launched while `await import('puppeteer-core')` inside it failed: the packaged
+ * Next server pulls puppeteer through the career service, so a missing transitive
+ * dependency turned every such request into a 500. Presence checks passed; only
+ * actually importing caught it. So this runs the packaged executable as Node
+ * (`ELECTRON_RUN_AS_NODE`) with the packaged `node_modules` and fails the build if
+ * any entry the server needs is unresolvable.
+ */
+const RUNTIME_PROBES = ["await import('puppeteer-core')", "await import('@puppeteer/browsers')", "await import('semver')", "await import('better-sqlite3')"];
+
+function assertRuntimeModules(resourcesDir, context) {
+  const standaloneDir = join(resourcesDir, 'standalone');
+  const productName = context.packager.appInfo.productFilename;
+  const exeName = context.electronPlatformName === 'darwin' ? productName : `${productName}.exe`;
+  const exe = context.electronPlatformName === 'darwin'
+    ? join(context.appOutDir, `${productName}.app`, 'Contents', 'MacOS', productName)
+    : join(context.appOutDir, exeName);
+  const script = `${RUNTIME_PROBES.join('; ')}\nconsole.log('runtime probes ok')`;
+  try {
+    execFileSync(exe, ['--input-type=module', '-e', script], {
+      cwd: standaloneDir,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+  } catch (error) {
+    const detail = [error?.stderr, error?.stdout, error?.message].filter(Boolean).join('\n').trim();
+    throw new Error(
+      `Packaged runtime cannot import its own dependencies (${exeName} as Node):\n${detail}\n` +
+        'A file list cannot prove this — fix the traced copy (see COMPLETE_PACKAGES) and rebuild.',
+    );
+  }
+  console.log(`  • runtime imports verified (${RUNTIME_PROBES.length} entry points)`);
+}
+
 /** @type {import('electron-builder').Configuration} */
 module.exports = {
   afterPack: async (context) => {
@@ -276,6 +333,7 @@ module.exports = {
     copyStandaloneNodeModules(resourcesDir, context.packager.projectDir);
     verifyPackagedLayout(resourcesDir, context.electronPlatformName, context.arch);
     assertNoPrivatePayload(resourcesDir);
+    assertRuntimeModules(resourcesDir, context);
     console.log(`  • packaged layout verified (${prebuildTriple(context.electronPlatformName, context.arch)})`);
 
     // Last, so the signature seals everything copied above.
