@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireUser, unauthorized, failure } from '@/lib/career/http';
+import { normalizeInterviewerConfig } from '@/lib/interview/interviewers';
 import * as service from '@/lib/career/service';
 
 /** Starts mock practice from a final; the interviewer reads the résumé as it was sent. */
@@ -9,7 +10,13 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!userId) return unauthorized();
     const { id } = await params;
     const body = await request.json();
-    const interviewers = Array.isArray(body.interviewers) ? body.interviewers : [];
+    const locale = body.locale === 'en' ? 'en' : 'zh';
+    // Full configs are passed through; partial ones (the two-field shape the
+    // draft editor used to send) are completed from the preset instead of being
+    // stored incomplete and blowing up the first chat call.
+    const interviewers = (Array.isArray(body.interviewers) ? body.interviewers : [])
+      .map((raw: unknown) => normalizeInterviewerConfig(raw, locale))
+      .filter((config: ReturnType<typeof normalizeInterviewerConfig>) => config !== null);
     return NextResponse.json(await service.startInterview(userId, id, interviewers), { status: 201 });
   } catch (error) {
     return failure(error);

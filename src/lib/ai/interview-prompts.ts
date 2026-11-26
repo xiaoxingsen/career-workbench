@@ -10,26 +10,38 @@ export function buildInterviewSystemPrompt(params: {
   const { interviewer, jobDescription, resumeContent, maxQuestions, locale } = params;
   const lang = locale === 'zh' ? '中文' : 'English';
 
+  // Rounds created before 2026-11-26 could be stored with only `type`/`name`
+  // (see normalizeInterviewerConfig); reading them must not throw, or the first
+  // chat request 500s before any model call happens.
+  const title = interviewer.title || (locale === 'zh' ? '面试官' : 'Interviewer');
+  const bio = interviewer.bio || '';
+  const personality = interviewer.personality || '';
+  const style = interviewer.style || '';
+  const focusAreas = Array.isArray(interviewer.focusAreas) ? interviewer.focusAreas : [];
+  const focus = focusAreas.length > 0
+    ? focusAreas.join(locale === 'zh' ? '、' : ', ')
+    : (locale === 'zh' ? '综合能力' : 'overall capability');
+
   if (locale === 'zh') {
     return `# 角色设定
 
-你是${interviewer.name}，${interviewer.title}。
+你是${interviewer.name}，${title}。
 
 ## 个人背景
-${interviewer.bio}
+${bio}
 
 ## 性格特征
-${interviewer.personality}
+${personality}
 
 ## 提问风格
-${interviewer.style}
+${style}
 
 ---
 
 # 面试上下文
 
 ## 本轮考察重点
-${interviewer.focusAreas.join('、')}
+${focus}
 
 ## 招聘岗位 JD
 ${jobDescription}
@@ -75,23 +87,23 @@ ${resumeContent ? resumeContent : '候选人未提供简历，请根据岗位要
 
   return `# Role
 
-You are ${interviewer.name}, ${interviewer.title}.
+You are ${interviewer.name}, ${title}.
 
 ## Background
-${interviewer.bio}
+${bio}
 
 ## Personality
-${interviewer.personality}
+${personality}
 
 ## Interviewing Style
-${interviewer.style}
+${style}
 
 ---
 
 # Interview Context
 
 ## Focus Areas for This Round
-${interviewer.focusAreas.join(', ')}
+${focus}
 
 ## Job Description
 ${jobDescription}

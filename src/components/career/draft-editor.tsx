@@ -386,7 +386,10 @@ export function InterviewStarter({ finalId }: { finalId: string }) {
     setBusy(true);
     setError('');
     try {
-      const interviewers = selected.map((item) => ({ type: item.type, name: item.name }));
+      // Send the configs as the presets define them. Dropping title/style/focusAreas
+      // here is what made the first chat call fail on 714b19e: the round was stored
+      // half-empty and the prompt builder threw before any model call.
+      const interviewers: InterviewerConfig[] = selected;
       const { sessionId } = await post<{ sessionId: string }>(`/api/career/finals/${finalId}/interview`, { interviewers });
       router.push(`/interview/${sessionId}`);
     } catch (err) {

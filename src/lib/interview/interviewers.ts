@@ -162,6 +162,59 @@ export function getPresetInterviewer(type: string, locale: 'zh' | 'en'): Intervi
   return presets[type]?.[locale] ?? null;
 }
 
+/**
+ * Turn whatever the client sent into a complete interviewer config.
+ *
+ * Practice started from a finalized résumé used to send only `{ type, name }`.
+ * The server stored that verbatim, and the first chat request then died on
+ * `interviewer.focusAreas.join('、')` — a 500 with no model call behind it
+ * (found by an independent review of 714b19e). Anything already persisted that
+ * way, and any older two-field preset, is filled in from the preset for that
+ * type instead of being trusted as-is.
+ */
+export function normalizeInterviewerConfig(
+  raw: unknown,
+  locale: 'zh' | 'en' = 'zh',
+): InterviewerConfig | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const input = raw as Partial<InterviewerConfig>;
+  const type = typeof input.type === 'string' ? input.type.trim() : '';
+  if (!type) return null;
+
+  // Unknown types still get a usable interviewer: a round named after whatever
+  // the caller asked for beats dropping the request.
+  const preset: InterviewerConfig = getPresetInterviewer(type, locale) ??
+    getPresetInterviewer(type, locale === 'zh' ? 'en' : 'zh') ?? {
+      type,
+      name: type,
+      title: locale === 'zh' ? '面试官' : 'Interviewer',
+      avatar: type,
+      bio: '',
+      style: '',
+      focusAreas: [],
+      systemPrompt: '',
+      personality: '',
+    };
+
+  const text = (value: unknown, fallback: string) =>
+    typeof value === 'string' && value.trim() !== '' ? value : fallback;
+  const focusAreas = Array.isArray(input.focusAreas)
+    ? input.focusAreas.filter((area): area is string => typeof area === 'string' && area.trim() !== '')
+    : [];
+
+  return {
+    type,
+    name: text(input.name, preset.name),
+    title: text(input.title, preset.title),
+    avatar: text(input.avatar, preset.avatar),
+    bio: text(input.bio, preset.bio),
+    style: text(input.style, preset.style),
+    focusAreas: focusAreas.length > 0 ? focusAreas : preset.focusAreas,
+    systemPrompt: typeof input.systemPrompt === 'string' ? input.systemPrompt : preset.systemPrompt,
+    personality: text(input.personality, preset.personality),
+  };
+}
+
 export const INTERVIEWER_COLORS: Record<string, string> = {
   hr: 'bg-pink-50 border-pink-200 dark:bg-pink-950 dark:border-pink-800',
   technical: 'bg-blue-50 border-blue-200 dark:bg-blue-950 dark:border-blue-800',
