@@ -114,3 +114,10 @@ export {
   recruitCandidates,
   recruitEvaluations,
 } from './schema-recruit';
+
+export {
+  careerMasterRevisions,
+  careerJobs,
+  careerDrafts,
+  careerFinals,
+} from './schema-career';

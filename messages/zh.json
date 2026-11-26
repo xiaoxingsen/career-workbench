@@ -1,6 +1,10 @@
 {
+  "career": {
+    "nav": "岗位简历"
+  },
+
   "common": {
-    "appName": "JadeAI",
+    "appName": "岗位简历工作台",
     "save": "保存",
     "cancel": "取消",
     "delete": "删除",

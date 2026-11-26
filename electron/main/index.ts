@@ -1,4 +1,10 @@
 import { join } from 'node:path';
+import {
+  APP_DISPLAY_NAME,
+  APP_ID,
+  APP_PRODUCT_NAME,
+  RELEASE_REPOSITORY,
+} from './app-identity';
 import { app, BrowserWindow, ipcMain, nativeImage, shell } from 'electron';
 import {
   getAppRoot,
@@ -15,7 +21,11 @@ import { fetchDesktopReleases, selectAvailableUpdate } from './update-check';
 
 // Must run before any path is resolved: app.setName() changes how
 // app.getPath('userData') resolves, and data-path.ts captures that value once.
-app.setName('JadeAI');
+app.setName(APP_PRODUCT_NAME);
+// Windows groups running windows and shortcuts by this id. Left unset it would
+// fall back to the executable's default, which a shortcut created by the
+// upstream installer could share.
+app.setAppUserModelId(APP_ID);
 
 const isDevelopment = !app.isPackaged;
 const serverMode: ServerMode = isDevelopment ? 'development' : 'production';
@@ -41,7 +51,7 @@ function createWindow(): BrowserWindow {
     minWidth: 940,
     minHeight: 600,
     show: false,
-    title: 'JadeAI',
+    title: APP_DISPLAY_NAME,
     // Window/taskbar icon. On macOS the dock icon comes from the bundle instead,
     // which in development is Electron's own — app.dock.setIcon() below fixes that.
     icon: resolveResourceFile('build', 'icon.png'),
@@ -173,9 +183,6 @@ async function bootServerInto(window: BrowserWindow): Promise<void> {
   }
 }
 
-/** Where releases are published. The `ds-v*` filtering lives in update-check. */
-const RELEASE_REPOSITORY = 'LingyiChen-AI/JadeAI';
-
 /**
  * Tell the user about a newer release, if there is one.
  *
@@ -187,7 +194,8 @@ const RELEASE_REPOSITORY = 'LingyiChen-AI/JadeAI';
  * network must launch exactly as fast as one with it.
  */
 async function checkForUpdates(window: BrowserWindow): Promise<void> {
-  if (!settings.get().updateCheckEnabled) return;
+  // null in app-identity.ts: this fork never installs from the upstream feed.
+  if (RELEASE_REPOSITORY === null || !settings.get().updateCheckEnabled) return;
 
   const releases = await fetchDesktopReleases({ fetch, repository: RELEASE_REPOSITORY });
   const update = selectAvailableUpdate(

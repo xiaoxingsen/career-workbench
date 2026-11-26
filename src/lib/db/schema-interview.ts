@@ -6,6 +6,9 @@ export const interviewSessions = sqliteTable('interview_sessions', {
   id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
   userId: text('user_id').notNull().references(() => users.id),
   resumeId: text('resume_id').references(() => resumes.id),
+  // Set when practice was started from a career final: the résumé as sent.
+  careerFinalId: text('career_final_id'),
+  resumeSnapshot: text('resume_snapshot', { mode: 'json' }),
   jobDescription: text('job_description').notNull(),
   jobTitle: text('job_title').notNull().default(''),
   selectedInterviewers: text('selected_interviewers', { mode: 'json' }).notNull().default('[]'),

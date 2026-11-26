@@ -4,10 +4,10 @@ import './globals.css';
 
 const inter = Inter({ subsets: ['latin'], variable: '--font-inter' });
 
-const appName = process.env.APP_NAME || 'JadeAI';
+const appName = process.env.APP_NAME || '岗位简历工作台';
 
 export const metadata: Metadata = {
-  title: `${appName} - AI Resume Builder`,
+  title: `${appName} - 个人岗位简历工具`,
   description: 'AI-powered intelligent resume builder with drag-and-drop editor',
   icons: {
     icon: '/favicon.svg',

@@ -1,6 +1,5 @@
 'use client';
 
-import Image from 'next/image';
 import { Settings, Menu } from 'lucide-react';
 import { LocaleSwitcher } from './locale-switcher';
 import { UserMenu } from './user-menu';
@@ -12,6 +11,7 @@ import { useTranslations } from 'next-intl';
 import { cn } from '@/lib/utils';
 
 const NAV_ITEMS: { href: string; i18nKey: string; match: string; tourId?: string }[] = [
+  { href: '/career/master', i18nKey: 'career.nav', match: '/career' },
   { href: '/dashboard', i18nKey: 'dashboard.nav', match: '/dashboard' },
   { href: '/templates', i18nKey: 'templates.nav', match: '/templates', tourId: 'dash-templates' },
   { href: '/interview', i18nKey: 'interview.nav', match: '/interview' },
@@ -27,8 +27,8 @@ export function Header() {
     <header className="sticky top-0 z-50 w-full border-b bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/60 dark:bg-background/95 dark:supports-[backdrop-filter]:bg-background/60">
       <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4">
         <div className="flex items-center gap-6">
-          <Link href="/dashboard" className="flex items-center gap-1">
-            <Image src="/logo.svg" alt="JadeAI" width={120} height={36} priority />
+          <Link href="/career/master" className="flex items-center gap-1 text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+            {t('common.appName')}
           </Link>
           <nav className="hidden md:flex items-center gap-1">
             {NAV_ITEMS.map((item) => {

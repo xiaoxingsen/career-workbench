@@ -1,6 +1,10 @@
 {
+  "career": {
+    "nav": "Career"
+  },
+
   "common": {
-    "appName": "JadeAI",
+    "appName": "Career Workbench",
     "save": "Save",
     "cancel": "Cancel",
     "delete": "Delete",
