@@ -18,7 +18,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       else model = getModel(config);
     }
     const result = await service.generateDraft(userId, id, {
-      pages: body.pages === 2 ? 2 : 1,
+      // 0 = 内容优先：不按页数删段落（老客户端不传就是 1 页）
+      pages: body.pages === 0 ? 0 : body.pages === 2 ? 2 : 1,
       template: typeof body.template === 'string' ? body.template : undefined,
       allowModel: Boolean(model),
       allowProvisional: body.allowProvisional === true,

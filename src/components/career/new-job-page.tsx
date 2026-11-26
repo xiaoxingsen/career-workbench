@@ -38,7 +38,8 @@ export function NewJobPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState('');
-  const [pages, setPages] = useState<1 | 2>(1);
+  // Content first: the default keeps every relevant paragraph and lets the layout flow.
+  const [pages, setPages] = useState<0 | 1 | 2>(0);
   const [useModel, setUseModel] = useState(false);
   const [allowProvisional, setAllowProvisional] = useState(false);
   const [provisionalCount, setProvisionalCount] = useState(0);
@@ -188,6 +189,9 @@ export function NewJobPage() {
           <h2 className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">怎么生成</h2>
           <div className="flex items-center gap-4 text-sm">
             <Label>篇幅</Label>
+            <label className="flex items-center gap-1">
+              <input type="radio" checked={pages === 0} onChange={() => setPages(0)} /> 不限（内容优先）
+            </label>
             <label className="flex items-center gap-1">
               <input type="radio" checked={pages === 1} onChange={() => setPages(1)} /> 一页
             </label>

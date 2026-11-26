@@ -441,6 +441,8 @@ async function fitPages(
 ): Promise<{ picks: Pick[]; pageCount: number; dropped: string[] }> {
   const resume = await resumeRepository.findById(resumeId);
   let pageCount = await measurePages(resume);
+  // pages 0 = “内容优先”: measure for the record, but never delete a paragraph to hit a page count.
+  if (pages <= 0) return { picks, pageCount, dropped: [] };
   const dropped: string[] = [];
   const bulletUnder = (pick: Pick) => picks.filter((other) => other.factId !== pick.factId && !dropped.includes(other.factId) && other.text !== undefined && facts.find((fact) => fact.id === other.factId)?.group === facts.find((fact) => fact.id === pick.factId)?.group && facts.find((fact) => fact.id === other.factId)?.kind === 'bullet').length;
   // The automatic order puts the most relevant paragraph first, so the end of the list goes first.
@@ -483,7 +485,8 @@ function applyOverrides(output: ReturnType<typeof tailor>, overrides: Overrides)
 }
 
 export interface GenerateInput {
-  pages: 1 | 2;
+  /** 0 means "do not trim to fit a page count": keep the selection and let the layout flow. */
+  pages: 0 | 1 | 2;
   template?: string;
   /** True only when the user has been told what would be sent and agreed. */
   allowModel?: boolean;
@@ -513,7 +516,7 @@ export async function generateDraft(
     facts,
     requirements,
     background: research.status === 'official' ? research.background : '',
-    pages: input.pages,
+    pages: input.pages === 1 ? 1 : 2,
   });
 
   let mode: Draft['mode'] = 'local';
@@ -556,7 +559,7 @@ export async function generateDraft(
     resumeId: resume.id,
     version,
     masterRevision: master.revision,
-    pages: input.pages,
+    pages: input.pages as Draft['pages'],
     mode,
     template,
     facts,
@@ -610,7 +613,7 @@ function toDraft(row: DraftRow, company: string, jobTitle: string): Draft {
   const { userId: _userId, ...rest } = row;
   return {
     ...rest,
-    pages: row.pages === 2 ? 2 : 1,
+    pages: row.pages === 2 ? 2 : row.pages === 0 ? 0 : 1,
     company,
     jobTitle,
     provisional: Boolean(row.provisional),
@@ -676,7 +679,7 @@ export async function reviseDraft(userId: string, draftId: string, overrides: Ov
     facts,
     requirements: job.requirements,
     background: job.research?.status === 'official' ? job.research.background : '',
-    pages: current.pages,
+    pages: current.pages === 1 ? 1 : 2,
     pinned: merged.pinned,
     removed: merged.removed,
   });
