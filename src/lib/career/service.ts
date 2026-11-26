@@ -8,10 +8,13 @@ import { careerDrafts, careerFinals, careerJobs, careerMasterRevisions } from '@
 import { interviewSessions } from '@/lib/db/schema';
 import { resumeRepository } from '@/lib/db/repositories/resume.repository';
 import { interviewRepository } from '@/lib/db/repositories/interview.repository';
-import { generateDocxBuffer } from '@/app/api/resume/[id]/export/docx';
-import { generateHtml } from '@/app/api/resume/[id]/export/builders';
-import { generatePdf } from '@/lib/pdf/generate-pdf';
-import { countPdfPages, parsePdf } from './pdf';
+// The renderers below are imported lazily, inside the functions that use them.
+//
+// The master résumé routes import this module too, and a static import here would
+// load puppeteer-core on every one of them: on 2026-11-26 a single missing
+// transitive file (semver/index.js) turned plain text import, preview and master
+// reads into 500s. Keeping the export path one `await import()` away means a
+// broken or absent PDF engine degrades exports only — text work keeps working.
 import { parseDocx } from './docx';
 import { finalizeFacts, linesFromJson, linesFromText, structureLines } from './structure';
 import { adoptBaseline, canonicalize, eligibleFacts, mergeFacts, reopenDisputed } from './master';
@@ -107,6 +110,7 @@ export async function readSource(input: ImportInput): Promise<ImportPreview> {
     return finish({ facts: finalizeFacts(structureLines(parsed.lines, name).facts), warnings: parsed.warnings });
   }
   if (lower.endsWith('.pdf')) {
+    const { parsePdf } = await import('./pdf');
     const parsed = await parsePdf(input.bytes ?? Buffer.alloc(0));
     return finish({ facts: finalizeFacts(structureLines(parsed.lines, name).facts), warnings: parsed.warnings });
   }
@@ -389,8 +393,16 @@ async function writeSections(resumeId: string, sections: ResumeSection[]): Promi
 /** Real page count of a résumé, by rendering it. 0 when no browser engine is available (tests, CI). */
 async function measurePages(resume: ResumeRow): Promise<number> {
   try {
+    const [{ countPdfPages }, { generatePdf }, { generateHtml }] = await Promise.all([
+      import('./pdf'),
+      import('@/lib/pdf/generate-pdf'),
+      import('@/app/api/resume/[id]/export/builders'),
+    ]);
     return await countPdfPages(await generatePdf(await generateHtml(resume, true)));
-  } catch {
+  } catch (error) {
+    // Exports are the only feature that needs a browser engine; say so instead of
+    // reporting a plausible-looking 0 pages.
+    console.warn(`[career] page measurement unavailable: ${error instanceof Error ? error.message : String(error)}`);
     return 0;
   }
 }
@@ -686,6 +698,12 @@ function fullNameOf(picks: Pick[], facts: Fact[]): string {
 }
 
 async function renderFinal(resume: unknown) {
+  const [{ generateDocxBuffer }, { generateHtml }, { generatePdf }, { countPdfPages }] = await Promise.all([
+    import('@/app/api/resume/[id]/export/docx'),
+    import('@/app/api/resume/[id]/export/builders'),
+    import('@/lib/pdf/generate-pdf'),
+    import('./pdf'),
+  ]);
   const docx = await generateDocxBuffer(resume as ResumeRow);
   const pdf = await generatePdf(await generateHtml(resume as ResumeRow, true));
   return { docx, pdf, pageCount: await countPdfPages(pdf) };

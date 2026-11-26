@@ -1,5 +1,6 @@
 import { Header } from '@/components/layout/header';
 import { CareerTabs } from '@/components/career/career-tabs';
+import { SettingsDialog } from '@/components/settings/settings-dialog';
 
 /** The three everyday entrances of the career workbench share one header. */
 export default function CareerLayout({ children }: { children: React.ReactNode }) {
@@ -10,6 +11,11 @@ export default function CareerLayout({ children }: { children: React.ReactNode }
         <CareerTabs />
         {children}
       </main>
+      {/* Header opens the settings dialog through shared state, so every layout
+          that mounts it must mount the dialog too — without this the gear icon did
+          nothing on the career pages and the dialog only appeared after navigating
+          to a page that does mount it (found 2026-11-26). */}
+      <SettingsDialog />
     </div>
   );
 }

@@ -25,7 +25,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, relative, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** Repository root: this script lives in <repo>/scripts/career/acceptance/. */
@@ -136,20 +136,40 @@ function collectViolations(paths) {
   return violations;
 }
 
-/** `7za l -slt` gives one `Path = …` line per entry (dirs end with a separator). */
+/**
+ * `7za l -slt` gives one `Path = …` line per entry (directories end with a
+ * separator), preceded by a block describing the archive itself.
+ *
+ * That preamble is the trap: its `Path =` is the archive's own path, so auditing
+ * `release-next/…-setup.exe` with a relative path made the auditor report a
+ * `release-next/` directory inside a perfectly clean installer. The 2026-11-26
+ * review hit it as "the same build produced opposite conclusions". So the entry
+ * list starts after the dashed separator, and the archive path is dropped even if
+ * a tool ever repeats it later.
+ */
 function listArchive(sevenZip, archivePath) {
-  const output = execFileSync(sevenZip, ['l', '-slt', archivePath], {
-    encoding: 'utf8',
-    maxBuffer: 256 * 1024 * 1024,
-  });
+  let output;
+  try {
+    output = execFileSync(sevenZip, ['l', '-slt', archivePath], {
+      encoding: 'utf8',
+      maxBuffer: 256 * 1024 * 1024,
+    });
+  } catch (error) {
+    console.error(`✗ could not list the archive with 7-Zip: ${error?.message ?? error}`);
+    process.exit(2);
+  }
+  const lines = output.split(/\r?\n/);
+  const separator = lines.findIndex((line) => /^-{5,}$/.test(line.trim()));
+  const body = separator >= 0 ? lines.slice(separator + 1) : lines;
+  const archiveName = basename(archivePath);
   const paths = [];
-  for (const line of output.split(/\r?\n/)) {
-    const match = /^Path = (.+)$/.exec(line);
+  for (const line of body) {
+    const match = /^Path = (.*)$/.exec(line);
     if (!match) continue;
-    // The listing repeats the archive's own path (an absolute Windows path, so
-    // it contains the output directory name) — that is not an entry.
-    if (/^[A-Za-z]:[\\/]/.test(match[1])) continue;
-    paths.push(match[1]);
+    const value = match[1].trim();
+    if (!value) continue;
+    if (value === archivePath || basename(value) === archiveName) continue;
+    paths.push(value);
   }
   return paths;
 }
@@ -174,6 +194,20 @@ function sha256(filePath) {
   return hash.digest('hex');
 }
 
+/**
+ * Checks that could not run at all (missing 7-Zip, unreadable asar). These are
+ * never a pass, but they must not mask violations found in the layers that DID
+ * run: an archive with a private DOCX and no readable app.asar is a violation
+ * (exit 1), not "could not inspect" (exit 2).
+ */
+const inspectionFailures = [];
+
+function cannotInspect(message) {
+  console.error(`✗ ${message}`);
+  inspectionFailures.push(message);
+  return false;
+}
+
 function report(label, violations) {
   if (violations.length === 0) {
     console.log(`  ✓ ${label}: clean`);
@@ -187,15 +221,72 @@ function report(label, violations) {
   return false;
 }
 
+/**
+ * Inspect `resources/app.asar` inside the installer.
+ *
+ * The asar is one opaque file to 7-Zip, so it is unpacked and listed with
+ * @electron/asar. Returns true when listed and clean, false when it carries
+ * violations, null when it could not be inspected at all.
+ */
+function auditAsarBundle(sevenZip, target, keepTemp) {
+  const tempDir = mkdtempSync(join(tmpdir(), 'career-payload-'));
+  try {
+    try {
+      execFileSync(sevenZip, ['e', target, '-o' + tempDir, 'resources/app.asar', '-y'], {
+        stdio: 'ignore',
+      });
+    } catch {
+      // Fall through to the existence check: a truncated archive lands here.
+    }
+
+    const asarPath = join(tempDir, 'app.asar');
+    if (!existsSync(asarPath)) {
+      // A shipped Windows build always carries app.asar; if it is missing we are
+      // looking at the wrong file (or a truncated one). Not a pass.
+      cannotInspect('resources/app.asar not found inside the archive — cannot inspect the app bundle');
+      return null;
+    }
+
+    // Run the CLI through this Node with an argument array and no shell: the first
+    // audit died because a .cmd shim was spawned without one, and a Node path
+    // containing spaces breaks any shell-quoted form.
+    const asarCli = join(projectRoot, 'node_modules/@electron/asar/bin/asar.js');
+    if (!existsSync(asarCli)) {
+      cannotInspect(`asar CLI missing at ${asarCli} — run \`pnpm install\``);
+      return null;
+    }
+
+    let listing;
+    try {
+      listing = execFileSync(process.execPath, [asarCli, 'list', asarPath], {
+        encoding: 'utf8',
+        shell: false,
+        maxBuffer: 64 * 1024 * 1024,
+      });
+    } catch (error) {
+      cannotInspect(`could not list app.asar: ${error?.message ?? error}`);
+      return null;
+    }
+
+    const asarPaths = listing.split(/\r?\n/).filter(Boolean);
+    return report('app.asar', collectViolations(asarPaths));
+  } finally {
+    if (!keepTemp) rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
 function main() {
   const args = parseArgs(process.argv);
-  const projectDir = process.cwd();
-  const target = args.exe ?? args.dir ?? findNewestInstaller(projectDir);
+  const requested = args.exe ?? args.dir ?? findNewestInstaller(projectRoot);
 
-  if (target === null) {
+  if (requested === null) {
     console.error('✗ no installer found — pass --exe <path> or --dir <win-unpacked>');
     process.exit(2);
   }
+  // Always absolute: a relative path reaches 7-Zip as-is and the archive lists
+  // itself under that relative name, which is exactly the false positive above.
+  const target = isAbsolute(requested) ? requested : resolve(projectRoot, requested);
+
   if (!existsSync(target)) {
     console.error(`✗ target does not exist: ${target}`);
     process.exit(2);
@@ -217,29 +308,10 @@ function main() {
     console.log(`  archive entries: ${entries.length}`);
     clean = report('installer payload', collectViolations(entries)) && clean;
 
-    // app.asar is a single opaque file to 7-Zip; unpack it and list its tree.
-    const tempDir = mkdtempSync(join(tmpdir(), 'career-payload-'));
-    try {
-      execFileSync(sevenZip, ['e', target, '-o' + tempDir, 'resources/app.asar', '-y'], {
-        stdio: 'ignore',
-      });
-      const asarPath = join(tempDir, 'app.asar');
-      if (!existsSync(asarPath)) {
-        console.log('  ! resources/app.asar not found inside the archive — asar check skipped');
-      } else {
-        // Run the CLI through this Node, not the .cmd shim: spawning a .cmd without a
-        // shell is what made the first audit run die with ENOENT on Windows.
-        const asarOutput = execFileSync(
-          process.execPath,
-          [join(projectRoot, 'node_modules/@electron/asar/bin/asar.js'), 'list', asarPath],
-          { encoding: 'utf8', shell: process.platform === 'win32', maxBuffer: 64 * 1024 * 1024 },
-        );
-        const asarPaths = asarOutput.split(/\r?\n/).filter(Boolean);
-        clean = report('app.asar', collectViolations(asarPaths)) && clean;
-      }
-    } finally {
-      if (!args.keepTemp) rmSync(tempDir, { recursive: true, force: true });
-    }
+    // null = could not inspect (already recorded); do not turn that into a
+    // "carries private data" claim, and never into a pass either.
+    const asarClean = auditAsarBundle(sevenZip, target, args.keepTemp);
+    if (asarClean === false) clean = false;
 
     console.log(`  sha256: ${sha256(target)}`);
   } else {
@@ -249,12 +321,16 @@ function main() {
     clean = report(basename(target), collectViolations(entries)) && clean;
   }
 
-  if (clean) {
-    console.log('✓ payload clean — no databases, resumes or nested build outputs');
-    process.exit(0);
+  if (!clean) {
+    console.error('✗ payload carries private data — do not ship this build');
+    process.exit(1);
   }
-  console.error('✗ payload carries private data — do not ship this build');
-  process.exit(1);
+  if (inspectionFailures.length > 0) {
+    console.error(`✗ payload looks clean but ${inspectionFailures.length} check(s) could not run — not a pass`);
+    process.exit(2);
+  }
+  console.log('✓ payload clean — no databases, resumes or nested build outputs');
+  process.exit(0);
 }
 
 main();
