@@ -1,0 +1,824 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { and, desc, eq } from 'drizzle-orm';
+import { type LanguageModel } from 'ai';
+import { db, dbReady } from '@/lib/db';
+import { careerDrafts, careerFinals, careerJobs, careerMasterRevisions } from '@/lib/db/schema-career';
+import { interviewSessions } from '@/lib/db/schema';
+import { resumeRepository } from '@/lib/db/repositories/resume.repository';
+import { interviewRepository } from '@/lib/db/repositories/interview.repository';
+import { generateDocxBuffer } from '@/app/api/resume/[id]/export/docx';
+import { generateHtml } from '@/app/api/resume/[id]/export/builders';
+import { generatePdf } from '@/lib/pdf/generate-pdf';
+import { countPdfPages, parsePdf } from './pdf';
+import { parseDocx } from './docx';
+import { finalizeFacts, linesFromJson, linesFromText, structureLines } from './structure';
+import { adoptBaseline, canonicalize, eligibleFacts, mergeFacts, reopenDisputed } from './master';
+import { splitRequirements } from './jd';
+import { tailor } from './engine';
+import { buildSections, plainText, type ResumeSection } from './render';
+import { researchCompany } from './research';
+import { suggestRewrites } from './model';
+import { canonicalSection, parseEntryMeta } from './structure';
+import { detectDelivery, extractNumbers, stableFactId } from './text';
+import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type Job, type Overrides, type Pick, type Requirement } from './types';
+
+/**
+ * Everything the career pages do, in one place. Routes only parse the request
+ * and check the user; the rules live here.
+ *
+ * One rule runs through all of it: an application that was finalised never
+ * changes. A final copies the résumé content, the JD and the source references
+ * at the moment of finalising, and its files are written once.
+ */
+
+const now = () => new Date();
+const DEFAULT_TEMPLATE = 'classic';
+/**
+ * A job-targeted draft is a one-page Chinese résumé, and Word's own spacing runs
+ * a page and a half for the content the PDF fits on one. `compact` asks the Word
+ * export for the tight layout (smaller type, A4, theme margins) instead of the
+ * upstream default. Kept in one place so a re-render of a frozen final renders
+ * exactly like the draft it came from.
+ */
+const THEME_CONFIG = {
+  // A job draft is a one-page Chinese résumé. Word's default spacing spends
+  // 1.5 pages on the same text that fits one page in the PDF, so the docx side
+  // gets the compact layout and the tight rhythm measured to still fit one page
+  // (see docs/career/进度与执行计划.md). Both exports stay one page and carry the
+  // same content.
+  compact: true,
+  fontSize: 'small',
+  lineSpacing: 1.4,
+  sectionSpacing: 14,
+  margin: { top: 18, right: 18, bottom: 18, left: 18 },
+};
+
+type ResumeRow = NonNullable<Awaited<ReturnType<typeof resumeRepository.findById>>>;
+
+/** Where exported applications live: next to the database, i.e. inside the app's own data directory. */
+export function exportsDir(): string {
+  const dir = join(dirname(process.env.SQLITE_PATH || './data/jade.db'), 'career-exports');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+// ───────────── reading a source file ─────────────
+
+export interface ImportInput {
+  name: string;
+  bytes?: Buffer;
+  modifiedAt?: string;
+  /** Plain text the user pasted, instead of a file. */
+  text?: string;
+  /** A JadeAI résumé export, instead of a file. */
+  json?: { title?: string; sections: { type?: string; title?: string; content?: Record<string, unknown> }[] };
+  /** The user looked at the preview and accepts the undisputed paragraphs as their own wording. */
+  adopt?: boolean;
+  /** With `adopt`: disputed titles, dates and contact fields take the newest file's wording, marked provisional. */
+  provisionalLatest?: boolean;
+}
+
+export interface ImportPreview {
+  facts: Fact[];
+  warnings: string[];
+}
+
+/** Reads one file (or pasted text, or a structured résumé) into paragraphs with their positions. */
+export async function readSource(input: ImportInput): Promise<ImportPreview> {
+  const name = input.name;
+  if (input.json) {
+    return { facts: finalizeFacts(structureLines(linesFromJson(input.json, name), input.json.title || name).facts), warnings: [] };
+  }
+  if (input.text !== undefined) {
+    return { facts: finalizeFacts(structureLines(linesFromText(input.text, name), name).facts), warnings: [] };
+  }
+  const lower = name.toLowerCase();
+  const finish = (parsed: { facts: Fact[]; warnings: string[] }): ImportPreview => {
+    if (parsed.facts.length === 0) {
+      throw new Error(`没有从「${name}」里读到文字。可能是扫描件、图片或已损坏的文件；Word 请另存为 .docx，扫描版 PDF 需要先做文字识别，也可以直接把内容粘贴进来。`);
+    }
+    return parsed;
+  };
+  if (lower.endsWith('.docx')) {
+    const parsed = parseDocx(input.bytes ?? Buffer.alloc(0));
+    return finish({ facts: finalizeFacts(structureLines(parsed.lines, name).facts), warnings: parsed.warnings });
+  }
+  if (lower.endsWith('.pdf')) {
+    const parsed = await parsePdf(input.bytes ?? Buffer.alloc(0));
+    return finish({ facts: finalizeFacts(structureLines(parsed.lines, name).facts), warnings: parsed.warnings });
+  }
+  if (/\.(md|markdown|txt)$/i.test(lower)) {
+    const lines = linesFromText((input.bytes ?? Buffer.alloc(0)).toString('utf8'), name);
+    return finish({ facts: finalizeFacts(structureLines(lines, name).facts), warnings: [] });
+  }
+  throw new Error('不支持的文件格式。可导入 .docx、文字版 .pdf、.md/.txt，或直接粘贴文本；旧版 .doc 请先另存为 .docx');
+}
+
+const withTimestamp = (facts: Fact[], modifiedAt?: string): Fact[] =>
+  modifiedAt ? facts.map((fact) => ({ ...fact, sources: fact.sources.map((source) => ({ ...source, modifiedAt })) })) : facts;
+
+// ───────────── master résumé ─────────────
+
+export async function getMaster(userId: string) {
+  await dbReady;
+  const rows = await db
+    .select()
+    .from(careerMasterRevisions)
+    .where(eq(careerMasterRevisions.userId, userId))
+    .orderBy(desc(careerMasterRevisions.revision))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+export interface SaveMasterInput {
+  baseRevision: number;
+  facts: Fact[];
+  note: string;
+  /** Mark the newest wording of disputed titles, dates and contact fields as provisional. */
+  provisionalLatest?: boolean;
+}
+
+/** One save, one revision. A save built on a revision that is no longer the latest is refused, not merged. */
+export async function saveMaster(userId: string, input: SaveMasterInput) {
+  await dbReady;
+  const latest = await getMaster(userId);
+  const current = latest?.revision ?? 0;
+  if (input.baseRevision !== current) throw revisionConflict(current);
+  // Figures and delivery state are read off the wording again: the user may have edited it on the page.
+  const facts = input.facts.map((fact) => ({
+    ...fact,
+    numbers: fact.kind === 'bullet' ? extractNumbers(fact.text) : [],
+    delivery: fact.kind === 'bullet' ? detectDelivery(fact.text) : fact.delivery,
+  }));
+  if (input.provisionalLatest) adoptBaseline(facts, canonicalize(facts).conflicts, true);
+  const canonical = canonicalize(facts);
+  const row = {
+    id: crypto.randomUUID(),
+    userId,
+    revision: current + 1,
+    facts: canonical.facts,
+    conflicts: canonical.conflicts,
+    note: input.note,
+    createdAt: now(),
+  };
+  await db.insert(careerMasterRevisions).values(row);
+  return row;
+}
+
+/** Adds paragraphs from one source to the latest revision, without growing a second copy of an experience. */
+export async function importIntoMaster(userId: string, input: ImportInput) {
+  await dbReady;
+  const latest = await getMaster(userId);
+  const existing = (latest?.facts as Fact[]) ?? [];
+  const source = await readSource(input);
+  // Something typed now is the newest wording there is.
+  const stamp = input.modifiedAt ?? (input.bytes ? undefined : new Date().toISOString());
+  const merged = mergeFacts(existing, withTimestamp(source.facts, stamp));
+  const known = new Set(((latest?.conflicts as Conflict[]) ?? []).map((conflict) => conflict.id));
+  const canonical = canonicalize(merged);
+  // A paragraph adopted from an earlier file is not a decision about the
+  // wording this import brings: wherever the two now disagree, the conflict is
+  // open and the older wording is reopened too — whether or not this import
+  // adopts anything.
+  const reopened = reopenDisputed(canonical.facts, canonical.conflicts);
+  // Only what this import brought in is adopted. A paragraph the user marked
+  // "to be checked" earlier stays that way, whatever is imported later.
+  const incoming = canonical.facts.filter((fact) => !fact.archived && fact.sources.some((origin) => origin.file === input.name));
+  const adoption = input.adopt === true ? adoptBaseline(incoming, canonical.conflicts, input.provisionalLatest === true, true) : { confirmed: 0, provisional: 0, skipped: 0 };
+  const row = {
+    id: crypto.randomUUID(),
+    userId,
+    revision: (latest?.revision ?? 0) + 1,
+    facts: canonical.facts,
+    conflicts: canonical.conflicts,
+    note: `导入 ${input.name}`,
+    createdAt: now(),
+  };
+  await db.insert(careerMasterRevisions).values(row);
+  return {
+    revision: row.revision,
+    added: merged.length - existing.length,
+    mergedIntoExisting: Math.max(0, source.facts.length - (merged.length - existing.length)),
+    newConflicts: canonical.conflicts.filter((conflict) => !known.has(conflict.id)),
+    confirmed: adoption.confirmed,
+    provisional: adoption.provisional,
+    waiting: canonical.facts.filter((fact) => !fact.confirmed && !fact.provisional && !fact.archived).length,
+    warnings: source.warnings,
+  };
+}
+
+export interface AppendInput {
+  baseRevision: number;
+  section: string;
+  /** The experience the paragraph belongs to: an existing group name, or a new heading. */
+  group: string;
+  text: string;
+  /** `header` when the text is a new experience heading ("岗位｜单位　2026.01—至今"). */
+  kind?: 'bullet' | 'header';
+}
+
+/** Adds one paragraph the user typed. It is theirs, so it is confirmed, and marked as not from a file. */
+export async function appendParagraph(userId: string, input: AppendInput) {
+  await dbReady;
+  const text = input.text.trim();
+  if (!text) throw new Error('段落内容不能为空');
+  const latest = await getMaster(userId);
+  const current = latest?.revision ?? 0;
+  if (input.baseRevision !== current) throw revisionConflict(current);
+  const existing = (latest?.facts as Fact[]) ?? [];
+  const kind = input.kind ?? 'bullet';
+  const section = canonicalSection(input.section.trim());
+  const group = input.group.trim() || section;
+  const fact: Fact = {
+    id: stableFactId(section, group, kind, text),
+    section,
+    group,
+    block: group,
+    kind,
+    text,
+    tags: [],
+    confirmed: true,
+    note: '你手工添加',
+    delivery: detectDelivery(text),
+    numbers: kind === 'bullet' ? extractNumbers(text) : [],
+    sources: [{ file: '手工添加', location: '母简历页' }],
+    ...(kind === 'header' ? { entry: parseEntryMeta(text) ?? undefined } : {}),
+  };
+  const canonical = canonicalize([...existing.map((item) => ({ ...item })), fact]);
+  const row = {
+    id: crypto.randomUUID(),
+    userId,
+    revision: current + 1,
+    facts: canonical.facts,
+    conflicts: canonical.conflicts,
+    note: `新增段落：${text.slice(0, 30)}`,
+    createdAt: now(),
+  };
+  await db.insert(careerMasterRevisions).values(row);
+  return { revision: row.revision, factId: fact.id };
+}
+
+function revisionConflict(serverRevision: number) {
+  const error = new Error('母稿已被另一次保存更新。你当前输入的内容仍在页面上，请核对后再保存。') as Error & {
+    status: number;
+    serverRevision: number;
+  };
+  error.status = 409;
+  error.serverRevision = serverRevision;
+  return error;
+}
+
+export interface ResolveInput {
+  conflictId: string;
+  /** Paragraphs of the candidate the user confirmed. */
+  factIds: string[];
+}
+
+/**
+ * Settles a conflict in one place: the chosen wording is confirmed for every
+ * later draft, the other wordings are put away (not deleted). Choosing again
+ * later is always possible.
+ */
+export async function resolveConflict(userId: string, input: ResolveInput) {
+  await dbReady;
+  const latest = await getMaster(userId);
+  if (!latest) throw new Error('还没有母简历');
+  const conflict = ((latest.conflicts as Conflict[]) ?? []).find((item) => item.id === input.conflictId);
+  if (!conflict) throw new Error('这处冲突已不存在，请刷新后重试');
+  const valid = new Set(conflict.candidates.flatMap((candidate) => candidate.factIds));
+  const chosen = new Set(input.factIds.filter((id) => valid.has(id)));
+  if (chosen.size === 0) throw new Error('请选择一种写法');
+  const facts = (latest.facts as Fact[]).map((fact) => {
+    if (chosen.has(fact.id)) return { ...fact, confirmed: true, provisional: false, archived: false, note: APPROVED_NOTE };
+    if (valid.has(fact.id)) return { ...fact, confirmed: false, provisional: false, archived: true, note: `未采用（${conflict.subject} 的另一种写法）` };    return { ...fact };
+  });
+  const canonical = canonicalize(facts);
+  const row = {
+    id: crypto.randomUUID(),
+    userId,
+    revision: latest.revision + 1,
+    facts: canonical.facts,
+    conflicts: canonical.conflicts,
+    note: `核准「${conflict.subject}」的写法`,
+    createdAt: now(),
+  };
+  await db.insert(careerMasterRevisions).values(row);
+  return { revision: row.revision };
+}
+
+// ───────────── jobs and company background ─────────────
+
+export async function listJobs(userId: string) {
+  await dbReady;
+  return db.select().from(careerJobs).where(eq(careerJobs.userId, userId)).orderBy(desc(careerJobs.updatedAt));
+}
+
+export async function getJob(userId: string, jobId: string) {
+  await dbReady;
+  const rows = await db.select().from(careerJobs).where(and(eq(careerJobs.id, jobId), eq(careerJobs.userId, userId))).limit(1);
+  return (rows[0] as unknown as Job) ?? null;
+}
+
+export async function createJob(userId: string, input: { company: string; title: string; jd: string; link?: string }) {
+  await dbReady;
+  if (!input.company?.trim() || !input.title?.trim() || !input.jd?.trim()) {
+    throw new Error('公司、岗位名称和岗位描述都要填写');
+  }
+  const link = (input.link ?? '').trim();
+  if (link) {
+    let parsed: URL;
+    try {
+      parsed = new URL(link);
+    } catch {
+      parsed = new URL('invalid:');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('招聘页链接请粘贴以 http:// 或 https:// 开头的完整网址，不需要可以留空');
+    }
+  }
+  const skipped: CompanyResearch = { status: 'skipped', background: '', sources: [], candidates: [], message: '尚未查询公司背景' };
+  const row = {
+    id: crypto.randomUUID(),
+    userId,
+    company: input.company.trim(),
+    title: input.title.trim(),
+    jd: input.jd.trim(),
+    link,
+    requirements: splitRequirements(input.jd),
+    research: skipped,
+    createdAt: now(),
+    updatedAt: now(),
+  };
+  await db.insert(careerJobs).values(row);
+  return row;
+}
+
+/** Looks the company up. A failure is a status on the job, never an error: the JD alone is enough to go on. */
+export async function researchJob(userId: string, jobId: string, officialLink?: string) {
+  const job = await getJob(userId, jobId);
+  if (!job) throw new Error('岗位不存在');
+  const research = await researchCompany({ company: job.company, link: job.link, officialLink });
+  await db.update(careerJobs).set({ research, updatedAt: now() }).where(eq(careerJobs.id, jobId));
+  return research;
+}
+
+// ───────────── drafts ─────────────
+
+/** Replaces the résumé's sections with the generated ones, keeping section ids stable where the type matches. */
+async function writeSections(resumeId: string, sections: ResumeSection[]): Promise<void> {
+  const resume = await resumeRepository.findById(resumeId);
+  const existing = (resume?.sections ?? []) as { id: string; type: string }[];
+  const kept = new Set<string>();
+  for (const [index, section] of sections.entries()) {
+    const match = existing.find((item) => item.type === section.type && !kept.has(item.id));
+    if (match) {
+      kept.add(match.id);
+      await resumeRepository.updateSection(match.id, { title: section.title, sortOrder: index, visible: true, content: section.content });
+    } else {
+      await resumeRepository.createSection({ resumeId, type: section.type, title: section.title, sortOrder: index, visible: true, content: section.content });
+    }
+  }
+  for (const item of existing) {
+    if (!kept.has(item.id)) await resumeRepository.deleteSection(item.id);
+  }
+}
+
+/** Real page count of a résumé, by rendering it. 0 when no browser engine is available (tests, CI). */
+async function measurePages(resume: ResumeRow): Promise<number> {
+  try {
+    return await countPdfPages(await generatePdf(await generateHtml(resume, true)));
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Fits the résumé to the chosen page count by rendering it: while it runs
+ * over, the least relevant paragraph the user did not choose by hand is taken
+ * out — never the last paragraph under a job heading — and it is rendered again.
+ */
+async function fitPages(
+  resumeId: string,
+  facts: Fact[],
+  picks: Pick[],
+  jobTitle: string,
+  pages: number,
+): Promise<{ picks: Pick[]; pageCount: number; dropped: string[] }> {
+  const resume = await resumeRepository.findById(resumeId);
+  let pageCount = await measurePages(resume);
+  const dropped: string[] = [];
+  const bulletUnder = (pick: Pick) => picks.filter((other) => other.factId !== pick.factId && !dropped.includes(other.factId) && other.text !== undefined && facts.find((fact) => fact.id === other.factId)?.group === facts.find((fact) => fact.id === pick.factId)?.group && facts.find((fact) => fact.id === other.factId)?.kind === 'bullet').length;
+  // The automatic order puts the most relevant paragraph first, so the end of the list goes first.
+  const candidates = [...picks].reverse().filter((pick) => !pick.pinned && facts.find((fact) => fact.id === pick.factId)?.kind === 'bullet');
+  for (let round = 0; round < 8 && pageCount > pages; round++) {
+    const next = candidates.find((pick) => !dropped.includes(pick.factId) && bulletUnder(pick) > 0);
+    if (!next) break;
+    dropped.push(next.factId);
+    const remaining = picks.filter((pick) => !dropped.includes(pick.factId));
+    await writeSections(resumeId, buildSections(facts, remaining, jobTitle));
+    pageCount = await measurePages(await resumeRepository.findById(resumeId));
+  }
+  return { picks: picks.filter((pick) => !dropped.includes(pick.factId)), pageCount, dropped };
+}
+
+/** Replays the user's decisions on top of a fresh automatic selection. */
+function applyOverrides(output: ReturnType<typeof tailor>, overrides: Overrides): { picks: Pick[]; gaps: string[]; evidence: Evidence[] } {
+  const removed = new Set(overrides.removed ?? []);
+  const position = new Map((overrides.order ?? []).map((id, index) => [id, index] as const));
+  const automatic = new Map(output.picks.map((pick, index) => [pick.factId, index]));
+  const picks = output.picks
+    .filter((pick) => !removed.has(pick.factId))
+    .map((pick) => {
+      const edited = overrides.edits?.[pick.factId];
+      return {
+        ...pick,
+        text: edited !== undefined && edited.trim() ? edited.trim() : pick.text,
+        ...(overrides.pinned?.includes(pick.factId) ? { pinned: true } : {}),
+      };
+    })
+    .sort((a, b) => {
+      const pa = position.get(a.factId);
+      const pb = position.get(b.factId);
+      if (pa !== undefined && pb !== undefined) return pa - pb;
+      if (pa !== undefined) return -1;
+      if (pb !== undefined) return 1;
+      return (automatic.get(a.factId) ?? 0) - (automatic.get(b.factId) ?? 0);
+    });
+  return { picks, gaps: output.gaps, evidence: output.evidence };
+}
+
+export interface GenerateInput {
+  pages: 1 | 2;
+  template?: string;
+  /** True only when the user has been told what would be sent and agreed. */
+  allowModel?: boolean;
+  /** Whether disputed titles, dates and contact fields may be used provisionally. */
+  allowProvisional?: boolean;
+}
+
+/** Generates a new version for a job from the latest master revision. Earlier versions are left as they are. */
+export async function generateDraft(
+  userId: string,
+  jobId: string,
+  input: GenerateInput,
+  model?: LanguageModel,
+): Promise<{ draft: Draft; note: string; pageCount: number }> {
+  await dbReady;
+  const job = await getJob(userId, jobId);
+  if (!job) throw new Error('岗位不存在');
+  const master = await getMaster(userId);
+  if (!master) throw new Error('还没有母简历。请先在「母简历」导入或填写内容。');
+  const facts = eligibleFacts(master.facts as Fact[], input.allowProvisional === true);
+  if (!facts.some((fact) => fact.kind === 'bullet')) {
+    throw new Error('母稿里还没有已确认的经历段落。请先在「母简历」确认段落，或允许暂用待核准的表述。');
+  }
+  const requirements = job.requirements;
+  const research = job.research;
+  const automatic = tailor({
+    facts,
+    requirements,
+    background: research.status === 'official' ? research.background : '',
+    pages: input.pages,
+  });
+
+  let mode: Draft['mode'] = 'local';
+  let note = '本地选材：按已确认的原文选段，没有改写任何句子。';
+  if (model && input.allowModel === true) {
+    // Only experience paragraphs go to the model: never the name, phone, e-mail or a heading.
+    const quoted = facts.filter((fact) => fact.kind === 'bullet' && automatic.picks.some((pick) => pick.factId === fact.id));
+    const outcome = await suggestRewrites(model, quoted, requirements);
+    note = outcome.note;
+    if (outcome.accepted.length > 0) {
+      mode = 'model';
+      const byFact = new Map(outcome.accepted.map((rewrite) => [rewrite.factId, rewrite]));
+      for (const pick of automatic.picks) {
+        const rewrite = byFact.get(pick.factId);
+        if (!rewrite) continue;
+        pick.text = rewrite.text;
+        pick.requirementIds = [rewrite.requirementId];
+        pick.reason = `${rewrite.reason}（模型建议；数字、否定、范围与交付状态已与原文核对一致）`;
+      }
+    }
+  }
+
+  const applied = applyOverrides(automatic, {});
+  const template = input.template ?? DEFAULT_TEMPLATE;
+  const versions = await db.select().from(careerDrafts).where(and(eq(careerDrafts.jobId, jobId), eq(careerDrafts.userId, userId)));
+  const version = Math.max(0, ...versions.map((row: DraftRow) => row.version)) + 1;
+  const resume = await resumeRepository.create({ userId, title: `${job.company}·${job.title}`, template, language: 'zh' });
+  if (!resume) throw new Error('创建简历失败');
+  await resumeRepository.update(resume.id, { themeConfig: THEME_CONFIG });
+  await writeSections(resume.id, buildSections(facts, applied.picks, job.title));
+  const fitted = await fitPages(resume.id, facts, applied.picks, job.title, input.pages);
+
+  const provisional = facts.some((fact) => fact.provisional && fitted.picks.some((pick) => pick.factId === fact.id));
+  const draft: Draft = {
+    id: crypto.randomUUID(),
+    company: job.company,
+    jobTitle: job.title,
+    provisional,
+    jobId,
+    resumeId: resume.id,
+    version,
+    masterRevision: master.revision,
+    pages: input.pages,
+    mode,
+    template,
+    facts,
+    picks: fitted.picks,
+    overrides: {},
+    evidence: applied.evidence,
+    gaps: applied.gaps,
+    pageCount: fitted.pageCount,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  await db.insert(careerDrafts).values({
+    id: draft.id,
+    userId,
+    jobId,
+    resumeId: draft.resumeId,
+    version,
+    masterRevision: draft.masterRevision,
+    pages: draft.pages,
+    mode,
+    template,
+    provisional,
+    facts: draft.facts,
+    picks: draft.picks,
+    overrides: {},
+    evidence: draft.evidence,
+    gaps: draft.gaps,
+    pageCount: fitted.pageCount,
+    createdAt: now(),
+    updatedAt: now(),
+  });
+  await db.update(careerJobs).set({ updatedAt: now() }).where(eq(careerJobs.id, jobId));
+  return { draft, note, pageCount: fitted.pageCount };
+}
+
+type DraftRow = typeof careerDrafts.$inferSelect;
+type FinalRow = typeof careerFinals.$inferSelect;
+
+export async function listDrafts(userId: string, jobId?: string) {
+  await dbReady;
+  const rows = await db
+    .select({ draft: careerDrafts, company: careerJobs.company, title: careerJobs.title })
+    .from(careerDrafts)
+    .innerJoin(careerJobs, eq(careerDrafts.jobId, careerJobs.id))
+    .where(jobId ? and(eq(careerDrafts.userId, userId), eq(careerDrafts.jobId, jobId)) : eq(careerDrafts.userId, userId))
+    .orderBy(desc(careerDrafts.createdAt));
+  return rows.map((row: { draft: DraftRow; company: string; title: string }) => toDraft(row.draft, row.company, row.title));
+}
+
+function toDraft(row: DraftRow, company: string, jobTitle: string): Draft {
+  const { userId: _userId, ...rest } = row;
+  return {
+    ...rest,
+    pages: row.pages === 2 ? 2 : 1,
+    company,
+    jobTitle,
+    provisional: Boolean(row.provisional),
+    createdAt: new Date(row.createdAt).toISOString(),
+    updatedAt: new Date(row.updatedAt).toISOString(),
+  } as unknown as Draft;
+}
+
+export async function getDraft(
+  userId: string,
+  draftId: string,
+): Promise<(Draft & { provisional: boolean; editedInEditor: boolean; previewText: string; requirements: Requirement[] }) | null> {
+  await dbReady;
+  const rows = await db
+    .select({ draft: careerDrafts, job: careerJobs })
+    .from(careerDrafts)
+    .innerJoin(careerJobs, eq(careerDrafts.jobId, careerJobs.id))
+    .where(and(eq(careerDrafts.id, draftId), eq(careerDrafts.userId, userId)))
+    .limit(1);
+  const row = rows[0];
+  if (!row) return null;
+  const draft = toDraft(row.draft, row.job.company, row.job.title);
+  const resume = await resumeRepository.findById(draft.resumeId);
+  const fromPicks = plainText(buildSections(draft.facts, draft.picks, row.job.title)).replace(/\s/g, '');
+  const fromResume = resume ? plainText((resume.sections as ResumeSection[]).filter((section) => section.visible !== false)).replace(/\s/g, '') : '';
+  return {
+    ...draft,
+    requirements: (row.job.requirements as Requirement[]) ?? [],
+    editedInEditor: fromPicks !== fromResume,
+    previewText: resume ? plainText((resume.sections as ResumeSection[]).filter((section) => section.visible !== false)) : fromPicks,
+  };
+}
+
+/** Applies the user's choices (keep, take out, restore, reword, reorder) to a version and fits the page again. */
+export async function reviseDraft(userId: string, draftId: string, overrides: Overrides) {
+  await dbReady;
+  const current = await getDraft(userId, draftId);
+  if (!current) throw new Error('稿件不存在');
+  const job = await getJob(userId, current.jobId);
+  if (!job) throw new Error('岗位不存在');
+  const facts = current.facts;
+  // A sentence the model reworded is kept as an edit of its own, so rebuilding the draft keeps it.
+  const reworded = Object.fromEntries(
+    current.picks.filter((pick) => pick.text !== pick.original).map((pick) => [pick.factId, pick.text]),
+  );
+  const merged: Overrides = {
+    pinned: [...new Set([...(current.overrides.pinned ?? []), ...(overrides.pinned ?? [])])],
+    removed: [...new Set([...(current.overrides.removed ?? []), ...(overrides.removed ?? [])])],
+    edits: { ...reworded, ...current.overrides.edits, ...(overrides.edits ?? {}) },
+    order: overrides.order ?? current.overrides.order,
+  };
+  // Taking a paragraph back in cancels taking it out; restoring its wording cancels the edit.
+  merged.pinned = merged.pinned?.filter((id) => !merged.removed?.includes(id));
+  if (overrides.restore?.length) {
+    merged.edits = Object.fromEntries(Object.entries(merged.edits ?? {}).filter(([id]) => !overrides.restore?.includes(id)));
+  }
+  if (overrides.unremoved?.length) {
+    merged.removed = merged.removed?.filter((id) => !overrides.unremoved?.includes(id));
+    // A paragraph brought back is one the user wants kept.
+    merged.pinned = [...new Set([...(merged.pinned ?? []), ...overrides.unremoved])];
+  }
+  const automatic = tailor({
+    facts,
+    requirements: job.requirements,
+    background: job.research?.status === 'official' ? job.research.background : '',
+    pages: current.pages,
+    pinned: merged.pinned,
+    removed: merged.removed,
+  });
+  const applied = applyOverrides(automatic, merged);
+  await writeSections(current.resumeId, buildSections(facts, applied.picks, job.title));
+  const fitted = await fitPages(current.resumeId, facts, applied.picks, job.title, current.pages);
+  await db
+    .update(careerDrafts)
+    .set({ picks: fitted.picks, overrides: merged, gaps: applied.gaps, evidence: applied.evidence, pageCount: fitted.pageCount, updatedAt: now() })
+    .where(eq(careerDrafts.id, draftId));
+  return getDraft(userId, draftId);
+}
+
+// ───────────── finals ─────────────
+
+export async function listFinals(userId: string) {
+  await dbReady;
+  return db.select().from(careerFinals).where(eq(careerFinals.userId, userId)).orderBy(desc(careerFinals.createdAt));
+}
+
+export async function getFinal(userId: string, finalId: string) {
+  await dbReady;
+  const rows = await db.select().from(careerFinals).where(and(eq(careerFinals.id, finalId), eq(careerFinals.userId, userId))).limit(1);
+  return rows[0] ?? null;
+}
+
+type FinalLike = { company: string; title: string; version: number; createdAt: Date | string };
+
+/** `姓名_公司_岗位_日期_版本`, without the characters Windows and mail clients cannot take. */
+export function finalFileName(final: FinalLike, fullName: string, extension: string): string {
+  const date = new Date(final.createdAt).toISOString().slice(0, 10).replace(/-/g, '');
+  const safe = (text: string) => text.replace(/[\\/:*?"<>|\r\n]+/g, '').trim().slice(0, 40);
+  return [fullName, final.company, final.title, date, `v${final.version}`].map(safe).filter(Boolean).join('_') + extension;
+}
+
+function fullNameOf(picks: Pick[], facts: Fact[]): string {
+  const name = picks.map((pick) => facts.find((fact) => fact.id === pick.factId)).find((fact) => fact?.group === '姓名');
+  return name?.text.replace(/^[^：:]+[：:]\s*/, '') ?? '简历';
+}
+
+async function renderFinal(resume: unknown) {
+  const docx = await generateDocxBuffer(resume as ResumeRow);
+  const pdf = await generatePdf(await generateHtml(resume as ResumeRow, true));
+  return { docx, pdf, pageCount: await countPdfPages(pdf) };
+}
+
+interface FinalContent {
+  title: string;
+  template: string;
+  sections: unknown[];
+  /** Digest of the content at finalisation; equal content finalised twice is the same final. */
+  fingerprint: string;
+  fullName: string;
+}
+
+/** A résumé-shaped object rebuilt from what a final froze, for rendering it again. */
+function finalResume(final: { id: string; content: FinalContent; createdAt: Date }, draftId: string, userId: string): ResumeRow {
+  return {
+    id: draftId,
+    userId,
+    title: final.content.title,
+    template: final.content.template,
+    themeConfig: THEME_CONFIG,
+    isDefault: false,
+    language: 'zh',
+    shareToken: null,
+    isPublic: false,
+    sharePassword: null,
+    viewCount: 0,
+    createdAt: final.createdAt,
+    updatedAt: final.createdAt,
+    sections: final.content.sections,
+  } as unknown as ResumeRow;
+}
+
+/**
+ * Freezes a version as sent. Finalising the same draft again with unchanged
+ * content returns the final already made, so a double click cannot create two
+ * versions; a deliberate re-finalise after an edit makes the next version.
+ */
+export async function finalizeDraft(userId: string, draftId: string): Promise<FinalRecord & { fileName: string }> {
+  await dbReady;
+  const draft = await getDraft(userId, draftId);
+  if (!draft) throw new Error('稿件不存在');
+  const resume = await resumeRepository.findById(draft.resumeId);
+  if (!resume) throw new Error('稿件对应的简历不存在');
+  const sections = (resume.sections as ResumeSection[]).filter((section) => section.visible !== false);
+  const fingerprint = createHash('sha1').update(JSON.stringify({ title: resume.title, template: resume.template, sections })).digest('hex');
+  const previous = (await listFinals(userId) as FinalRow[]).find((row) => row.draftId === draftId);
+  if (previous && (previous.content as FinalContent).fingerprint === fingerprint) {
+    const base = finalFileName(previous, (previous.content as FinalContent).fullName, '');
+    return { ...(previous as unknown as FinalRecord), fileName: base };
+  }
+
+  const siblings = (await listFinals(userId) as FinalRow[]).filter((row) => row.jobId === draft.jobId);
+  const version = Math.max(0, ...siblings.map((row) => row.version)) + 1;
+  const id = crypto.randomUUID();
+  const fullName = fullNameOf(draft.picks, draft.facts);
+  const content: FinalContent = { title: resume.title, template: resume.template, sections, fingerprint, fullName };
+  const { docx, pdf, pageCount } = await renderFinal(resume);
+  const dir = exportsDir();
+  const docxPath = join(dir, `${id}.docx`);
+  const pdfPath = join(dir, `${id}.pdf`);
+  writeFileSync(docxPath, docx);
+  writeFileSync(pdfPath, pdf);
+  const job = await getJob(userId, draft.jobId);
+  const row = {
+    id,
+    userId,
+    draftId,
+    jobId: draft.jobId,
+    version,
+    company: draft.company,
+    title: draft.jobTitle,
+    jd: job?.jd ?? '',
+    content,
+    sources: draft.picks.map((pick) => ({
+      factId: pick.factId,
+      text: pick.text,
+      original: pick.original,
+      sources: draft.facts.find((fact) => fact.id === pick.factId)?.sources ?? [],
+      requirementIds: pick.requirementIds,
+    })),
+    docxPath,
+    pdfPath,
+    pageCount,
+    createdAt: now(),
+  };
+  await db.insert(careerFinals).values(row);
+  return { ...(row as unknown as FinalRecord), fileName: finalFileName(row, fullName, '') };
+}
+
+export async function getFinalFile(userId: string, finalId: string, format: 'docx' | 'pdf'): Promise<{ bytes: Buffer; fileName: string }> {
+  const final = await getFinal(userId, finalId);
+  if (!final) throw new Error('定稿不存在');
+  const path = format === 'docx' ? final.docxPath : final.pdfPath;
+  let bytes: Buffer;
+  if (existsSync(path)) {
+    bytes = readFileSync(path);
+  } else {
+    // The file was moved or deleted: render it again from the frozen content.
+    // The version is not consumed again and nothing about the final changes.
+    const rendered = await renderFinal(finalResume(final, final.draftId, userId));
+    bytes = format === 'docx' ? rendered.docx : rendered.pdf;
+    writeFileSync(path, bytes);
+  }
+  const content = final.content as FinalContent;
+  return { bytes, fileName: finalFileName(final, content.fullName, format === 'docx' ? '.docx' : '.pdf') };
+}
+
+// ───────────── mock interview from a final ─────────────
+
+/** Starts practice from a final: the interviewer reads the résumé exactly as it was sent. */
+export async function startInterview(
+  userId: string,
+  finalId: string,
+  interviewers: { type: string; name?: string }[],
+): Promise<{ sessionId: string }> {
+  await dbReady;
+  const final = await getFinal(userId, finalId);
+  if (!final) throw new Error('定稿不存在');
+  if (!interviewers?.length) throw new Error('请选择至少一位面试官');
+  const sessionId = crypto.randomUUID();
+  await db.insert(interviewSessions).values({
+    id: sessionId,
+    userId,
+    resumeId: null,
+    careerFinalId: finalId,
+    resumeSnapshot: (final.content as FinalContent).sections,
+    jobDescription: final.jd,
+    jobTitle: `${final.company} ${final.title}`,
+    selectedInterviewers: interviewers,
+  } as never);
+  for (const [index, interviewer] of interviewers.entries()) {
+    await interviewRepository.createRound({ sessionId, interviewerType: interviewer.type, interviewerConfig: interviewer as never, sortOrder: index });
+  }
+  return { sessionId };
+}

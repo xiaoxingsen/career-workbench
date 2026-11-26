@@ -1,0 +1,227 @@
+import type { Fact, Pick } from './types';
+
+/**
+ * Turns a draft's picks into the sections JadeAI already knows how to edit,
+ * export and interview against. The draft is therefore an ordinary résumé to
+ * the rest of the app, with one extra link back to the job it was made for.
+ */
+
+export interface ResumeSection {
+  type: string;
+  title: string;
+  visible: boolean;
+  content: Record<string, unknown>;
+}
+
+const SECTION_TITLES: Record<string, string> = {
+  personal_info: '个人信息',
+  summary: '个人简介',
+  skills: '专业技能',
+  work_experience: '工作经历',
+  projects: '项目经历',
+  education: '教育背景',
+  实习经历: '实习经历',
+  项目经历: '项目经历',
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
+
+function fieldValue(facts: Fact[], label: string): string {
+  const fact = facts.find((item) => item.section === '基本信息' && item.group === label && item.kind === 'field');
+  if (!fact) return '';
+  return fact.text.replace(/^[^：:]+[：:]\s*/, '').trim();
+}
+
+/** `2024.07` or `2024.7` → `2024-07`, the form the templates print. */
+const isoMonth = (value: string) => {
+  const match = /^(\d{4})(?:\.(\d{1,2}))?$/.exec(value.trim());
+  if (!match) return '';
+  return match[2] ? `${match[1]}-${match[2].padStart(2, '0')}` : match[1];
+};
+
+interface EntryParts {
+  name: string;
+  org: string;
+  role: string;
+  start: string;
+  end: string;
+  current: boolean;
+  subtitle: string;
+}
+
+/** A period printed in front of a heading: `2024.03-2025.03基于三维仿真的…研究`. */
+const LEADING_PERIOD = /^\s*\d{4}\s*[.年/-]\s*\d{1,2}(?:\s*月)?\s*[-–—~～至到]+\s*(?:\d{4}\s*[.年/-]\s*\d{1,2}(?:\s*月)?|至今)\s*/;
+
+/** Splits an experience heading into what a résumé item needs. Falls back to the heading as printed. */
+export function describeEntry(title: Fact | undefined, subtitles: Fact[]): EntryParts {
+  // The period is printed once, on the right; a file that starts its heading
+  // with it must not have it twice.
+  const printed = title?.text ?? '';
+  const heading = title?.entry?.start ? printed.replace(LEADING_PERIOD, '') : printed;
+  const meta = title?.entry;
+  const name = squash(heading.split(/[｜|　]/)[0] ?? heading);
+  const org = meta?.org || name;
+  const role = meta?.title || (meta ? '' : heading);
+  return {
+    name,
+    org,
+    role,
+    start: isoMonth(meta?.start ?? ''),
+    end: isoMonth(meta?.end ?? ''),
+    current: meta?.current ?? false,
+    subtitle: subtitles.map((fact) => fact.text).join('　'),
+  };
+}
+
+const squash = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): ResumeSection[] {
+  const picked = picks.filter((pick) => facts.some((fact) => fact.id === pick.factId));
+  const factOf = new Map(facts.map((fact) => [fact.id, fact]));
+  const sections: ResumeSection[] = [];
+
+  sections.push({
+    type: 'personal_info',
+    title: SECTION_TITLES.personal_info,
+    visible: true,
+    content: {
+      // The line under the name is the job applied for, never a past title.
+      fullName: fieldValue(facts, '姓名'),
+      jobTitle: jobTitle,
+      email: fieldValue(facts, '邮箱'),
+      phone: fieldValue(facts, '电话'),
+      location: fieldValue(facts, '住址'),
+    },
+  });
+
+  const summaryTexts = picked.filter((pick) => factOf.get(pick.factId)?.section === '个人简介').map((pick) => pick.text);
+  if (summaryTexts.length > 0) {
+    sections.push({ type: 'summary', title: SECTION_TITLES.summary, visible: true, content: { text: summaryTexts.join('') } });
+  }
+
+  const skillPicks = picked.filter((pick) => factOf.get(pick.factId)?.section === '专业技能');
+  if (skillPicks.length > 0) {
+    sections.push({
+      type: 'skills',
+      title: SECTION_TITLES.skills,
+      visible: true,
+      content: {
+        categories: skillPicks.map((pick, index) => {
+          const [name, ...rest] = pick.text.split(/[：:]/);
+          return { id: `skill-${index}`, name: squash(name), skills: squash(rest.join('：')).split(/[、，,]/).map((skill) => skill.trim()).filter(Boolean) };
+        }),
+      },
+    });
+  }
+
+  const itemSections: [string, string][] = [
+    ['工作经历', 'work_experience'],
+    ['实习经历', 'work_experience'],
+    ['项目经历', 'projects'],
+  ];
+  for (const [section, type] of itemSections) {
+    const groups = [...new Set(facts.filter((fact) => fact.section === section).map((fact) => fact.group))];
+    const items: Record<string, unknown>[] = [];
+    for (const group of groups) {
+      const members = facts.filter((fact) => fact.group === group);
+      const titlePicks = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'header');
+      const title = titlePicks.map((pick) => factOf.get(pick.factId)).find((fact) => fact?.entry?.org || fact?.entry?.start) ?? factOf.get(titlePicks[0]?.factId ?? '');
+      if (!title && type !== 'projects') continue;
+      const bullets = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'bullet');
+      if (type === 'projects' && bullets.length === 0 && !title) continue;
+      if (type === 'projects' && bullets.length === 0) continue;
+      // Only the subtitles printed with the chosen heading belong to it.
+      const titleFile = title?.sources[0]?.file;
+      const titleBlock = title ? normalizeKey(title.block) : '';
+      const subtitles = title
+        ? picked.map((pick) => factOf.get(pick.factId)).filter((fact): fact is Fact => Boolean(fact && fact.kind === 'header' && fact !== title && fact.sources[0]?.file === titleFile && normalizeKey(fact.block) === titleBlock))
+        : [];
+      const parts = describeEntry(title, subtitles);
+      const common = {
+        id: `item-${group.length}-${parts.name.length}`,
+        startDate: parts.start,
+        endDate: parts.end || null,
+        current: parts.current,
+        description: parts.subtitle,
+        technologies: [] as string[],
+        highlights: bullets.map((pick) => pick.text),
+      };
+      if (type === 'work_experience') {
+        const position = parts.role || parts.name;
+        // Some source files glue "role + company" into one heading with no
+        // separator and no parseable org; printing the same line as both would
+        // repeat it. The heading is kept once, as the position.
+        const company = parts.org && parts.org !== position ? parts.org : '';
+        items.push({ ...common, company, position, location: '' });
+      } else {
+        items.push({ ...common, name: parts.name, url: '' });
+      }
+    }
+    if (items.length > 0) sections.push({ type, title: SECTION_TITLES[section] ?? SECTION_TITLES[type], visible: true, content: { items } });
+  }
+
+  const educationGroups = [...new Set(facts.filter((fact) => fact.section === '教育背景').map((fact) => fact.group))];
+  const education = educationGroups.flatMap((group) => {
+    const titlePicks = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'header');
+    const title = titlePicks.map((pick) => factOf.get(pick.factId)).find((fact) => fact?.entry?.org) ?? factOf.get(titlePicks[0]?.factId ?? '');
+    if (!title) return [];
+    const parts = describeEntry(title, []);
+    const degree = ['博士', '硕士', '本科'].find((level) => parts.role.includes(level)) ?? '';
+    const field = squash(parts.role.replace(degree, ''));
+    const highlights = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'bullet').map((pick) => pick.text);
+    return [{
+      id: `edu-${parts.org}`,
+      institution: parts.org,
+      degree: degree || parts.role,
+      field,
+      startDate: parts.start,
+      endDate: parts.end,
+      highlights,
+    }];
+  });
+  if (education.length > 0) sections.push({ type: 'education', title: SECTION_TITLES.education, visible: true, content: { items: education } });
+
+  // Everything else (科研经历, 荣誉奖项…) is a titled list of entries.
+  const handled = new Set(['基本信息', '个人简介', '专业技能', '工作经历', '实习经历', '项目经历', '教育背景', '求职意向', '补充说明']);
+  for (const section of [...new Set(facts.map((fact) => fact.section))]) {
+    if (handled.has(section)) continue;
+    const groups = [...new Set(facts.filter((fact) => fact.section === section).map((fact) => fact.group))];
+    const items: Record<string, unknown>[] = groups.flatMap((group, index) => {
+      const bullets = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'bullet');
+      if (bullets.length === 0) return [];
+      const title = picked.map((pick) => factOf.get(pick.factId)).find((fact) => fact?.group === group && fact.kind === 'header');
+      return [{ id: `custom-${index}`, title: title?.text ?? group, description: bullets.map((pick) => pick.text).join('\n') }];
+    });
+    if (items.length > 0) sections.push({ type: 'custom', title: section, visible: true, content: { items } });
+  }
+  return sections;
+}
+
+const normalizeKey = (value: string) => value.replace(/\s+/g, '');
+
+/** The résumé as plain lines, in reading order — what the preview and the page estimate are built from. */
+export function plainText(sections: ResumeSection[]): string {
+  const lines: string[] = [];
+  for (const section of sections) {
+    const content = section.content;
+    if (section.type === 'personal_info' && isRecord(content)) {
+      lines.push(String(content.fullName ?? ''), String(content.jobTitle ?? ''), [content.phone, content.email, content.location].filter(Boolean).join(' · '));
+      continue;
+    }
+    if (typeof content.text === 'string' && content.text) lines.push(section.title, content.text);
+    if (Array.isArray(content.categories)) {
+      lines.push(section.title, ...content.categories.map((category) => (isRecord(category) ? `${category.name}：${(category.skills as string[]).join('、')}` : '')));
+    }
+    if (Array.isArray(content.items)) {
+      lines.push(section.title);
+      for (const item of content.items) {
+        if (!isRecord(item)) continue;
+        const period = item.startDate ? `${item.startDate} – ${(item.endDate as string) || '至今'}` : '';
+        lines.push([item.company ?? item.institution ?? item.name ?? item.title, item.position ?? item.degree ?? item.field ?? '', period].filter(Boolean).join(' | '));
+        if (typeof item.description === 'string' && item.description) lines.push(item.description);
+        if (Array.isArray(item.highlights)) lines.push(...item.highlights.map(String));
+      }
+    }
+  }
+  return lines.filter(Boolean).join('\n');
+}

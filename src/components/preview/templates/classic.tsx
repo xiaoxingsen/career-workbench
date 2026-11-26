@@ -83,7 +83,7 @@ function SectionContent({ section, lang }: { section: any; lang?: string }) {
             <div className="flex items-baseline justify-between">
               <div>
                 <span className="font-semibold text-zinc-800 text-sm">{item.position}</span>
-                {item.company && <span className="text-sm text-zinc-600"> at {item.company}</span>}
+                {item.company && <span className="text-sm text-zinc-600">{lang === 'zh' ? '｜' : ' at '}{item.company}</span>}
                 {item.location && <span className="text-sm text-zinc-400"> , {item.location}</span>}
               </div>
               <span className="text-xs text-zinc-400">{item.startDate} - {item.endDate || (item.current ? (lang === 'zh' ? '至今' : 'Present') : '')}</span>

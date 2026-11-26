@@ -129,6 +129,16 @@ interface DocxTheme {
   sidebarLabelColor: string;
   sidebarSections: string[];
   headerInSidebar: boolean;
+  /** Printed in place of an end date for a position still held. Defaults to English. */
+  presentLabel?: string;
+  /**
+   * One-page Chinese résumé: one type step smaller, A4 with the theme's own margins
+   * (the same margin the HTML/PDF export uses) and a tighter vertical rhythm.
+   * Word's default spacing runs ~1.6x the print layout for identical content.
+   */
+  compact: boolean;
+  /** Page margins in twentieths of a point. */
+  pageMargins: { top: number; right: number; bottom: number; left: number };
 }
 
 const FONT_SIZES: Record<string, { body: number; h1: number; h2: number; h3: number }> = {
@@ -157,7 +167,13 @@ function resolveTheme(cfg: unknown, template?: string): DocxTheme {
   if (tc?.accent && !userCfg.accentColor) base.accentColor = tc.accent;
   const t = { ...base, ...userCfg } as typeof DEFAULT_THEME;
 
-  const fs = FONT_SIZES[t.fontSize] || FONT_SIZES.medium;
+  const fsBase = FONT_SIZES[t.fontSize] || FONT_SIZES.medium;
+  const compact = userCfg.compact === true;
+  // One step smaller body (22→20 half-points = 10pt): enough to pull a page back
+  // without the cramped look of smaller type, and it keeps Chinese glyphs legible.
+  const fs = compact
+    ? { body: fsBase.body - 2, h1: fsBase.h1 - 6, h2: fsBase.h2 - 2, h3: fsBase.h3 - 2 }
+    : fsBase;
   const primary = strip(t.primaryColor);
   const accent = strip(t.accentColor);
 
@@ -184,6 +200,14 @@ function resolveTheme(cfg: unknown, template?: string): DocxTheme {
   const headingStyle: HeadingStyle = tc?.headingStyle ?? (headerLight ? 'bottom-border' : 'left-border');
   const itemBorder = tc?.itemBorder ?? !headerLight;
 
+  // The HTML/PDF export pads the page by `margin` px (20px by default); Word's
+  // 0.5in gutters were the largest single reason identical content spilled over.
+  const margin = (t.margin ?? { top: 20, right: 20, bottom: 20, left: 20 }) as {
+    top: number; right: number; bottom: number; left: number;
+  };
+  const pxToTwips = (px: number) => Math.round((Number(px) || 20) * 15);
+  const uniform = (twips: number) => ({ top: twips, right: twips, bottom: twips, left: twips });
+
   return {
     primary, accent, secondary, headerBg, headerText, headerLight,
     headingStyle, headerAlign: tc?.headerAlign ?? 'center', itemBorder,
@@ -193,9 +217,17 @@ function resolveTheme(cfg: unknown, template?: string): DocxTheme {
     h1Size: fs.h1,
     h2Size: fs.h2,
     h3Size: fs.h3,
-    // CSS line-height 1.5 ≈ DOCX 1.15x; use *184 instead of *240 to match visual density
-    lineSpacing: Math.round(t.lineSpacing * 184),
-    sectionSpacing: Math.round((t.sectionSpacing || 16) * 20),
+    // CSS line-height 1.5 ≈ DOCX 1.15x; use *184 instead of *240 to match visual density.
+    // Compact pulls it to ~0.98 lines: Chinese glyphs need the leading, Latin digits don't.
+    lineSpacing: Math.round(t.lineSpacing * (compact ? 156 : 184)),
+    sectionSpacing: Math.round((t.sectionSpacing || 16) * (compact ? 12 : 20)),
+    compact,
+    pageMargins:
+      (tc?.layout ?? 'single') === 'sidebar-left'
+        ? uniform(360)
+        : compact
+          ? { top: pxToTwips(margin.top), right: pxToTwips(margin.right), bottom: pxToTwips(margin.bottom), left: pxToTwips(margin.left) }
+          : uniform(720),
     layout: tc?.layout ?? 'single',
     sidebarWidth: tc?.sidebarWidth ?? 35,
     sidebarBg: tc?.sidebarBg ? strip(tc.sidebarBg) : 'F4F4F5',
@@ -227,6 +259,11 @@ function run(
   });
 }
 
+/** Vertical gap in twentieths of a point; a compact résumé breathes less between items. */
+function gap(theme: DocxTheme, normal: number, compactGap: number): number {
+  return theme.compact ? compactGap : normal;
+}
+
 function bodyPara(text: string, theme: DocxTheme, extra?: { before?: number; after?: number }): Paragraph {
   return new Paragraph({
     children: [run(text, theme)],
@@ -238,7 +275,10 @@ function bullet(text: string, theme: DocxTheme): Paragraph {
   return new Paragraph({
     children: [run(text, theme)],
     bullet: { level: 0 },
-    spacing: { line: theme.lineSpacing, after: 40 },
+    // Word hangs bullets 0.25in in by default; a compact résumé pulls them in so the
+    // wrapped second line does not waste a third of the column.
+    indent: theme.compact ? { left: 220, hanging: 220 } : undefined,
+    spacing: { line: theme.lineSpacing, after: gap(theme, 40, 0) },
   });
 }
 
@@ -269,7 +309,7 @@ function matchingBorders(color: string): ITableCellBorders {
   return { top: b, bottom: b, left: b, right: b };
 }
 
-function borderedItem(children: DocxChild[], borderColor: string): Table {
+function borderedItem(children: DocxChild[], borderColor: string, theme: DocxTheme): Table {
   return new Table({
     borders: TableBorders.NONE,
     rows: [new TableRow({
@@ -281,7 +321,7 @@ function borderedItem(children: DocxChild[], borderColor: string): Table {
           bottom: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
           right: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
         },
-        margins: { left: 120, top: 40, bottom: 40, right: 0 },
+        margins: { left: theme.compact ? 80 : 120, top: gap(theme, 40, 10), bottom: gap(theme, 40, 10), right: 0 },
       })],
     })],
     width: { size: 100, type: WidthType.PERCENTAGE },
@@ -293,9 +333,9 @@ function spacer(after = 100): Paragraph {
 }
 
 /** Optionally wrap item children in a left-border cell */
-function wrapItem(children: DocxChild[], borderColor: string, useBorder: boolean): DocxChild[] {
-  if (useBorder) return [borderedItem(children, borderColor), spacer(60)];
-  return [...children, spacer(80)];
+function wrapItem(children: DocxChild[], borderColor: string, useBorder: boolean, theme: DocxTheme): DocxChild[] {
+  if (useBorder) return [borderedItem(children, borderColor, theme), spacer(gap(theme, 60, 20))];
+  return [...children, spacer(gap(theme, 80, 20))];
 }
 
 // ─── Section heading (3 variants) ────────────────────────────
@@ -305,7 +345,7 @@ function sectionHeading(title: string, theme: DocxTheme): DocxChild[] {
     case 'plain':
       return [new Paragraph({
         children: [run(title.toUpperCase(), theme, { size: theme.bodySize - 2, bold: true, color: theme.accent })],
-        spacing: { before: theme.sectionSpacing, after: 80 },
+        spacing: { before: theme.sectionSpacing, after: gap(theme, 80, 30) },
       })];
     case 'bg-badge': {
       const textColor = isDark(theme.accent) ? 'FFFFFF' : '222222';
@@ -325,7 +365,7 @@ function sectionHeading(title: string, theme: DocxTheme): DocxChild[] {
           })],
           width: { size: 100, type: WidthType.PERCENTAGE },
         }),
-        spacer(120),
+        spacer(gap(theme, 120, 40)),
       ];
     }
     case 'bottom-border':
@@ -395,7 +435,7 @@ function buildHeaderDark(info: PersonalInfoContent, theme: DocxTheme): DocxChild
   if (info.jobTitle) {
     headerParas.push(new Paragraph({
       children: [run(info.jobTitle, theme, { size: theme.h3Size, color: theme.accent })],
-      spacing: { after: 160 },
+      spacing: { after: gap(theme, 160, 60) },
     }));
   }
   const parts = buildContactParts(info);
@@ -408,7 +448,7 @@ function buildHeaderDark(info: PersonalInfoContent, theme: DocxTheme): DocxChild
   const bg = theme.headerBg;
   const shading = { type: ShadingType.CLEAR, fill: bg, color: 'auto' };
   const cellBorders = matchingBorders(bg);
-  const cellMargins = { top: 300, bottom: 300, left: 400, right: 400 };
+  const cellMargins = { top: gap(theme, 300, 120), bottom: gap(theme, 300, 120), left: 400, right: 400 };
   const img = info.avatar ? tryParseImage(info.avatar) : null;
 
   let headerTable: Table;
@@ -453,7 +493,7 @@ function buildHeaderDark(info: PersonalInfoContent, theme: DocxTheme): DocxChild
   return [headerTable, new Paragraph({
     spacing: { before: 0, after: 0 },
     border: { bottom: { style: BorderStyle.SINGLE, size: 6, color: theme.accent } },
-  }), spacer(160)];
+  }), spacer(gap(theme, 160, 60))];
 }
 
 function buildHeaderLight(info: PersonalInfoContent, theme: DocxTheme): DocxChild[] {
@@ -464,14 +504,14 @@ function buildHeaderLight(info: PersonalInfoContent, theme: DocxTheme): DocxChil
     res.push(new Paragraph({
       children: [run(info.fullName, theme, { size: theme.h1Size, bold: theme.headerAlign !== 'left', color: theme.primary })],
       alignment: align,
-      spacing: { after: 60 },
+      spacing: { after: gap(theme, 60, 20) },
     }));
   }
   if (info.jobTitle) {
     res.push(new Paragraph({
       children: [run(info.jobTitle, theme, { size: theme.h3Size, color: '52525b' })],
       alignment: align,
-      spacing: { after: 100 },
+      spacing: { after: gap(theme, 100, 30) },
     }));
   }
   const parts = buildContactParts(info);
@@ -479,7 +519,7 @@ function buildHeaderLight(info: PersonalInfoContent, theme: DocxTheme): DocxChil
     res.push(new Paragraph({
       children: [run(parts.join('   '), theme, { size: theme.bodySize - 2, color: '52525b' })],
       alignment: align,
-      spacing: { after: 60 },
+      spacing: { after: gap(theme, 60, 20) },
     }));
   }
 
@@ -490,7 +530,7 @@ function buildHeaderLight(info: PersonalInfoContent, theme: DocxTheme): DocxChil
       border: { bottom: { style: BorderStyle.SINGLE, size: 4, color: theme.accent, space: 4 } },
     }));
   }
-  res.push(spacer(120));
+  res.push(spacer(gap(theme, 120, 40)));
 
   return res;
 }
@@ -513,23 +553,34 @@ function buildWorkExperience(c: WorkExperienceContent, title: string, theme: Doc
   const res: DocxChild[] = [...sectionHeading(title, theme)];
   for (const item of c.items || []) {
     const dateStr = item.current
-      ? `${safe(item.startDate)} - Present`
+      ? `${safe(item.startDate)} - ${theme.presentLabel ?? 'Present'}`
       : `${safe(item.startDate)} - ${safe(item.endDate)}`;
 
     const itemChildren: DocxChild[] = [];
 
-    itemChildren.push(twoColRow(
-      [run(safe(item.position), theme, { bold: true, size: theme.h3Size, color: theme.primary })],
-      [run(dateStr, theme, { color: '71717a', size: theme.bodySize - 2 })],
-    ));
-
     const companyParts = [safe(item.company)];
     if (item.location) companyParts.push(item.location);
-    if (item.company) {
-      itemChildren.push(new Paragraph({
-        children: [run(companyParts.join(' · '), theme, { color: theme.accent })],
-        spacing: { after: 60 },
-      }));
+    const companyLine = item.company ? companyParts.join(' · ') : '';
+
+    if (theme.compact) {
+      // One line per position — "职位 · 公司 · 地点" left, dates right. The default
+      // layout spends a whole extra line on the company, which is a page's worth
+      // across a career of five entries.
+      const left: TextRun[] = [run(safe(item.position), theme, { bold: true, size: theme.h3Size, color: theme.primary })];
+      if (companyLine) left.push(run(` · ${companyLine}`, theme, { color: theme.accent }));
+      itemChildren.push(twoColRow(left, [run(dateStr, theme, { color: '71717a', size: theme.bodySize - 2 })]));
+    } else {
+      itemChildren.push(twoColRow(
+        [run(safe(item.position), theme, { bold: true, size: theme.h3Size, color: theme.primary })],
+        [run(dateStr, theme, { color: '71717a', size: theme.bodySize - 2 })],
+      ));
+
+      if (item.company) {
+        itemChildren.push(new Paragraph({
+          children: [run(companyLine, theme, { color: theme.accent })],
+          spacing: { after: gap(theme, 60, 20) },
+        }));
+      }
     }
 
     if (item.description) itemChildren.push(bodyPara(item.description, theme, { before: 40, after: 40 }));
@@ -546,7 +597,7 @@ function buildWorkExperience(c: WorkExperienceContent, title: string, theme: Doc
 
     for (const h of item.highlights || []) { if (h) itemChildren.push(bullet(h, theme)); }
 
-    res.push(...wrapItem(itemChildren, theme.accent, theme.itemBorder));
+    res.push(...wrapItem(itemChildren, theme.accent, theme.itemBorder, theme));
   }
   return res;
 }
@@ -557,20 +608,29 @@ function buildEducation(c: EducationContent, title: string, theme: DocxTheme): D
     const dateStr = `${safe(item.startDate)} - ${safe(item.endDate)}`;
     const itemChildren: DocxChild[] = [];
 
-    itemChildren.push(new Paragraph({
-      children: [run(safe(item.institution), theme, { bold: true, size: theme.h3Size, color: theme.primary })],
-      spacing: { after: 40 },
-    }));
+    if (theme.compact) {
+      // One line per degree — "学校 · 学位 · 专业" left, dates right — instead of
+      // three stacked lines.
+      const left: TextRun[] = [run(safe(item.institution), theme, { bold: true, size: theme.h3Size, color: theme.primary })];
+      const degreeParts = [safe(item.degree), safe(item.field)].filter(Boolean);
+      if (degreeParts.length) left.push(run(` · ${degreeParts.join(' · ')}`, theme));
+      itemChildren.push(twoColRow(left, [run(dateStr, theme, { color: '71717a', size: theme.bodySize - 2 })]));
+    } else {
+      itemChildren.push(new Paragraph({
+        children: [run(safe(item.institution), theme, { bold: true, size: theme.h3Size, color: theme.primary })],
+        spacing: { after: gap(theme, 40, 10) },
+      }));
 
-    itemChildren.push(new Paragraph({
-      children: [run(`${safe(item.degree)}${item.field ? ` - ${item.field}` : ''}`, theme)],
-      spacing: { after: 40 },
-    }));
+      itemChildren.push(new Paragraph({
+        children: [run(`${safe(item.degree)}${item.field ? ` - ${item.field}` : ''}`, theme)],
+        spacing: { after: gap(theme, 40, 10) },
+      }));
 
-    itemChildren.push(new Paragraph({
-      children: [run(dateStr, theme, { color: '71717a', size: theme.bodySize - 2 })],
-      spacing: { after: 40 },
-    }));
+      itemChildren.push(new Paragraph({
+        children: [run(dateStr, theme, { color: '71717a', size: theme.bodySize - 2 })],
+        spacing: { after: gap(theme, 40, 10) },
+      }));
+    }
 
     if (item.gpa) {
       itemChildren.push(new Paragraph({
@@ -584,7 +644,7 @@ function buildEducation(c: EducationContent, title: string, theme: DocxTheme): D
 
     for (const h of item.highlights || []) { if (h) itemChildren.push(bullet(h, theme)); }
 
-    res.push(...wrapItem(itemChildren, theme.secondary, theme.itemBorder));
+    res.push(...wrapItem(itemChildren, theme.secondary, theme.itemBorder, theme));
   }
   return res;
 }
@@ -598,7 +658,7 @@ function buildSkills(c: SkillsContent, title: string, theme: DocxTheme): DocxChi
         run(`${safe(cat.name)}: `, theme, { bold: true, color: theme.primary }),
         run(cat.skills.join(', '), theme),
       ],
-      spacing: { after: 60, line: theme.lineSpacing },
+      spacing: { after: gap(theme, 60, 20), line: theme.lineSpacing },
     }));
   }
   return res;
@@ -631,7 +691,7 @@ function buildProjects(c: ProjectsContent, title: string, theme: DocxTheme): Doc
 
     for (const h of item.highlights || []) { if (h) itemChildren.push(bullet(h, theme)); }
 
-    res.push(...wrapItem(itemChildren, theme.accent, theme.itemBorder));
+    res.push(...wrapItem(itemChildren, theme.accent, theme.itemBorder, theme));
   }
   return res;
 }
@@ -642,13 +702,13 @@ function buildCertifications(c: CertificationsContent, title: string, theme: Doc
     const itemChildren: DocxChild[] = [];
     const parts: TextRun[] = [run(safe(item.name), theme, { bold: true, color: theme.primary })];
     if (item.issuer) parts.push(run(` — ${safe(item.issuer)}`, theme, { color: '666666' }));
-    itemChildren.push(new Paragraph({ children: parts, spacing: { after: 20 } }));
+    itemChildren.push(new Paragraph({ children: parts, spacing: { after: gap(theme, 20, 0) } }));
     if (item.date) {
       itemChildren.push(new Paragraph({
         children: [run(safe(item.date), theme, { color: '71717a', size: theme.bodySize - 2 })],
       }));
     }
-    res.push(...wrapItem(itemChildren, theme.secondary, theme.itemBorder));
+    res.push(...wrapItem(itemChildren, theme.secondary, theme.itemBorder, theme));
   }
   return res;
 }
@@ -661,7 +721,7 @@ function buildLanguages(c: LanguagesContent, title: string, theme: DocxTheme): D
         run(`${safe(item.language)}: `, theme, { bold: true, color: theme.primary }),
         run(safe(item.proficiency), theme),
       ],
-      spacing: { after: 60 },
+      spacing: { after: gap(theme, 60, 20) },
     }));
   }
   return res;
@@ -684,7 +744,7 @@ function buildGitHub(c: GitHubContent, title: string, theme: DocxTheme): DocxChi
         spacing: { after: 80 },
       }));
     }
-    res.push(...wrapItem(itemChildren, theme.accent, theme.itemBorder));
+    res.push(...wrapItem(itemChildren, theme.accent, theme.itemBorder, theme));
   }
   return res;
 }
@@ -740,7 +800,7 @@ function buildCustom(c: CustomContent, title: string, theme: DocxTheme): DocxChi
       [run(safe(item.date), theme, { color: '71717a' })],
     ));
     if (item.description) itemChildren.push(bodyPara(item.description, theme, { before: 40, after: 40 }));
-    res.push(...wrapItem(itemChildren, theme.accent, theme.itemBorder));
+    res.push(...wrapItem(itemChildren, theme.accent, theme.itemBorder, theme));
   }
   return res;
 }
@@ -1041,6 +1101,8 @@ function buildMainSection(section: Section, theme: DocxTheme, qrImages: Map<stri
 
 export async function generateDocxBuffer(resume: ResumeWithSections): Promise<Buffer> {
   const theme = resolveTheme(resume.themeConfig, resume.template);
+  // A résumé written in Chinese says "至今", whatever language the tool itself speaks.
+  if (resume.language === 'zh') theme.presentLabel = '至今';
   const info = getPersonalInfo(resume);
   const sections = visibleSections(resume);
 
@@ -1071,12 +1133,15 @@ export async function generateDocxBuffer(resume: ResumeWithSections): Promise<Bu
     }
   }
 
-  const margin = theme.layout === 'sidebar-left' ? 360 : 720;
-
   const doc = new Document({
     sections: [{
       properties: {
-        page: { margin: { top: margin, right: margin, bottom: margin, left: margin } },
+        page: {
+          // Chinese résumés are printed on A4; Word's Letter default also made the
+          // pagination differ from the PDF for the same content.
+          ...(theme.compact ? { size: { width: 11906, height: 16838 } } : {}),
+          margin: theme.pageMargins,
+        },
       },
       children,
     }],

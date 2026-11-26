@@ -1,0 +1,36 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { requireUser, unauthorized, failure } from '@/lib/career/http';
+import * as service from '@/lib/career/service';
+
+export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  try {
+    const userId = await requireUser(request);
+    if (!userId) return unauthorized();
+    const { id } = await params;
+    const draft = await service.getDraft(userId, id);
+    return draft ? NextResponse.json(draft) : NextResponse.json({ error: '稿件不存在' }, { status: 404 });
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+/** Keeps, takes out, restores, rewords or reorders paragraphs, then fits the page again. */
+export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  try {
+    const userId = await requireUser(request);
+    if (!userId) return unauthorized();
+    const { id } = await params;
+    const body = await request.json();
+    const list = (key: string) => (Array.isArray(body[key]) ? body[key].map(String) : undefined);
+    return NextResponse.json(await service.reviseDraft(userId, id, {
+      pinned: list('pinned'),
+      removed: list('removed'),
+      order: list('order'),
+      restore: list('restore'),
+      unremoved: list('unremoved'),
+      edits: body.edits && typeof body.edits === 'object' ? body.edits : undefined,
+    }));
+  } catch (error) {
+    return failure(error);
+  }
+}

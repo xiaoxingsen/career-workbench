@@ -1,0 +1,75 @@
+import { getAIHeaders } from '@/stores/settings-store';
+
+/**
+ * Calls to the career workbench's own routes. Same local-user header every
+ * other page sends; the model settings are attached only where the user agreed
+ * to use the model.
+ */
+
+function localHeaders(): Record<string, string> {
+  const fingerprint = typeof window !== 'undefined' ? localStorage.getItem('jade_fingerprint') : null;
+  return fingerprint ? { 'x-fingerprint': fingerprint } : {};
+}
+
+export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const isForm = init.body instanceof FormData;
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      ...(isForm ? {} : { 'Content-Type': 'application/json' }),
+      ...localHeaders(),
+      ...(init.headers as Record<string, string> | undefined),
+    },
+  });
+  if (res.ok) {
+    if (res.status === 204) return undefined as T;
+    return (await res.json()) as T;
+  }
+  const data = (await res.json().catch(() => ({}))) as { error?: string; serverRevision?: number };
+  const error = new Error(data.error || `请求失败（${res.status}）`) as Error & { status?: number; serverRevision?: number };
+  error.status = res.status;
+  error.serverRevision = data.serverRevision;
+  throw error;
+}
+
+export const post = <T,>(path: string, body?: unknown, headers?: Record<string, string>) =>
+  request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body), headers });
+
+export const put = <T,>(path: string, body: unknown) =>
+  request<T>(path, { method: 'PUT', body: body === undefined ? undefined : JSON.stringify(body) });
+
+/** The model's settings, when the user has configured one; empty otherwise. */
+export function modelHeaders(): Record<string, string> {
+  const headers = getAIHeaders();
+  return headers['x-api-key'] ? headers : {};
+}
+
+export function hasModel(): boolean {
+  return Boolean(getAIHeaders()['x-api-key']);
+}
+
+/** Saves a final's Word or PDF file under the name the app gives it. */
+export async function downloadFinal(finalId: string, format: 'docx' | 'pdf'): Promise<string> {
+  const res = await fetch(`/api/career/finals/${finalId}/download?format=${format}`, { headers: localHeaders() });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || '下载失败');
+  }
+  const disposition = res.headers.get('content-disposition') ?? '';
+  const encoded = /filename="?([^";]+)"?/.exec(disposition)?.[1];
+  const name = encoded ? decodeURIComponent(encoded) : `简历.${format}`;
+  const url = URL.createObjectURL(await res.blob());
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = name;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  return name;
+}
+
+export const formatTime = (value: string | Date) => {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { hour12: false });
+};

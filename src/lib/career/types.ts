@@ -1,0 +1,225 @@
+/**
+ * Shared types for the career workbench (母简历 → 岗位稿 → 投递定稿 → 模拟面试).
+ *
+ * Naming follows the implementation plan:
+ *   母稿修订 master revision · 岗位 job · 公司资料 company research ·
+ *   岗位草稿 draft · 投递定稿 final · 面试会话 interview session
+ */
+
+/** How a paragraph proves it was delivered. Never invented: read off the text, or corrected by the user. */
+export type DeliveryState = 'live' | 'pilot' | 'prototype' | 'plan' | 'learning' | 'unknown';
+
+/** One place a paragraph was found in the user's materials. */
+/** The note a paragraph carries once the user settled a conflict on this wording. */
+export const APPROVED_NOTE = '你已核准这种写法';
+/** The note a paragraph carries once the user rewrote it themselves on the master résumé page. */
+export const EDITED_NOTE = '你修改过';
+
+export interface FactSource {
+  /** File name as the user knows it, e.g. `肖凯产品经理.docx`, or `手工粘贴`. */
+  file: string;
+  /** Position inside that file, e.g. `第 12 段`, `表格 2 第 1 行`, `第 3 行`. */
+  location: string;
+  /** Last-modified time of the file, ISO. Decides which wording counts as the most recent. */
+  modifiedAt?: string;
+}
+
+/** Structured attributes parsed from a header line such as `顺丰 | 产品经理 | 2024.07—至今`. */
+export interface EntryMeta {
+  org: string;
+  title: string;
+  /** ISO-like `YYYY.MM` strings, lower precision kept as written. Empty when not found. */
+  start: string;
+  end: string;
+  current: boolean;
+}
+
+export type FactKind = 'field' | 'header' | 'bullet';
+
+/** One paragraph of the master resume. The unit of selection, provenance and confirmation. */
+export interface Fact {
+  /** Stable per content within a revision; preserved when the user edits the text in place. */
+  id: string;
+  /** Section name, normalised through SECTION_ALIASES, e.g. `工作经历`. */
+  section: string;
+  /** The experience or entry the paragraph belongs to, e.g. `顺丰速运 | 产品经理 | 2024.07—至今`. */
+  group: string;
+  /** The heading as printed in the source file. Two files word one experience differently, so this is what ties their paragraphs together. */
+  block: string;
+  kind: FactKind;
+  text: string;
+  /** User-managed labels, used by local selection alongside the text itself. */
+  tags: string[];
+  /** Only confirmed paragraphs may enter an automatic draft. */
+  confirmed: boolean;
+  /** Confirmed on the user's behalf from the most recent wording, pending their review. Never exported as final. */
+  provisional?: boolean;
+  /** Why a paragraph is (not) confirmed, shown in the UI. */
+  note?: string;
+  /** Set when the user resolved a conflict in favour of another wording. Hidden from generation. */
+  archived?: boolean;
+  delivery: DeliveryState;
+  /** Numbers with their units exactly as written, e.g. `13 名`, `4.5 天`. Used to keep rewrites honest. */
+  numbers: string[];
+  sources: FactSource[];
+  /** Present on header facts when the line could be parsed. */
+  entry?: EntryMeta;
+}
+
+export type ConflictType = 'title' | 'date' | 'field' | 'metric';
+
+export interface ConflictCandidate {
+  factIds: string[];
+  text: string;
+  sources: FactSource[];
+}
+
+/** Two or more wordings of the same fact in the materials that the user has not reconciled yet. */
+export interface Conflict {
+  id: string;
+  type: ConflictType;
+  /** The experience or field the wording disagrees about. */
+  subject: string;
+  candidates: ConflictCandidate[];
+  /** The one candidate the user confirmed. */
+  chosenFactId?: string;
+}
+
+export interface MasterRevision {
+  revision: number;
+  facts: Fact[];
+  conflicts: Conflict[];
+  note: string;
+  createdAt: string;
+}
+
+/** A requirement clause cut out of the JD. `text` is always the original sentence. */
+export interface Requirement {
+  id: string;
+  /** 职责 = what the job does; 硬性要求 = must have; 加分项 = nice to have. */
+  kind: '职责' | '硬性要求' | '加分项';
+  text: string;
+  /** Requirement-specific concepts found in the clause, e.g. `客服`, `原型`. */
+  concepts: string[];
+}
+
+export interface CompanySource {
+  url: string;
+  title: string;
+  readAt: string;
+  excerpt: string;
+  /** true when the page is on a domain we could tie to the company by more than a name match. */
+  official: boolean;
+}
+
+export type ResearchStatus = 'official' | 'candidates' | 'unverified' | 'failed' | 'skipped';
+
+export interface CompanyResearch {
+  status: ResearchStatus;
+  /** What the company does, in the site's own words, trimmed for matching. */
+  background: string;
+  sources: CompanySource[];
+  /** Candidates the user may pick from when only a name match was possible. */
+  candidates: { url: string; title: string }[];
+  message: string;
+}
+
+export interface Job {
+  id: string;
+  company: string;
+  title: string;
+  jd: string;
+  link: string;
+  requirements: Requirement[];
+  research: CompanyResearch;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** How one requirement is answered by the user's material. */
+export type EvidenceType = 'direct' | 'transferable' | 'gap';
+
+export interface Pick {
+  factId: string;
+  /** The sentence as it appears in the draft. Equals the original unless the user or the model changed it. */
+  text: string;
+  /** Original master text, so 换回原文 never needs a round trip. */
+  original: string;
+  /** Requirement ids this paragraph answers. Empty for identity, education and employer lines. */
+  requirementIds: string[];
+  reason: string;
+  /** Set when the user replaced an automatic choice with this paragraph. */
+  pinned?: boolean;
+}
+
+export interface Evidence {
+  requirementId: string;
+  type: EvidenceType;
+  factIds: string[];
+  note: string;
+}
+
+/** Which engine produced the draft. Shown to the user, never hidden. */
+export type DraftMode = 'model' | 'local';
+
+export interface Draft {
+  id: string;
+  company: string;
+  jobTitle: string;
+  /** True when a disputed title, date or contact field is used provisionally. Never finalised without the user's review. */
+  provisional: boolean;
+  jobId: string;
+  /** The editable JadeAI resume backing this draft. */
+  resumeId: string;
+  version: number;
+  masterRevision: number;
+  pages: 1 | 2;
+  mode: DraftMode;
+  template: string;
+  /** Snapshot of every master paragraph the draft may draw on, as of that revision. */
+  facts: Fact[];
+  picks: Pick[];
+  /** What the user decided on top of the automatic selection, replayed whenever the draft is rebuilt. */
+  overrides: Overrides;
+  evidence: Evidence[];
+  /** Requirements with no evidence, kept inside the tool and never exported. */
+  gaps: string[];
+  /** Result of rendering the draft: actual page count of the PDF. */
+  pageCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** The user's decisions on top of the automatic selection. */
+export interface Overrides {
+  /** Paragraphs kept by hand, even if the engine would not have chosen them. */
+  pinned?: string[];
+  /** Paragraphs taken out; not chosen again when the draft is rebuilt. */
+  removed?: string[];
+  /** factId → the sentence the user typed instead of the original. */
+  edits?: Record<string, string>;
+  /** factIds in the order the user arranged them. */
+  order?: string[];
+  /** factIds whose wording goes back to the original. */
+  restore?: string[];
+  /** Paragraphs taken out earlier that the user wants back (and kept). */
+  unremoved?: string[];
+}
+
+export interface FinalRecord {
+  id: string;
+  draftId: string;
+  jobId: string;
+  version: number;
+  company: string;
+  title: string;
+  /** Job description as it was when the application was finalised. */
+  jd: string;
+  /** Resume title and sections exactly as finalised. */
+  content: { title: string; template: string; sections: unknown[] };
+  sources: { factId: string; text: string; original: string; sources: FactSource[]; requirementIds: string[] }[];
+  docxPath: string;
+  pdfPath: string;
+  pageCount: number;
+  createdAt: string;
+}
