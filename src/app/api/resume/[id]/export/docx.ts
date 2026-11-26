@@ -346,6 +346,9 @@ function sectionHeading(title: string, theme: DocxTheme): DocxChild[] {
       return [new Paragraph({
         children: [run(title.toUpperCase(), theme, { size: theme.bodySize - 2, bold: true, color: theme.accent })],
         spacing: { before: theme.sectionSpacing, after: gap(theme, 80, 30) },
+        // A heading alone at the top of a page leaves the page before it mostly
+        // empty; Word keeps it with the first line of its section instead.
+        keepNext: true,
       })];
     case 'bg-badge': {
       const textColor = isDark(theme.accent) ? 'FFFFFF' : '222222';
@@ -357,6 +360,7 @@ function sectionHeading(title: string, theme: DocxTheme): DocxChild[] {
             children: [new TableCell({
               children: [new Paragraph({
                 children: [run(title.toUpperCase(), theme, { size: theme.h2Size, bold: true, color: textColor })],
+                keepNext: true,
               })],
               shading: { type: ShadingType.CLEAR, fill: theme.accent, color: 'auto' },
               borders: matchingBorders(theme.accent),
@@ -375,6 +379,7 @@ function sectionHeading(title: string, theme: DocxTheme): DocxChild[] {
         border: {
           bottom: { style: BorderStyle.SINGLE, size: 4, color: theme.accent, space: 4 },
         },
+        keepNext: true,
       })];
     case 'left-border':
     default:
@@ -385,6 +390,7 @@ function sectionHeading(title: string, theme: DocxTheme): DocxChild[] {
           left: { style: BorderStyle.SINGLE, size: 18, color: theme.accent, space: 8 },
         },
         indent: { left: 120 },
+        keepNext: true,
       })];
   }
 }
