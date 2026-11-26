@@ -1,5 +1,6 @@
 import { generateText, type LanguageModel } from 'ai';
-import { detectDelivery, extractNumbers } from './text';
+import { conceptsOf } from './lexicon';
+import { detectDelivery, extractNumbers, similarity } from './text';
 import type { Fact, Requirement } from './types';
 
 /**
@@ -42,6 +43,13 @@ export function rewriteIsHonest(original: string, rewrite: string): boolean {
   if ((original.match(SCOPE) ?? []).length !== (clean.match(SCOPE) ?? []).length) return false;
   // 上线 is not 试点 is not 原型: the state of delivery may never change.
   if (detectDelivery(original) !== detectDelivery(clean)) return false;
+  // Figures, negations and delivery state all survive a sentence that changed
+  // its subject: "整理客服工单" → "主导自动驾驶研发" passes every check above.
+  // Wording may change, the thing being talked about may not.
+  const before = conceptsOf(original);
+  const after = conceptsOf(clean);
+  const shared = [...after].filter((concept) => before.has(concept));
+  if (after.size > 0 && shared.length === 0 && similarity(original, clean) < 0.35) return false;
   return true;
 }
 

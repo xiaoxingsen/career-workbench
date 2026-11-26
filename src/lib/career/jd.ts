@@ -13,7 +13,11 @@ import type { Requirement } from './types';
 
 /** Headings that tell whether what follows is the job's duties or what it demands. */
 const DUTY_HEADING = /岗位描述|岗位职责|工作职责|职位描述|职责描述|工作内容|你将负责|responsibilities|duties/i;
-const REQUIREMENT_HEADING = /任职要求|职位要求|岗位要求|任职资格|要求|技能|经验|学历|qualifications|requirements/i;
+// A heading is a label and nothing else. "经验" or "技能" inside a sentence
+// ("至少五年采购经验") is content, so each alternative has to match the whole
+// line — otherwise the sentence is swallowed and the requirement disappears.
+const REQUIREMENT_HEADING =
+  /^(?:任职要求|职位要求|岗位要求|任职资格|技能要求|经验要求|学历要求|要求|职位描述|岗位职责|工作职责|职责描述|工作内容|qualifications?|requirements?|skills?)$/i;
 
 /** List markers and label prefixes are not part of the sentence: `3. `, `· `, `经验：`. */
 const LEAD = /^(?:[（(]?\d{1,2}[）).、.]|[·•・\-–—*]|[一二三四五六七八九十]+、)\s*/;
@@ -46,12 +50,14 @@ export function splitRequirements(jd: string): Requirement[] {
   for (const rawLine of jd.split(/\r?\n/)) {
     const line = squash(rawLine);
     if (!line) continue;
-    // A heading on its own decides how the lines after it are classified.
-    if (DUTY_HEADING.test(line) && normalize(line).length <= 24 && !/[。；;]/.test(line)) {
+    // A heading on its own decides how the lines after it are classified. The
+    // colon ("任职要求：") belongs to the label, not to its text.
+    const label = line.replace(/[：:]+$/, '').trim();
+    if (DUTY_HEADING.test(label) && normalize(label).length <= 24 && !/[。；;]/.test(label)) {
       underRequirements = false;
       continue;
     }
-    if (REQUIREMENT_HEADING.test(line) && normalize(line).length <= 24 && !/[。；;]/.test(line)) {
+    if (REQUIREMENT_HEADING.test(label) && normalize(label).length <= 24 && !/[。；;]/.test(label)) {
       underRequirements = true;
       continue;
     }

@@ -45,8 +45,68 @@ export const PAGE_BUDGET_CHARS = 1150;
 const EVIDENCE_WEIGHT = 1;
 const TRANSFERABLE_SHARE = 0.4;
 const LEARNING_SHARE = 0.5;
-const BACKGROUND_BOOST = 0.12;
+const BACKGROUND_BOOST = 0.35;
 const SOFT_SKILLS = '软性素质';
+/**
+ * Names of products and technologies, as opposed to the name of a company or of
+ * its own product: "熟悉 Python" can be checked, "负责 Udesk 智能客服系统" cannot.
+ * Only these turn a missing word into a reported gap.
+ */
+const KNOWN_TOOLS = new Set([
+  'python', 'sql', 'mysql', 'postgresql', 'oracle', 'excel', 'vba', 'ppt', 'tableau', 'powerbi',
+  'kubernetes', 'k8s', 'docker', 'java', 'javascript', 'typescript', 'golang', 'matlab', 'scala',
+  'spark', 'hive', 'hadoop', 'flink', 'axure', 'visio', 'figma', 'sketch', 'xmind', 'jira',
+  'confluence', 'git', 'linux', 'aws', 'azure', 'gcp', 'tensorflow', 'pytorch', 'sklearn',
+  'pandas', 'numpy', 'react', 'vue',
+]);
+
+/** Shingles that say nothing about what a company does; matching on them would rank by filler. */
+const FILLER_SHINGLES = new Set([
+  '公司', '本公', '主营', '业务', '负责', '相关', '参与', '工作', '产品', '系统', '数据', '项目',
+  '管理', '经验', '能力', '熟悉', '了解', '具备', '优先', '团队', '方面', '进行', '通过', '以及',
+  '我们', '你们', '服务', '解决', '方案', '设计', '推动', '支持', '完成', '提升', '优化',
+  // Fragments of a company name ("…科技有限公司") say who the employer is, not what it does.
+  '有限', '限公', '责任', '股份', '集团', '科技', '核心',
+  // Where a company sits is not what it does.
+  '深圳', '北京', '上海', '广州', '杭州', '成都', '武汉', '苏州', '南京', '东莞', '佛山', '中国',
+]);
+
+/**
+ * Product and technology names a sentence asks for by name. A concept says the
+ * paragraph is about data work; only the word itself says whether that work was
+ * done in Python or in a spreadsheet.
+ */
+const NAMED_TOOL = /[A-Za-z][A-Za-z0-9+#.-]{1,}/g;
+const TOOL_STOPWORDS = new Set(['and', 'the', 'for', 'with', 'etc', 'or', 'to', 'of', 'in', 'on', 'ai', 'bi']);
+
+function namedTools(text: string): string[] {
+  const found = (text.match(NAMED_TOOL) ?? [])
+    .map((raw) => raw.replace(/[.]+$/, ''))
+    .filter((raw) => raw.length >= 2 && !TOOL_STOPWORDS.has(raw.toLowerCase()) && KNOWN_TOOLS.has(raw.toLowerCase()));
+  return [...new Set(found)];
+}
+
+/**
+ * Two-character shingles. A catalogue concept is the cleanest signal that a
+ * paragraph belongs to the company's field, but the lexicon cannot know every
+ * industry; overlapping wording ("仓储配送") still shows it. Without this the
+ * background only ever matched when it happened to contain a known concept.
+ */
+function shingles(text: string): Set<string> {
+  const clean = normalize(text).replace(/[^\p{Script=Han}a-z0-9]/gu, ' ');
+  const out = new Set<string>();
+  for (const chunk of clean.split(/\s+/)) {
+    if (!chunk) continue;
+    // Words only: two Han characters. Dates ("2023.09") and Latin fragments
+    // would otherwise match every paragraph that carries a year.
+    for (let i = 0; i + 1 < chunk.length; i += 1) {
+      const pair = chunk.slice(i, i + 2);
+      if (/^[\u4e00-\u9fff]{2}$/.test(pair)) out.add(pair);
+    }
+  }
+  for (const filler of FILLER_SHINGLES) out.delete(filler);
+  return out;
+}
 const PER_REQUIREMENT: Record<1 | 2, number> = { 1: 2, 2: 3 };
 const PER_EXPERIENCE: Record<1 | 2, number> = { 1: 4, 2: 8 };
 const FLAT_COUNT: Record<string, Record<1 | 2, number>> = { 个人简介: { 1: 1, 2: 2 }, 专业技能: { 1: 2, 2: 4 } };
@@ -91,7 +151,11 @@ export function tailor(input: TailorInput): TailorOutput {
     for (const concept of found) frequency.set(concept, (frequency.get(concept) ?? 0) + 1);
   }
   const weight = (concept: string) => Math.log(1 + facts.length / (1 + (frequency.get(concept) ?? 0)));
-  const backgroundConcepts = new Set([...conceptsOf(input.background)].filter((concept) => !GENERIC_CONCEPTS.has(concept)));
+  // What the company does. Generic concepts stay in: "工业现场" is generic
+  // across résumés but not across companies, and dropping it left the
+  // background with nothing to say about a logistics employer.
+  const backgroundConcepts = conceptsOf(input.background);
+  const backgroundShingles = shingles(input.background);
 
   // Temperament ("抗压能力强") cannot be shown by any paragraph, so it neither
   // selects material nor shows up as a gap.
@@ -136,9 +200,17 @@ export function tailor(input: TailorInput): TailorOutput {
       if (specific) direct += score * KIND_WEIGHT[requirement.kind] * practised;
       perRequirement.set(requirement.id, (specific ? score : score * TRANSFERABLE_SHARE) * practised);
     }
-    const related = [...concepts].filter((concept) => backgroundConcepts.has(concept));
+    // A paragraph belongs to the company's field when it shares a concept with
+    // what the company does, or at least two words of it.
+    const conceptMatches = [...concepts].filter((concept) => backgroundConcepts.has(concept));
+    const shingleMatches = [...shingles(factText(fact))].filter((shingle) => backgroundShingles.has(shingle));
+    const related = [...new Set([...conceptMatches, ...shingleMatches])].slice(0, 3);
+    const backgroundWeight =
+      conceptMatches.length > 0 || shingleMatches.length >= 2
+        ? BACKGROUND_BOOST * (1 + Math.min(related.length - 1, 2) * 0.5)
+        : 0;
     const total = substantive.reduce((sum, requirement) => sum + (perRequirement.get(requirement.id) ?? 0) * KIND_WEIGHT[requirement.kind], 0);
-    return { fact, perRequirement, direct, total: total + Math.min(related.length, 3) * BACKGROUND_BOOST, background: related };
+    return { fact, perRequirement, direct, total: total + backgroundWeight, background: related };
   });
   const byId = new Map(scored.map((item) => [item.fact.id, item]));
 
@@ -153,25 +225,55 @@ export function tailor(input: TailorInput): TailorOutput {
     const specific = matching.filter((item) => coveredBy(item).length > 0);
     const factIds = (items: Scored[]) => items.map((item) => item.fact.id);
     const needed = specificsOf(requirement);
-    if (matching.length === 0) {
-      return { requirementId: requirement.id, type: 'gap', factIds: [], note: '材料中未找到对应经历' };
+    // "Missing" means the résumé never mentions it at all, not that the word
+    // matching was too weak to rank it — those are different problems.
+    const coveredAnywhere = (concept: string) =>
+      facts.some((fact) => (conceptsOfFact.get(fact.id) ?? new Set<string>()).has(concept));
+    const missing = needed.filter((concept) => !coveredAnywhere(concept));
+    // A tool named in the sentence has to be named in the paragraph: Excel is
+    // "data work", but it is not Python, and saying otherwise is a false claim.
+    const named = namedTools(requirement.text);
+    const namedMissing = named.filter(
+      (tool) => !matching.some((item) => factText(item.fact).toLowerCase().includes(tool.toLowerCase())),
+    );
+    // Nothing in the material covers anything specific this sentence asks for:
+    // wording overlap with a generic paragraph is not evidence, and calling it
+    // "transferable" would keep the gap out of sight.
+    const uncovered =
+      matching.length === 0 ||
+      (needed.length > 0 && missing.length === needed.length) ||
+      (named.length > 0 && namedMissing.length === named.length);
+    if (uncovered) {
+      const lacking = [...namedMissing, ...missing];
+      return {
+        requirementId: requirement.id,
+        type: 'gap',
+        factIds: [],
+        note: lacking.length > 0 ? `材料中未找到对应经历（缺：${lacking.join('、')}）` : '材料中未找到对应经历',
+      };
     }
     const best = [...specific].sort((a, b) => coveredBy(b).length - coveredBy(a).length)[0];
     if (best && coveredBy(best).length === needed.length) {
       return { requirementId: requirement.id, type: 'direct', factIds: factIds(matching), note: `直接经验：${best.fact.text.slice(0, 40)}` };
     }
-    const missing = needed.filter((concept) => !specific.some((item) => coveredBy(item).includes(concept)));
     return {
       requirementId: requirement.id,
       type: 'transferable',
       factIds: factIds(matching),
-      note: missing.length === 0
+      note: [missing, namedMissing].flat().length === 0
         ? '可迁移经验：只有通用的产品工作与之相关'
-        : `部分对应：尚无依据——${missing.join('、')}`,
+        : `部分对应：尚无依据——${[...namedMissing, ...missing].join('、')}`,
     };
   });
+  // A sentence the lexicon cannot read ("了解 Kubernetes 集群运维") produced no
+  // evidence at all; when it still names a tool, its absence is a fact worth
+  // reporting rather than silence.
   const gaps = requirements
-    .filter((requirement) => evidence.find((item) => item.requirementId === requirement.id)?.type === 'gap')
+    .filter((requirement) => {
+      const found = evidence.find((item) => item.requirementId === requirement.id);
+      if (found) return found.type === 'gap';
+      return namedTools(requirement.text).length > 0;
+    })
     .map((requirement) => `${requirement.text}（材料中未找到对应经历）`);
   const kindOf = (requirementId: string) => substantive.find((requirement) => requirement.id === requirementId)?.kind ?? '职责';
 
