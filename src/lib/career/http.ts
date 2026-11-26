@@ -34,6 +34,17 @@ export function transferFailure(error: unknown) {
 }
 
 /** The client sends either a file with its last-modified time, or text, or a JadeAI résumé JSON. */
+/** `context=project` plus the authorised section names; anything else reads as a résumé. */
+function contextOf(raw: unknown, sections: unknown): Pick<ImportInput, 'context' | 'contextSections'> {
+  if (raw !== 'project') return {};
+  const list = Array.isArray(sections)
+    ? sections.map((item) => String(item)).filter(Boolean)
+    : typeof sections === 'string' && sections.trim()
+      ? sections.split(/[,，|]/).map((item) => item.trim()).filter(Boolean)
+      : undefined;
+  return list && list.length > 0 ? { context: 'project', contextSections: list } : { context: 'project' };
+}
+
 export async function readImport(request: NextRequest): Promise<ImportInput> {
   const flag = (value: unknown) => value === true || value === 'true' || value === '1' || value === 'on';
   const type = request.headers.get('content-type') ?? '';
@@ -47,10 +58,15 @@ export async function readImport(request: NextRequest): Promise<ImportInput> {
       modifiedAt: String(form.get('modifiedAt') ?? '') || undefined,
       adopt: flag(form.get('adopt')),
       provisionalLatest: flag(form.get('provisionalLatest')),
+      ...contextOf(form.get('context'), form.get('contextSections')),
     };
   }
   const body = await request.json();
-  const common = { adopt: body.adopt === true, provisionalLatest: body.provisionalLatest === true };
+  const common = {
+    adopt: body.adopt === true,
+    provisionalLatest: body.provisionalLatest === true,
+    ...contextOf(body.context, body.contextSections),
+  };
   if (typeof body.text === 'string') return { name: String(body.name ?? '手工粘贴'), text: body.text, ...common };
   if (body.json) return { name: String(body.name ?? '结构化简历'), json: body.json, ...common };
   throw new Error('没有收到可导入的内容');

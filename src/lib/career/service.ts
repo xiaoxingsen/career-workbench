@@ -24,6 +24,7 @@ import { buildSections, plainText, type ResumeSection } from './render';
 import { researchCompany } from './research';
 import { suggestRewrites } from './model';
 import { canonicalSection, parseEntryMeta } from './structure';
+import { parseProjectDoc } from './project-doc';
 import { detectDelivery, extractNumbers, stableFactId } from './text';
 import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type Job, type Overrides, type Pick, type Requirement } from './types';
 import type { InterviewerConfig } from '@/types/interview';
@@ -82,6 +83,14 @@ export interface ImportInput {
   adopt?: boolean;
   /** With `adopt`: disputed titles, dates and contact fields take the newest file's wording, marked provisional. */
   provisionalLatest?: boolean;
+  /**
+   * What the file is. A résumé is read as career history; a project document
+   * (`project`) only contributes its authorised sections, and nothing in it is
+   * ever confirmed on import.
+   */
+  context?: 'resume' | 'project';
+  /** With `context: 'project'`, the sections the user authorised. Defaults to 功能清单 + 验证状态. */
+  contextSections?: string[];
 }
 
 export interface ImportPreview {
@@ -92,6 +101,12 @@ export interface ImportPreview {
 /** Reads one file (or pasted text, or a structured résumé) into paragraphs with their positions. */
 export async function readSource(input: ImportInput): Promise<ImportPreview> {
   const name = input.name;
+  if (input.context === 'project') {
+    const text = input.text ?? (input.bytes ?? Buffer.alloc(0)).toString('utf8');
+    const parsed = parseProjectDoc(text, name, input.contextSections);
+    if (parsed.facts.length === 0) throw new Error(parsed.warnings.join(' '));
+    return parsed;
+  }
   if (input.json) {
     return { facts: finalizeFacts(structureLines(linesFromJson(input.json, name), input.json.title || name).facts), warnings: [] };
   }
@@ -191,7 +206,12 @@ export async function importIntoMaster(userId: string, input: ImportInput) {
   // Only what this import brought in is adopted. A paragraph the user marked
   // "to be checked" earlier stays that way, whatever is imported later.
   const incoming = canonical.facts.filter((fact) => !fact.archived && fact.sources.some((origin) => origin.file === input.name));
-  const adoption = input.adopt === true ? adoptBaseline(incoming, canonical.conflicts, input.provisionalLatest === true, true) : { confirmed: 0, provisional: 0, skipped: 0 };
+  // A project document describes a system, not the reader: even when the user
+  // adopts an ordinary import, these paragraphs stay for them to confirm.
+  const adoption =
+    input.adopt === true && input.context !== 'project'
+      ? adoptBaseline(incoming, canonical.conflicts, input.provisionalLatest === true, true)
+      : { confirmed: 0, provisional: 0, skipped: 0 };
   const row = {
     id: crypto.randomUUID(),
     userId,

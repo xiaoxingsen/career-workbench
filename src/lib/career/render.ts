@@ -170,9 +170,13 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
         // it as a full-time job overstates it, so it moves to 实习经历 and says
         // so on the line (the review asked for exactly this). Only 工作经历 is
         // split — anything already under 实习经历 is known to be one.
-        const intern = section === '工作经历' && INTERNSHIP.test(
-          [title?.text ?? '', parts.role, parts.name, ...bullets.map((pick) => pick.text)].join(' '),
-        );
+        //
+        // Identity is read from the entry itself (its heading, its parsed role
+        // or employer, or an explicit structured flag), never from the bullet
+        // text: a full-time role whose duties say "带培训实习生" is still a
+        // full-time role, and the review caught that misread.
+        const identity = [title?.text ?? '', parts.role, parts.name, parts.org].join(' ');
+        const intern = section === '工作经历' && (title?.entry?.internship === true || INTERNSHIP.test(identity));
         const entry = {
           ...common,
           company,

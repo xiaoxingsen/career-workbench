@@ -32,6 +32,11 @@ export interface EntryMeta {
   start: string;
   end: string;
   current: boolean;
+  /**
+   * Set when the heading itself says the stint was an internship ("售前工程师（实习）").
+   * The duties never decide this: a full-time role that trains interns is not one.
+   */
+  internship?: boolean;
 }
 
 export type FactKind = 'field' | 'header' | 'bullet';

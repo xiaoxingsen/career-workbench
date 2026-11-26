@@ -71,24 +71,28 @@ export interface StructureResult {
 
 
 /** `产品经理｜顺丰速运深莞区　2025.07 – 2026.02` → its parts, whichever order they were printed in. */
+/** A heading that says the stint was an internship, e.g. `售前工程师（实习）| 深圳交投科技`. */
+const INTERNSHIP_HEADING = /实习|Intern(?:ship)?\b/i;
+
 export function parseEntryMeta(header: string): EntryMeta | null {
   const range = parseDateRange(header);
   if (!range) return null;
+  const internship = INTERNSHIP_HEADING.test(header) || undefined;
   const rest = squash(header.replace(DATE_RANGE_SOURCE, ' ')).replace(/｜|\|/g, '｜');
   let parts = rest.split(/[｜　]|\s{2,}/).map((part) => part.trim()).filter(Boolean);
   if (parts.length === 1) parts = splitGlued(parts[0]);
   if (parts.length === 0) {
-    return { org: '', title: '', start: range.start, end: range.end, current: range.current };
+    return { org: '', title: '', start: range.start, end: range.end, current: range.current, internship };
   }
   // The organisation is whichever part names one; what is left of that part and
   // the other parts are the title ("交通运输（智能交通方向） 硕士｜深圳大学").
   const orgPart = parts.findIndex((part) => findOrg(part));
-  if (orgPart < 0) return { org: '', title: parts.join(' '), start: range.start, end: range.end, current: range.current };
+  if (orgPart < 0) return { org: '', title: parts.join(' '), start: range.start, end: range.end, current: range.current, internship };
   const org = findOrg(parts[orgPart])!.org;
   const remainder = parts[orgPart].replace(org, ' ').trim();
   const titlePieces = [...parts.filter((_, index) => index !== orgPart), remainder].filter(Boolean);
   const title = titlePieces.filter((piece, index) => titlePieces.findIndex((other) => normalize(other) === normalize(piece)) === index).join(' ');
-  return { org, title, start: range.start, end: range.end, current: range.current };
+  return { org, title, start: range.start, end: range.end, current: range.current, internship };
 }
 
 const DATE_RANGE_SOURCE =

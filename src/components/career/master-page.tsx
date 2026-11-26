@@ -62,6 +62,9 @@ export function MasterPage() {
   const [pasted, setPasted] = useState('');
   const [queue, setQueue] = useState<ImportItem[]>([]);
   const [adopt, setAdopt] = useState(true);
+  // What the chosen files are. A 使用说明 read as a résumé invents a person out
+  // of its table of contents; the context tells the reader which rules apply.
+  const [context, setContext] = useState<'resume' | 'project'>('resume');
   const [provisionalLatest, setProvisionalLatest] = useState(true);
 
   const load = useCallback(async () => {
@@ -108,6 +111,7 @@ export function MasterPage() {
         const form = new FormData();
         form.append('file', file);
         form.append('modifiedAt', new Date(file.lastModified).toISOString());
+        form.append('context', context);
         const preview = await request<{ facts: Fact[]; warnings: string[] }>('/api/career/master/preview', { method: 'POST', body: form });
         items.push({ name: file.name, file, modifiedAt: new Date(file.lastModified).toISOString(), count: preview.facts.length, warnings: preview.warnings });
       } catch (err) {
@@ -123,7 +127,7 @@ export function MasterPage() {
     setBusy(true);
     setError('');
     try {
-      const preview = await post<{ facts: Fact[]; warnings: string[] }>('/api/career/master/preview', { name: '手工粘贴', text: pasted });
+      const preview = await post<{ facts: Fact[]; warnings: string[] }>('/api/career/master/preview', { name: '手工粘贴', text: pasted, context });
       setQueue([{ name: '手工粘贴', text: pasted, count: preview.facts.length, warnings: preview.warnings }]);
     } catch (err) {
       setError(err instanceof Error ? err.message : '无法读取');
@@ -148,12 +152,13 @@ export function MasterPage() {
                 const form = new FormData();
                 form.append('file', item.file!);
                 if (item.modifiedAt) form.append('modifiedAt', item.modifiedAt);
+                form.append('context', context);
                 form.append('adopt', String(adopt));
                 form.append('provisionalLatest', String(provisionalLatest));
                 return form;
               })(),
             })
-          : await post<ImportResult>('/api/career/master/import', { name: item.name, text: item.text, adopt, provisionalLatest });
+          : await post<ImportResult>('/api/career/master/import', { name: item.name, text: item.text, adopt, provisionalLatest, context });
         conflicts += result.newConflicts.length;
         waiting += result.waiting;
         provisional += result.provisional;
@@ -287,7 +292,20 @@ export function MasterPage() {
             选择文件（可多选）
           </Button>
           <input ref={fileInput} type="file" multiple accept=".docx,.pdf,.md,.txt" className="hidden" onChange={(event) => void previewFiles(event.target.files)} />
-          <span className="text-xs text-zinc-500">同一简历的 Word 和 PDF 可以一起导入，会自动合并出处。</span>
+          <select
+            aria-label="材料类型"
+            className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
+            value={context}
+            onChange={(event) => setContext(event.target.value === 'project' ? 'project' : 'resume')}
+          >
+            <option value="resume">简历材料</option>
+            <option value="project">项目说明（只取功能清单与验证状态）</option>
+          </select>
+          <span className="text-xs text-zinc-500">
+            {context === 'resume'
+              ? '同一简历的 Word 和 PDF 可以一起导入，会自动合并出处。'
+              : '只读「功能清单」和「验证状态」两节，内容先记为待确认，核实后才进岗位稿。'}
+          </span>
         </div>
         <details className="mt-3">
           <summary className="cursor-pointer text-sm text-zinc-600 dark:text-zinc-400">直接粘贴文字</summary>
