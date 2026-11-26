@@ -1,0 +1,88 @@
+import { z } from 'zod';
+import type { Fact, Job, Pick } from './engine';
+
+export const factSchema = z.object({
+  id: z.string().min(1).max(180), section: z.string().trim().min(1).max(160),
+  group: z.string().trim().min(1).max(500), text: z.string().trim().min(1).max(15000),
+  source: z.string().trim().min(1).max(6000), confirmed: z.boolean(),
+});
+export const factsSchema = z.array(factSchema).max(4000).refine(
+  facts => new Set(facts.map(f => f.id)).size === facts.length, '母稿存在重复段落 ID',
+);
+export const jobSchema = z.object({
+  company: z.string().trim().min(1).max(300), title: z.string().trim().min(1).max(300),
+  jd: z.string().trim().min(1).max(50000), background: z.string().trim().max(22000),
+});
+export const sourceSchema = z.object({
+  url: z.string().url().regex(/^https?:\/\//i), title: z.string().max(1000),
+  excerpt: z.string().max(16000), date: z.string().max(100),
+});
+export type Source = z.infer<typeof sourceSchema>;
+export const pickSchema = z.object({
+  factId: z.string().min(1), text: z.string().trim().min(1).max(15000),
+  reason: z.string().max(4000), requirement: z.string().max(5000),
+});
+export interface Master { revision: number; facts: Fact[] }
+export interface Draft {
+  id: string; version: number; revision: number; created: string; masterRevision: number;
+  job: Job; pages: 1 | 2; sources: Source[]; facts: Fact[]; picks: Pick[];
+  requirements: string[]; gaps: string[]; mode: string;
+}
+export interface DraftSummary {id:string;company:string;title:string;created:string;version:number}
+export interface FinalSummary extends DraftSummary {draftId:string;filename:string}
+export interface Library {master:Master; drafts:DraftSummary[]; finals:FinalSummary[]}
+
+export function combineFacts(existing: Fact[], incoming: Fact[]): Fact[] {
+  const data = existing.map(f => ({...f}));
+  const key = (f: Fact) => [f.section, f.group, f.text].map(v => v.replace(/\s+/g, '').toLowerCase()).join('|');
+  const byText = new Map(data.map((f, i) => [key(f), i]));
+  const ids = new Set(data.map(f => f.id));
+  for (const input of incoming) {
+    const i = byText.get(key(input));
+    if (i !== undefined) {
+      const fact = data[i];
+      fact.source = [...new Set([...fact.source.split('\n'), ...input.source.split('\n')])].join('\n');
+      continue;
+    }
+    const id = ids.has(input.id) ? crypto.randomUUID() : input.id;
+    ids.add(id);
+    byText.set(key(input), data.length);
+    data.push({...input, id});
+  }
+  return data;
+}
+
+export function groupPicks(draft: Draft) {
+  const lookup = new Map(draft.facts.map(f => [f.id, f]));
+  const sections = new Map<string, Map<string, Pick[]>>();
+  for (const pick of draft.picks) {
+    const fact = lookup.get(pick.factId);
+    if (!fact) continue;
+    if (!sections.has(fact.section)) sections.set(fact.section, new Map());
+    const groups = sections.get(fact.section)!;
+    if (!groups.has(fact.group)) groups.set(fact.group, []);
+    groups.get(fact.group)!.push(pick);
+  }
+  return sections;
+}
+
+export function identity(draft: Draft) {
+  const facts = draft.facts.filter(f => f.section === '基本信息');
+  const picked = new Map(draft.picks.map(p => [p.factId, p.text]));
+  const value = (pattern:RegExp) => {
+    const f = facts.find(f => pattern.test(f.group) && picked.has(f.id));
+    return f ? picked.get(f.id)!.replace(/^(姓名|电话|手机|邮箱|所在地|城市)\s*[：:]\s*/, '') : '';
+  };
+  return {fullName:value(/姓名|名字/), phone:value(/电话|手机/), email:value(/邮箱|邮件/i), location:value(/所在地|城市|地址/), jobTitle:draft.job.title};
+}
+
+export function publicText(draft: Draft) {
+  const pi = identity(draft);
+  const lines = [pi.fullName, pi.jobTitle, [pi.phone,pi.email,pi.location].filter(Boolean).join(' · ')];
+  for (const [section,groups] of groupPicks(draft)) {
+    if (section === '基本信息') continue;
+    lines.push(section);
+    for (const [group,items] of groups) lines.push(group, ...items.map(i => i.text));
+  }
+  return lines.filter(Boolean).join('\n');
+}

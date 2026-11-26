@@ -1,0 +1,40 @@
+import { describe, expect, it } from 'vitest';
+import { Document, Packer, Paragraph, Table, TableRow, TableCell } from 'docx';
+import { importResume } from './import';
+
+describe('本地履历提取', () => {
+  it('tracks headings, source lines and confirmation state in Markdown', async () => {
+    const sample = '# 基本信息\n姓名：测试甲\n## 项目经历\n### 纸箱跟踪\n- 跟踪 12 个样本\n- 抽查 3.5%';
+    const file = new File([sample], '折页.md');
+    const { facts } = await importResume(file);
+    expect(facts.map(f => [f.section,f.group,f.text])).toEqual([
+      ['基本信息','姓名','测试甲'], ['项目经历','纸箱跟踪','跟踪 12 个样本'], ['项目经历','纸箱跟踪','抽查 3.5%'],
+    ]);
+    expect(facts.every(f=>!f.confirmed && f.source.includes('折页.md'))).toBe(true);
+    expect(facts[2].source).toContain('6');
+    expect((await importResume(file)).facts.map(f => f.id)).toEqual(facts.map(f => f.id));
+  });
+  it('preserves Word table cells on the same row, keeping their provenance', async () => {
+    const row = new TableRow({children:['示例大学','工程硕士'].map(text =>
+      new TableCell({children:[new Paragraph(text)]}))});
+    const doc = new Document({sections:[{children:[new Paragraph('教育背景'),new Table({rows:[row]})]}]});
+    const bytes = Uint8Array.from(await Packer.toBuffer(doc));
+    const { facts } = await importResume(new File([bytes],'教育.docx'));
+    expect(facts).toHaveLength(1);
+    expect(facts[0].text).toContain('示例大学');
+    expect(facts[0].text).toContain('工程硕士');
+    expect(facts[0].source).toContain('表');
+  });
+  it('rejects unsupported formats and reports scanned documents explicitly', async () => {
+    await expect(importResume(new File(['xxx'],'旧版.doc'))).rejects.toThrow(/格式/);
+    const mupdf = await import('mupdf');
+    const document = new mupdf.PDFDocument();
+    const page = document.addPage([0,0,400,400],0,{},'');
+    document.insertPage(-1,page);
+    const buf = document.saveToBuffer();
+    const result = await importResume(new File([Uint8Array.from(buf.asUint8Array())],'空页.pdf'));
+    expect(result.facts).toEqual([]);
+    expect(result.warning).toContain('OCR');
+    buf.destroy(); page.destroy(); document.destroy();
+  });
+});

@@ -1,0 +1,45 @@
+import { describe, expect, it } from 'vitest';
+import { tailor, type Fact, type Job } from './engine';
+
+const fact = (id: string, text: string, section = '项目经历', group = '交付项目'): Fact =>
+  ({ id, text, section, group, source: '合成测试材料', confirmed: true });
+const base: Job = { company: '测试机构甲', title: '产品经理', jd: '需求分析', background: '' };
+
+describe('履历证据筛选', () => {
+  it('keeps identity, education, employer and numbers exactly as confirmed, and excludes drafts', () => {
+    const facts = [
+      fact('name', '甲某', '基本信息', '姓名'), fact('edu', '示例大学 · 学士', '教育背景', '示例大学'),
+      fact('job', '示例企业 | 运营专员 | 2022.08—2024.03', '工作经历', '示例企业'),
+      fact('measure', '访谈 13 名用户，需求响应时长由 4.5 天降至 3 天。'),
+      { ...fact('draft', '实施机器人系统并上线。'), confirmed: false },
+    ];
+    const result = tailor(facts, { ...base, jd: '需求调研；精通 ROS2；至少 5 年管理经验' });
+    expect(result.picks.map(p => p.factId).sort()).toEqual(['name','edu','job','measure'].sort());
+    for (const pick of result.picks) expect(pick.text).toBe(facts.find(f => f.id === pick.factId)?.text);
+    expect(result.gaps).toEqual(expect.arrayContaining(['精通 ROS2','至少 5 年管理经验']));
+  });
+  it('changes selection for company context while preserving the same JD', () => {
+    const facts = [fact('ops','优化仓储分拣线路与搬运作业。'), fact('service','梳理客服坐席与工单流转规则。')];
+    const a = tailor(facts,{ ...base, background:'以仓储自动化与搬运机器人为核心。' });
+    const b = tailor(facts,{ ...base, company:'测试机构乙', background:'工单系统服务客服中心。' });
+    expect(a.picks.map(p => p.factId)).toEqual(['ops']);
+    expect(b.picks.map(p => p.factId)).toEqual(['service']);
+  });
+  it('sorts work groups by most recent dates and leaves mixed or unmet requirements as gaps', () => {
+    const facts = [
+      fact('old','2018.03—2021.02 | A 厂 | 运营','工作经历','A 厂'),
+      fact('new','2021.03—至今 | B 厂 | 运营','工作经历','B 厂'),
+      fact('data','使用 SQL 制作数据报表。','技能','工具'),
+    ];
+    const result = tailor(facts,{ ...base, jd:'熟练使用 SQL 和 Python；有 ROS2 项目交付经验' });
+    expect(result.picks.filter(p => ['old','new'].includes(p.factId)).map(p=>p.factId)).toEqual(['new','old']);
+    expect(result.gaps).toHaveLength(2);
+  });
+  it('retains the source order when dates are unknown and gives two pages more evidence space', () => {
+    const facts = Array.from({length:17},(_,i)=>fact(String(i),'访谈用户并开展需求调研，整理第 '+i+' 期访谈记录。'));
+    const a = tailor(facts, base, 1);
+    expect(a.picks[0].factId).toBe('0');
+    expect(tailor(facts, base, 2).picks.length).toBeGreaterThan(a.picks.length);
+    expect(tailor(facts,base)).toEqual(a);
+  });
+});
