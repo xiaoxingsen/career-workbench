@@ -47,4 +47,8 @@ jadeai-data/*
 
 test
 release/
+# 打包输出目录（本轮因 release\ 被残留进程锁住而改用）
+release-next/
+# Playwright CLI 的会话产物（页面快照与截图）
+.playwright-cli/
 .vscode
