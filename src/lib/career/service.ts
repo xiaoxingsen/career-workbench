@@ -733,9 +733,88 @@ interface FinalContent {
   title: string;
   template: string;
   sections: unknown[];
+  /** The theme the files were actually rendered with, so a re-render looks the same. */
+  theme?: Record<string, unknown>;
   /** Digest of the content at finalisation; equal content finalised twice is the same final. */
   fingerprint: string;
   fullName: string;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+type FinalFingerprintInput = {
+  title: string;
+  template: string;
+  sections: unknown[];
+  jd: string;
+  sources: unknown[];
+  theme: Record<string, unknown>;
+};
+
+/** The digest a final is identified by: text, sources, job, template and theme. */
+export function finalizeFingerprint(input: FinalFingerprintInput): string {
+  return createHash('sha1')
+    .update(
+      JSON.stringify({
+        title: input.title,
+        template: input.template,
+        sections: input.sections,
+        jd: input.jd,
+        sources: input.sources,
+        theme: input.theme,
+      }),
+    )
+    .digest('hex');
+}
+
+/**
+ * Carries text changed in the full editor back into the draft's per-sentence
+ * edits. The two editors write different places — the full editor writes the
+ * résumé sections, the per-sentence one writes `overrides.edits` — so without
+ * this a later rebuild dropped whatever the full editor had changed.
+ *
+ * Only sentences the rebuild can map back to a fact are taken: an entry whose
+ * number of bullets no longer matches is left alone and counted, never guessed.
+ */
+export async function syncDraftEditsFromSections(
+  userId: string,
+  resumeId: string,
+  sections: ResumeSection[],
+): Promise<{ synced: number; skipped: number }> {
+  await dbReady;
+  const rows = await db.select().from(careerDrafts).where(and(eq(careerDrafts.userId, userId), eq(careerDrafts.resumeId, resumeId))).limit(1);
+  const draft = rows[0];
+  if (!draft) return { synced: 0, skipped: 0 };
+  const picks = draft.picks as Pick[];
+  const facts = draft.facts as Fact[];
+  const byFact = new Map(picks.map((pick) => [pick.factId, pick] as const));
+  const edits: Record<string, string> = {};
+  let skipped = 0;
+  for (const section of sections) {
+    const content = section.content;
+    if (!isRecord(content) || !Array.isArray(content.items)) continue;
+    for (const item of content.items) {
+      if (!isRecord(item)) continue;
+      const heading = typeof item.id === 'string' ? facts.find((fact) => fact.id === item.id) : undefined;
+      const highlights = Array.isArray(item.highlights) ? item.highlights.filter((line): line is string => typeof line === 'string') : [];
+      if (!heading || highlights.length === 0) continue;
+      const bullets = picks.filter((pick) => facts.find((fact) => fact.id === pick.factId)?.group === heading.group
+        && facts.find((fact) => fact.id === pick.factId)?.kind === 'bullet');
+      if (bullets.length !== highlights.length) {
+        skipped += highlights.length;
+        continue;
+      }
+      highlights.forEach((line, index) => {
+        const pick = byFact.get(bullets[index].factId);
+        if (pick && line !== pick.text) edits[bullets[index].factId] = line;
+      });
+    }
+  }
+  if (Object.keys(edits).length === 0) return { synced: 0, skipped };
+  const merged: Overrides = { ...(draft.overrides as Overrides), edits: { ...(draft.overrides as Overrides).edits, ...edits } };
+  await db.update(careerDrafts).set({ overrides: merged, updatedAt: now() }).where(eq(careerDrafts.id, draft.id));
+  return { synced: Object.keys(edits).length, skipped };
 }
 
 /** A résumé-shaped object rebuilt from what a final froze, for rendering it again. */
@@ -745,7 +824,7 @@ function finalResume(final: { id: string; content: FinalContent; createdAt: Date
     userId,
     title: final.content.title,
     template: final.content.template,
-    themeConfig: THEME_CONFIG,
+    themeConfig: final.content.theme ?? THEME_CONFIG,
     isDefault: false,
     language: 'zh',
     shareToken: null,
@@ -770,7 +849,19 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   const resume = await resumeRepository.findById(draft.resumeId);
   if (!resume) throw new Error('稿件对应的简历不存在');
   const sections = (resume.sections as ResumeSection[]).filter((section) => section.visible !== false);
-  const fingerprint = createHash('sha1').update(JSON.stringify({ title: resume.title, template: resume.template, sections })).digest('hex');
+  const job = await getJob(userId, draft.jobId);
+  const sources = draft.picks.map((pick) => ({
+    factId: pick.factId,
+    text: pick.text,
+    original: pick.original,
+    sources: draft.facts.find((fact) => fact.id === pick.factId)?.sources ?? [],
+    requirementIds: pick.requirementIds,
+  }));
+  const theme = (resume.themeConfig ?? {}) as Record<string, unknown>;
+  // What was sent is the text, where it came from, the job it was written for,
+  // the template and the theme the files were made with. Hashing all of it
+  // makes "the same content" mean the same files, not just the same lines.
+  const fingerprint = finalizeFingerprint({ title: resume.title, template: resume.template, sections, jd: job?.jd ?? '', sources, theme });
   const previous = (await listFinals(userId) as FinalRow[]).find((row) => row.draftId === draftId);
   if (previous && (previous.content as FinalContent).fingerprint === fingerprint) {
     const base = finalFileName(previous, (previous.content as FinalContent).fullName, '');
@@ -781,14 +872,13 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   const version = Math.max(0, ...siblings.map((row) => row.version)) + 1;
   const id = crypto.randomUUID();
   const fullName = fullNameOf(draft.picks, draft.facts);
-  const content: FinalContent = { title: resume.title, template: resume.template, sections, fingerprint, fullName };
-  const { docx, pdf, pageCount } = await renderFinal(resume);
+  const content: FinalContent = { title: resume.title, template: resume.template, sections, fingerprint, fullName, theme };
+  const { docx, pdf, pageCount } = await renderFinal({ ...resume, themeConfig: theme } as typeof resume);
   const dir = exportsDir();
   const docxPath = join(dir, `${id}.docx`);
   const pdfPath = join(dir, `${id}.pdf`);
   writeFileSync(docxPath, docx);
   writeFileSync(pdfPath, pdf);
-  const job = await getJob(userId, draft.jobId);
   const row = {
     id,
     userId,
@@ -799,13 +889,7 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
     title: draft.jobTitle,
     jd: job?.jd ?? '',
     content,
-    sources: draft.picks.map((pick) => ({
-      factId: pick.factId,
-      text: pick.text,
-      original: pick.original,
-      sources: draft.facts.find((fact) => fact.id === pick.factId)?.sources ?? [],
-      requirementIds: pick.requirementIds,
-    })),
+    sources,
     docxPath,
     pdfPath,
     pageCount,

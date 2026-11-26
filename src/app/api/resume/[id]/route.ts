@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { resumeRepository } from '@/lib/db/repositories/resume.repository';
+import { syncDraftEditsFromSections } from '@/lib/career/service';
 import { resolveUser, getUserIdFromRequest } from '@/lib/auth/helpers';
 
 export async function GET(
@@ -95,6 +96,16 @@ export async function PUT(
             content: section.content,
           });
         }
+      }
+
+      // The full editor writes the sections; a later per-sentence rebuild writes
+      // them from the draft's picks. Folding the text back into the draft's edits
+      // here is what keeps the second editor from undoing the first one.
+      try {
+        const updated = await resumeRepository.findById(id);
+        if (updated) await syncDraftEditsFromSections(user.id, id, (updated.sections || []) as never);
+      } catch (error) {
+        console.error('career draft sync after resume update failed:', error);
       }
     }
 

@@ -119,9 +119,9 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
       title: SECTION_TITLES.skills,
       visible: true,
       content: {
-        categories: skillPicks.map((pick, index) => {
+        categories: skillPicks.map((pick) => {
           const [name, ...rest] = pick.text.split(/[：:]/);
-          return { id: `skill-${index}`, name: squash(name), skills: squash(rest.join('：')).split(/[、，,]/).map((skill) => skill.trim()).filter(Boolean) };
+          return { id: `skill-${pick.factId}`, name: squash(name), skills: squash(rest.join('：')).split(/[、，,]/).map((skill) => skill.trim()).filter(Boolean) };
         }),
       },
     });
@@ -151,8 +151,11 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
         ? picked.map((pick) => factOf.get(pick.factId)).filter((fact): fact is Fact => Boolean(fact && fact.kind === 'header' && fact !== title && fact.sources[0]?.file === titleFile && normalizeKey(fact.block) === titleBlock))
         : [];
       const parts = describeEntry(title, subtitles);
+      // The heading's fact id, not a positional string: two entries whose
+      // name and group had the same length used to collide, and every
+      // rebuild renumbered everything.
       const common = {
-        id: `item-${group.length}-${parts.name.length}`,
+        id: title?.id ?? `item-${group}`,
         startDate: parts.start,
         endDate: parts.end || null,
         current: parts.current,
@@ -202,7 +205,7 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
     const field = squash(parts.role.replace(degree, ''));
     const highlights = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'bullet').map((pick) => pick.text);
     return [{
-      id: `edu-${parts.org}`,
+      id: title?.id ?? `edu-${parts.org}`,
       institution: parts.org,
       degree: degree || parts.role,
       field,
@@ -222,7 +225,7 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
       const bullets = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'bullet');
       if (bullets.length === 0) return [];
       const title = picked.map((pick) => factOf.get(pick.factId)).find((fact) => fact?.group === group && fact.kind === 'header');
-      return [{ id: `custom-${index}`, title: title?.text ?? group, description: bullets.map((pick) => pick.text).join('\n') }];
+      return [{ id: title?.id ?? `custom-${index}`, title: title?.text ?? group, description: bullets.map((pick) => pick.text).join('\n') }];
     });
     if (items.length > 0) sections.push({ type: 'custom', title: section, visible: true, content: { items } });
   }
