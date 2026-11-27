@@ -435,13 +435,26 @@ module.exports = {
   },
 
   nsis: {
-    // Per-user install with a directory choice, not a silent one-click: this is
-    // an unsigned installer, and a visible install flow is less alarming than a
-    // one-click that writes somewhere the user never chose. Per-user also means
-    // no UAC prompt, which an unsigned binary would make people refuse.
+    // One installation, replaced in place. The 2026-11-26 acceptance build was
+    // installed per-machine into C:\Program Files\CareerWorkbench; a per-user
+    // default would land in %LOCALAPPDATA%\Programs and leave that older copy
+    // running side by side (two shortcuts, two versions, whichever the user
+    // clicks). Electron-builder uninstalls the previous version from the SAME
+    // scope before copying files, and, in the per-machine branch, also removes a
+    // leftover per-user install — so pinning the scope to per-machine makes
+    // "install the new setup" mean "this app is now this version, once".
+    //
+    // The cost is a UAC prompt: the installer is unsigned, so the prompt is
+    // expected and is the price of writing into Program Files.
     oneClick: false,
-    perMachine: false,
-    allowToChangeInstallationDirectory: true,
+    perMachine: true,
+    allowElevation: true,
+    // A fixed destination keeps the upgrade path predictable; letting people
+    // pick a folder is what lets two copies accumulate in different places.
+    allowToChangeInstallationDirectory: false,
+    // User data (the master résumé and drafts) lives in %APPDATA% and must
+    // survive both upgrades and uninstalls.
+    deleteAppDataOnUninstall: false,
     shortcutName: '岗位简历工作台',
     artifactName: 'CareerWorkbench-${version}-win-${arch}-setup.${ext}',
   },
