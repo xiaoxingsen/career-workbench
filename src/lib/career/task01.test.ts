@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { buildSections } from '@/lib/career/render';
 import { buildInterviewSystemPrompt } from '@/lib/ai/interview-prompts';
 import { getPresetInterviewer } from '@/lib/interview/interviewers';
-import type { Fact, Pick as FactPick, ResumeSection } from '@/lib/career/types';
+import type { Fact, Pick as FactPick } from '@/lib/career/types';
+import type { ResumeSection } from '@/lib/career/render';
 
 /**
  * Ticket 01: the printed contact details must be the ones this draft decided.
@@ -22,6 +23,9 @@ const field = (id: string, group: string, text: string, extra: Partial<Fact> = {
   text,
   block: text,
   confirmed: true,
+  tags: [],
+  delivery: 'unknown',
+  numbers: [],
   sources: [{ file: '合成母稿.md', location: '第 3 行' }],
   ...extra,
 });
@@ -112,7 +116,7 @@ describe('the interview reads the same frozen header', () => {
     const email = field('m-email', '邮箱', '邮箱：old@example.invalid');
     const sections = buildSections([email], [pickOf(email, '邮箱：new@example.invalid')], '产品经理');
     const prompt = buildInterviewSystemPrompt({
-      interviewer: getPresetInterviewer('hr', 'zh'),
+      interviewer: getPresetInterviewer('hr', 'zh')!,
       jobDescription: '负责产品规划',
       resumeContent: JSON.stringify(sections),
       maxQuestions: 5,

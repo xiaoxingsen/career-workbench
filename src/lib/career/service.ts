@@ -26,7 +26,7 @@ import { suggestRewrites } from './model';
 import { canonicalSection, parseEntryMeta } from './structure';
 import { parseProjectDoc } from './project-doc';
 import { detectDelivery, extractNumbers, stableFactId } from './text';
-import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type Job, type Overrides, type Pick, type Requirement } from './types';
+import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type Job, type ManualItem, type Overrides, type Pick, type Requirement } from './types';
 import type { InterviewerConfig } from '@/types/interview';
 
 /**
@@ -483,7 +483,56 @@ function applyOverrides(output: ReturnType<typeof tailor>, overrides: Overrides)
       if (pb !== undefined) return 1;
       return (automatic.get(a.factId) ?? 0) - (automatic.get(b.factId) ?? 0);
     });
-  return { picks, gaps: output.gaps, evidence: output.evidence };
+  // Sentences the user typed themselves ride on top of the automatic selection.
+  // Their id is their address: rebuilding never re-derives it from a position.
+  const added = (overrides.added ?? [])
+    .filter((item) => item.text.trim())
+    .map((item) => ({
+      factId: item.id,
+      text: item.text.trim(),
+      original: item.text.trim(),
+      requirementIds: [],
+      reason: '手工新增',
+      pinned: true,
+    }));
+  return { picks: [...picks, ...added], gaps: output.gaps, evidence: output.evidence };
+}
+
+/**
+ * The facts behind `overrides.added`, shaped like master paragraphs so the
+ * renderer puts each sentence under the entry it was typed under.
+ */
+export function manualFacts(overrides: Overrides): Fact[] {
+  return (overrides.added ?? []).map((item) => ({
+    id: item.id,
+    section: item.section,
+    group: item.group,
+    kind: 'bullet',
+    text: item.text,
+    block: item.text,
+    confirmed: true,
+    // A sentence the user typed is theirs; it is not a delivery claim and needs
+    // no tags, but the Fact shape carries all three lists.
+    tags: [],
+    delivery: 'unknown',
+    numbers: extractNumbers(item.text),
+    sources: [{ file: '手工新增', location: '本稿编辑' }],
+  }));
+}
+
+/**
+ * The draft moved on since this window loaded it. The save is refused with the
+ * revision the server holds, so the page can offer to reload instead of
+ * overwriting the other window's work.
+ */
+export class DraftConflictError extends Error {
+  status = 409;
+  serverRevision: string;
+  constructor(current: { updatedAt: Date | string }) {
+    super('这份稿件在另一个窗口里已经改过了。先刷新再保存，刚才输入的内容还在这一页。');
+    this.name = 'DraftConflictError';
+    this.serverRevision = new Date(current.updatedAt).toISOString();
+  }
 }
 
 export interface GenerateInput {
@@ -650,10 +699,20 @@ export async function getDraft(
 }
 
 /** Applies the user's choices (keep, take out, restore, reword, reorder) to a version and fits the page again. */
-export async function reviseDraft(userId: string, draftId: string, overrides: Overrides) {
+export async function reviseDraft(
+  userId: string,
+  draftId: string,
+  overrides: Overrides,
+  expectedUpdatedAt?: string,
+) {
   await dbReady;
   const current = await getDraft(userId, draftId);
   if (!current) throw new Error('稿件不存在');
+  // Two windows, one draft: the second save is refused instead of silently
+  // overwriting what the other window wrote.
+  if (expectedUpdatedAt && expectedUpdatedAt !== new Date(current.updatedAt).toISOString()) {
+    throw new DraftConflictError(current);
+  }
   const job = await getJob(userId, current.jobId);
   if (!job) throw new Error('岗位不存在');
   const facts = current.facts;
@@ -677,6 +736,9 @@ export async function reviseDraft(userId: string, draftId: string, overrides: Ov
     // A paragraph brought back is one the user wants kept.
     merged.pinned = [...new Set([...(merged.pinned ?? []), ...overrides.unremoved])];
   }
+  // Manual sentences are merged by id, so retrying a save cannot add them twice.
+  const addedById = new Map([...(current.overrides.added ?? []), ...(overrides.added ?? [])].map((item) => [item.id, item] as const));
+  merged.added = [...addedById.values()];
   const automatic = tailor({
     facts,
     requirements: job.requirements,
@@ -686,8 +748,9 @@ export async function reviseDraft(userId: string, draftId: string, overrides: Ov
     removed: merged.removed,
   });
   const applied = applyOverrides(automatic, merged);
-  await writeSections(current.resumeId, buildSections(facts, applied.picks, job.title));
-  const fitted = await fitPages(current.resumeId, facts, applied.picks, job.title, current.pages);
+  const allFacts = [...facts, ...manualFacts(merged)];
+  await writeSections(current.resumeId, buildSections(allFacts, applied.picks, job.title));
+  const fitted = await fitPages(current.resumeId, allFacts, applied.picks, job.title, current.pages);
   await db
     .update(careerDrafts)
     .set({ picks: fitted.picks, overrides: merged, gaps: applied.gaps, evidence: applied.evidence, pageCount: fitted.pageCount, updatedAt: now() })
@@ -786,15 +849,25 @@ export async function syncDraftEditsFromSections(
   userId: string,
   resumeId: string,
   sections: ResumeSection[],
+  expectedUpdatedAt?: string,
 ): Promise<{ synced: number; skipped: number }> {
   await dbReady;
   const rows = await db.select().from(careerDrafts).where(and(eq(careerDrafts.userId, userId), eq(careerDrafts.resumeId, resumeId))).limit(1);
   const draft = rows[0];
   if (!draft) return { synced: 0, skipped: 0 };
+  // The full editor saves through the résumé route; it gets the same guard the
+  // sentence editor has, so neither window can quietly undo the other.
+  if (expectedUpdatedAt && expectedUpdatedAt !== new Date(draft.updatedAt).toISOString()) {
+    throw new DraftConflictError(draft);
+  }
   const picks = draft.picks as Pick[];
   const facts = draft.facts as Fact[];
   const byFact = new Map(picks.map((pick) => [pick.factId, pick] as const));
+  const overrides = draft.overrides as Overrides;
   const edits: Record<string, string> = {};
+  const added: ManualItem[] = [];
+  const removed = new Set(overrides.removed ?? []);
+  const seenBullets = new Set<string>();
   let skipped = 0;
   for (const section of sections) {
     const content = section.content;
@@ -806,20 +879,79 @@ export async function syncDraftEditsFromSections(
       if (!heading || highlights.length === 0) continue;
       const bullets = picks.filter((pick) => facts.find((fact) => fact.id === pick.factId)?.group === heading.group
         && facts.find((fact) => fact.id === pick.factId)?.kind === 'bullet');
-      if (bullets.length !== highlights.length) {
-        skipped += highlights.length;
-        continue;
+      // Sentences are matched by text, not by position: the full editor may have
+      // inserted a line, deleted one, or reordered them, and a position-based
+      // match would then rewrite the wrong paragraph.
+      const matched = new Set<string>();
+      for (const line of highlights) {
+        const same = bullets.find((pick) => pick.text === line && !matched.has(pick.factId));
+        if (same) {
+          matched.add(same.factId);
+          seenBullets.add(same.factId);
+          continue;
+        }
+        const edited = bullets.find((pick) => (edits[pick.factId] ?? pick.text) === line && !matched.has(pick.factId));
+        if (edited) {
+          matched.add(edited.factId);
+          seenBullets.add(edited.factId);
+          edits[edited.factId] = line;
+          continue;
+        }
+        // Nothing in the draft says this: the user typed it.
+        added.push({
+          id: manualId(section.title ?? section.type, heading.group, line),
+          section: section.title ?? section.type,
+          group: heading.group,
+          text: line,
+        });
       }
-      highlights.forEach((line, index) => {
-        const pick = byFact.get(bullets[index].factId);
-        if (pick && line !== pick.text) edits[bullets[index].factId] = line;
-      });
     }
   }
-  if (Object.keys(edits).length === 0) return { synced: 0, skipped };
-  const merged: Overrides = { ...(draft.overrides as Overrides), edits: { ...(draft.overrides as Overrides).edits, ...edits } };
+  // A sentence that disappeared from the editor was deleted there.
+  for (const pick of picks) {
+    const fact = facts.find((item) => item.id === pick.factId);
+    if (fact?.kind === 'bullet' && !seenBullets.has(pick.factId) && !added.some((item) => item.group === fact.group)) {
+      // Only act when the whole entry was edited; otherwise the pick simply is
+      // not part of this section and must stay as it was.
+      if (sections.some((section) => (section.content as { items?: { id?: string }[] } | undefined)?.items?.some((item) => item.id === fact.group))) {
+        removed.add(pick.factId);
+      }
+    }
+  }
+  // A manual sentence that is no longer anywhere in the sections was deleted in
+  // the full editor; a manual sentence still there is kept as it is.
+  const seenLines = new Set<string>();
+  for (const section of sections) {
+    const content = section.content;
+    if (!isRecord(content) || !Array.isArray(content.items)) continue;
+    for (const item of content.items) {
+      if (!isRecord(item) || !Array.isArray(item.highlights)) continue;
+      for (const line of item.highlights) if (typeof line === 'string') seenLines.add(line);
+    }
+  }
+  const keptAdded = (overrides.added ?? []).filter((item) => seenLines.has(item.text));
+  const addedById = new Map([...keptAdded, ...added].map((item) => [item.id, item] as const));
+  const merged: Overrides = {
+    ...overrides,
+    edits: { ...overrides.edits, ...edits },
+    added: [...addedById.values()],
+    removed: [...removed],
+  };
+  // Writing is skipped only when nothing at all changed: a deletion in the full
+  // editor leaves `edits` and the typed lines empty, so an early return here
+  // would keep the deleted sentence on the draft.
+  const unchanged = Object.keys(merged.edits ?? {}).length === Object.keys(overrides.edits ?? {}).length
+    && (merged.added ?? []).length === (overrides.added ?? []).length
+    && (merged.removed ?? []).length === (overrides.removed ?? []).length;
+  if (unchanged) return { synced: 0, skipped };
   await db.update(careerDrafts).set({ overrides: merged, updatedAt: now() }).where(eq(careerDrafts.id, draft.id));
-  return { synced: Object.keys(edits).length, skipped };
+  return { synced: Object.keys(edits).length + added.length, skipped };
+}
+
+/** Stable id for a sentence that exists only in this draft: same text, same entry, same id. */
+export function manualId(section: string, group: string, text: string): string {
+  const digest = createHash('sha1').update(`${section}\u0000${group}\u0000${text.trim()}`).digest('hex').slice(0, 12);
+  return `manual-${digest}`;
 }
 
 /** A résumé-shaped object rebuilt from what a final froze, for rendering it again. */

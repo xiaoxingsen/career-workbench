@@ -103,7 +103,14 @@ export async function PUT(
       // here is what keeps the second editor from undoing the first one.
       try {
         const updated = await resumeRepository.findById(id);
-        if (updated) await syncDraftEditsFromSections(user.id, id, (updated.sections || []) as never);
+        if (updated) {
+          await syncDraftEditsFromSections(
+            user.id,
+            id,
+            (updated.sections || []) as never,
+            typeof body?.expectedUpdatedAt === 'string' ? body.expectedUpdatedAt : undefined,
+          );
+        }
       } catch (error) {
         console.error('career draft sync after resume update failed:', error);
       }

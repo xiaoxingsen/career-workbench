@@ -73,12 +73,19 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     setError('');
     setNotice('');
     try {
-      setDraft(await put<DraftView>(`/api/career/drafts/${draftId}`, patch));
+      // Send the revision this page was built from: the server refuses the save
+      // if another window wrote in between, instead of silently overwriting it.
+      setDraft(await put<DraftView>(`/api/career/drafts/${draftId}`, {
+        ...patch,
+        expectedUpdatedAt: draft?.updatedAt,
+      }));
       setEditing(null);
       setReplacing(null);
       if (done) setNotice(done);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败');
+      const message = err instanceof Error ? err.message : '保存失败';
+      // The text stays in the editor: reloading would throw away what was typed.
+      setError(message);
     } finally {
       setBusy(false);
     }

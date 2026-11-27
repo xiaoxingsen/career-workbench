@@ -29,7 +29,8 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       restore: list('restore'),
       unremoved: list('unremoved'),
       edits: body.edits && typeof body.edits === 'object' ? body.edits : undefined,
-    }));
+      added: Array.isArray(body.added) ? body.added : undefined,
+    }, typeof body.expectedUpdatedAt === 'string' ? body.expectedUpdatedAt : undefined));
   } catch (error) {
     return failure(error);
   }

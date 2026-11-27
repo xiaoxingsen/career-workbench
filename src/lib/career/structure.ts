@@ -191,6 +191,8 @@ export function structureLines(lines: DocLine[], file: string): StructureResult 
   let lastKind: FactKind = 'field';
   let beforeFirstHeading = true;
   let nameAssigned = false;
+  // The document title, kept only in case nothing else names the person.
+  let titleCandidate: string | null = null;
 
   const source = (line: DocLine): FactSource[] => [{ file, location: line.location }];
 
@@ -221,8 +223,12 @@ export function structureLines(lines: DocLine[], file: string): StructureResult 
       beforeFirstHeading = false;
     }
 
+    // `求职意向：数据分析专员` is a labelled field, not a section heading with
+    // its value thrown away. A real heading never has a value glued behind a
+    // colon, so the label check comes first.
+    const labelledTitle = splitLabelled(text);
     const title = matchSectionTitle(text);
-    if (title && !line.cells) {
+    if (title && !line.cells && labelledTitle.length === 0) {
       section = title;
       group = title;
       lastKind = 'field';
@@ -237,6 +243,13 @@ export function structureLines(lines: DocLine[], file: string): StructureResult 
           for (const field of labelled) {
             facts.push({ section, group: CANONICAL_FIELD[field.label] ?? field.label, kind: 'field', text: `${CANONICAL_FIELD[field.label] ?? field.label}：${field.value}`, sources: source(line) });
           }
+          continue;
+        }
+        // A Markdown heading is the document's title, not a person: `# 肖凯简历`
+        // used to become `姓名：肖凯简历` and then outrank the real 姓名 line.
+        // It is only used as a last resort, below, when no name was labelled.
+        if (line.headingLevel) {
+          titleCandidate = titleCandidate ?? text;
           continue;
         }
         if (!nameAssigned && text.length <= 12 && !/[：:｜|\d]/.test(text)) {
@@ -307,7 +320,12 @@ export function structureLines(lines: DocLine[], file: string): StructureResult 
 
   if (facts.length === 0) warnings.push('没有识别出任何段落');
   if (!facts.some((fact) => fact.section === '基本信息' && fact.group === '姓名')) {
-    warnings.push('没有识别出姓名，请确认第一行是姓名');
+    if (titleCandidate) {
+      // Nothing was labelled 姓名; a bare title such as `# 肖凯` is the only hint.
+      facts.unshift({ section: '基本信息', group: '姓名', kind: 'field', text: `姓名：${titleCandidate}`, sources: [{ file, location: '文档标题' }] });
+    } else {
+      warnings.push('没有识别出姓名，请确认第一行是姓名');
+    }
   }
   return { facts, warnings };
 }

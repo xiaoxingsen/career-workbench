@@ -209,6 +209,23 @@ export interface Overrides {
   restore?: string[];
   /** Paragraphs taken out earlier that the user wants back (and kept). */
   unremoved?: string[];
+  /**
+   * Sentences the user typed themselves in the full editor, with nothing behind
+   * them in the master. They carry their own id (`manual-…`) so a rebuild, a
+   * retry or a second window can address the same sentence instead of guessing
+   * from its position.
+   */
+  added?: ManualItem[];
+}
+
+/** One sentence that exists only in this draft. */
+export interface ManualItem {
+  id: string;
+  /** Which section it belongs to, e.g. 工作经历. */
+  section: string;
+  /** Which entry it belongs to inside that section. */
+  group: string;
+  text: string;
 }
 
 export interface FinalRecord {
