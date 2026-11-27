@@ -91,7 +91,7 @@ export function describeEntry(title: Fact | undefined, subtitles: Fact[]): Entry
 
 const squash = (text: string) => text.replace(/\s+/g, ' ').trim();
 
-export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): ResumeSection[] {
+export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string, _order: string[] = []): ResumeSection[] {
   const picked = picks.filter((pick) => facts.some((fact) => fact.id === pick.factId));
   const factOf = new Map(facts.map((fact) => [fact.id, fact]));
   const sections: ResumeSection[] = [];
@@ -135,10 +135,39 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
     ['实习经历', 'work_experience'],
     ['项目经历', 'projects'],
   ];
+  // One 实习经历 section, whichever heading the entries came in under.
+  // Two passes used to emit it twice: the 工作经历 pass for the internships it
+  // moved over, and the 实习经历 pass for the ones already filed there.
+  const internItems: Record<string, unknown>[] = [];
+  let workIndex = -1;
+  // Project order follows the picks: the user's manual order first, then the
+  // order this job's own scoring produced, and only then the master's order.
+  // applyOverrides already sorts that way, so reading the picks in sequence is
+  // the whole rule; education and work keep the master's chronological order.
+  const pickRank = new Map<string, number>();
+  for (const [index, pick] of picks.entries()) {
+    if (!pickRank.has(pick.factId)) pickRank.set(pick.factId, index);
+  }
+  const rankOf = (group: string): number => {
+    let best: number | undefined;
+    for (const fact of facts) {
+      if (fact.group !== group) continue;
+      const rank = pickRank.get(fact.id);
+      if (rank === undefined) continue;
+      if (best === undefined || rank < best) best = rank;
+    }
+    return best ?? Number.MAX_SAFE_INTEGER;
+  };
   for (const [section, type] of itemSections) {
-    const groups = [...new Set(facts.filter((fact) => fact.section === section).map((fact) => fact.group))];
+    const natural = [...new Set(facts.filter((fact) => fact.section === section).map((fact) => fact.group))];
+    const groups =
+      type === 'projects'
+        ? natural
+            .map((group, index) => ({ group, index, rank: rankOf(group) }))
+            .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index))
+            .map((item) => item.group)
+        : natural;
     const items: Record<string, unknown>[] = [];
-    const internItems: Record<string, unknown>[] = [];
     for (const group of groups) {
       const members = facts.filter((fact) => fact.group === group);
       const titlePicks = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'header');
@@ -189,13 +218,20 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
           position: intern && !INTERNSHIP.test(position) ? `${position}（实习）` : position,
           location: '',
         };
-        (intern ? internItems : items).push(entry);
+        // Entries already filed under 实习经历 belong there too.
+        (intern || section === '实习经历' ? internItems : items).push(entry);
       } else {
         items.push({ ...common, name: parts.name, url: '' });
       }
     }
-    if (internItems.length > 0) sections.push({ type, title: SECTION_TITLES['实习经历'], visible: true, content: { items: internItems } });
-    if (items.length > 0) sections.push({ type, title: SECTION_TITLES[section] ?? SECTION_TITLES[type], visible: true, content: { items } });
+    if (items.length > 0) {
+      if (section === '工作经历') workIndex = sections.length;
+      sections.push({ type, title: SECTION_TITLES[section] ?? SECTION_TITLES[type], visible: true, content: { items } });
+    }
+  }
+  if (internItems.length > 0) {
+    const internship = { type: 'work_experience', title: SECTION_TITLES['实习经历'], visible: true, content: { items: internItems } };
+    sections.splice(workIndex >= 0 ? workIndex + 1 : sections.length, 0, internship);
   }
 
   const educationGroups = [...new Set(facts.filter((fact) => fact.section === '教育背景').map((fact) => fact.group))];

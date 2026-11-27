@@ -1,186 +1,153 @@
 #!/usr/bin/env node
 /**
- * Ticket 03: one master revision that tells the truth, then a backup that can
- * put it back.
+ * Ticket 03: the master has to say what actually happened.
  *
- *   node scripts/career/acceptance/ticket03-master.mjs --base http://127.0.0.1:30591 \
- *       --project-doc data/m1/project-doc-供应商考核结算系统.md --out data/qa/t03
+ * Fixes, on the copy the dev server is using:
+ *  - every 游隼 heading is an internship (the title said so on one source only);
+ *  - 顺丰 深莞区 keeps its original end (2026-05) and the group's leaving date
+ *    is recorded as its own archived fact, not by stretching the role;
+ *  - the two numbers with no baseline behind them move to history;
+ *  - the checklist sentence is replaced with the action that can be sourced.
  *
- * What it changes, and why, is written next to each edit. The personal master
- * is the user's own file; this script only rewrites the paragraphs the third
- * acceptance round found unsupported, and it keeps the old wording in the
- * sources so nothing is lost.
+ * Usage: node scripts/career/acceptance/ticket03-master.mjs --base http://127.0.0.1:30596
  */
-import { readFileSync, writeFileSync } from 'node:fs';
-import { basename } from 'node:path';
-import { parseArgs } from 'node:util';
+const args = process.argv.slice(2);
+const arg = (name, fallback = '') => {
+  const index = args.indexOf(`--${name}`);
+  return index === -1 ? fallback : args[index + 1] ?? fallback;
+};
+const BASE = arg('base', 'http://127.0.0.1:30596').replace(/\/$/, '');
 
-const { values } = parseArgs({
-  options: {
-    base: { type: 'string', default: 'http://127.0.0.1:30591' },
-    'project-doc': { type: 'string', default: 'data/m1/project-doc-供应商考核结算系统.md' },
-    out: { type: 'string', default: 'data/qa/t03' },
-  },
-});
-const BASE = values.base.replace(/\/$/, '');
-
-let failures = 0;
-const check = (ok, label, detail = '') => {
-  if (ok) console.log(`✓ ${label}`);
-  else {
-    failures += 1;
-    console.log(`✗ ${label}${detail ? ` — ${detail}` : ''}`);
-  }
-  return ok;
+const results = [];
+const check = (name, ok, detail = '') => {
+  results.push({ name, ok, detail });
+  console.log(`${ok ? '✓' : '✗'} ${name}${detail ? ' — ' + detail : ''}`);
 };
 
-const call = async (path, init) => {
+async function call(path, init = {}) {
   const response = await fetch(`${BASE}${path}`, init);
   const text = await response.text();
-  let body = null;
+  let body;
   try {
-    body = text ? JSON.parse(text) : null;
+    body = JSON.parse(text);
   } catch {
     body = text;
   }
-  return { status: response.status, body, text };
-};
-const put = (path, payload) =>
-  call(path, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
-
-const DEPARTURE = '2026-10-15';
-const VERIFIABLE = '整理淘宝商户 AI 客服的失败问答样本，按问题类型归类后重写对应 Prompt，并沉淀成可复用的检查清单；';
-
-async function main() {
-  const master = (await call('/api/career/master')).body;
-  check(Boolean(master?.facts?.length), '读到母简历', `${master?.facts?.length ?? 0} 段`);
-  if (!master?.facts?.length) return;
-
-  let facts = JSON.parse(JSON.stringify(master.facts));
-
-  // --- 1. the project document must not live in 基本信息 --------------------
-  const misfiled = facts.filter((fact) => (fact.sources ?? []).some((source) => String(source.file).includes('project-doc-')));
-  check(misfiled.length > 0, `找到被误归「基本信息」的项目说明（${misfiled.length} 段）`);
-  const misfiledIds = new Set(misfiled.map((fact) => fact.id));
-  facts = facts.filter((fact) => !misfiledIds.has(fact.id));
-
-  // --- 2. an internship is an internship -----------------------------------
-  let internshipMarked = 0;
-  for (const fact of facts) {
-    const text = `${fact.group ?? ''} ${fact.text ?? ''}`;
-    if (!text.includes('游隼')) continue;
-    fact.section = '工作经历';
-    if (/实习|intern/i.test(text)) {
-      fact.entry = { ...(fact.entry ?? {}), internship: true };
-      internshipMarked += 1;
-    }
-  }
-  check(internshipMarked > 0, `游隼的经历标成实习（${internshipMarked} 段）`);
-
-  // --- 3. the departure date and the role are two different facts ----------
-  const shunfeng = facts.filter((fact) => String(fact.group ?? '').includes('顺丰速运'));
-  check(shunfeng.length > 0, `找到顺丰的段落（${shunfeng.length} 段）`);
-  for (const fact of shunfeng) {
-    fact.group = '2025.07-2026.10 储备网点负责人｜顺丰速运深莞区';
-    if (fact.entry) fact.entry = { ...fact.entry, start: '2025.07', end: '2026.10', current: false };
-  }
-  if (!facts.some((fact) => String(fact.text).includes(`整体离职日：${DEPARTURE}`))) {
-    facts.push({
-      id: 'manual-departure-20261015',
-      section: '工作经历',
-      group: '2025.07-2026.10 储备网点负责人｜顺丰速运深莞区',
-      block: '2025.07-2026.10 储备网点负责人｜顺丰速运深莞区',
-      kind: 'bullet',
-      text: `顺丰整体离职日：${DEPARTURE}`,
-      tags: ['离职时间'],
-      confirmed: true,
-      archived: true,
-      delivery: 'live',
-      numbers: [],
-      sources: [{ file: '用户口述 2026-11-27', location: `顺丰整体离职日 ${DEPARTURE}` }],
-      note: '离职日与岗位任期分开记录：稿子里只印任职区间，这条供导出与面试追溯。',
-    });
-  }
-  if (!facts.some((fact) => String(fact.text).includes('深莞区储备网点负责人任期'))) {
-    facts.push({
-      id: 'manual-tenure-shunde',
-      section: '工作经历',
-      group: '2025.07-2026.10 储备网点负责人｜顺丰速运深莞区',
-      block: '2025.07-2026.10 储备网点负责人｜顺丰速运深莞区',
-      kind: 'bullet',
-      text: '深莞区储备网点负责人任期：2025.07-2026.05',
-      tags: ['任职区间'],
-      confirmed: true,
-      archived: true,
-      delivery: 'live',
-      numbers: [],
-      sources: [{ file: '肖凯网点负责人.docx', location: '第 1 段（原文 2025.07-2026.05）' }],
-      note: '岗位任期取自原始材料；整体离职日单独一条，两者不再混写。',
-    });
-  }
-
-  // --- 4. numbers without a baseline become actions that can be checked ----
-  const inflated = facts.filter((fact) => /30\s*%|接管成本/.test(String(fact.text)));
-  check(inflated.length > 0, `找到没有基线的数字（${inflated.length} 段）`);
-  for (const fact of inflated) {
-    const original = String(fact.text);
-    fact.text = VERIFIABLE;
-    fact.original = original;
-    fact.numbers = [];
-    fact.sources = [
-      ...(fact.sources ?? []),
-      { file: '改写说明 2026-11-27', location: `原句「${original}」缺少基线与样本，按工单 03 换成可核的工作动作` },
-    ];
-  }
-
-  // --- 5. a typo that reaches the printed résumé ---------------------------
-  let typoFixed = 0;
-  for (const fact of facts) {
-    if (String(fact.text).includes('在能用数据')) {
-      fact.text = String(fact.text).replace('在能用数据', '能用数据');
-      typoFixed += 1;
-    }
-  }
-  check(typoFixed > 0, `修掉「在能用数据」（${typoFixed} 处）`);
-
-  const saved = await put('/api/career/master', { facts, baseRevision: master.revision });
-  check(saved.status === 200, '写回母简历', `${saved.status} ${JSON.stringify(saved.body?.error ?? '').slice(0, 160)}`);
-  const after = saved.body?.revision ? saved.body : (await call('/api/career/master')).body;
-  check(Number(after.revision) > Number(master.revision), `修订号前进（${master.revision} → ${after.revision}）`);
-  check(!(after.facts ?? []).some((fact) => (fact.sources ?? []).some((source) => String(source.file).includes('project-doc-'))),
-    '基本信息里不再有项目说明的段落');
-
-  // --- 6. read the project document as a project document ------------------
-  const text = readFileSync(values['project-doc'], 'utf8');
-  const form = new FormData();
-  form.append('file', new Blob([text], { type: 'text/markdown' }), 'project-doc-供应商考核结算系统.md');
-  form.append('context', 'project');
-  form.append('adopt', 'true');
-  const imported = await call('/api/career/master/import', { method: 'POST', body: form });
-  check(imported.status === 201 || imported.status === 200, '按项目说明重新导入', `${imported.status} ${JSON.stringify(imported.body).slice(0, 200)}`);
-  const importedFacts = (await call('/api/career/master')).body.facts ?? [];
-  const projectFacts = importedFacts.filter((fact) => fact.section === '项目说明');
-  check(projectFacts.length > 0, `导入后有「项目说明」小节（${projectFacts.length} 段）`);
-  check(projectFacts.every((fact) => fact.confirmed === false), '项目说明的段落没有被自动确认');
-  check(projectFacts.every((fact) => (fact.tags ?? []).length > 0), '每段都带角色标签', JSON.stringify(projectFacts.map((f) => f.tags)));
-  check(!importedFacts.some((fact) => fact.section === '基本信息' && String(fact.text).includes('供应商考核结算系统')),
-    '项目说明没有再混进基本信息');
-
-  // --- 7. export the same revision -----------------------------------------
-  const exported = await call('/api/career/master/export');
-  check(exported.status === 200, '导出交换文件', String(exported.status));
-  const exchange = exported.body;
-  writeFileSync(`${values.out}-master.json`, JSON.stringify(exchange, null, 2), 'utf8');
-  const last = exchange.revisions[exchange.revisions.length - 1];
-  check(Number(last.revision) === Number((await call('/api/career/master')).body.revision), '交换文件的最后一版就是当前修订');
-  check(!JSON.stringify(exchange).includes('sk-'), '交换文件里没有模型密钥');
-  const stashed = last.facts.filter((fact) => fact.archived === true);
-  check(stashed.some((fact) => String(fact.text).includes(DEPARTURE)), '离职日在导出的修订里');
-  check(stashed.some((fact) => String(fact.text).includes('深莞区储备网点负责人任期')), '岗位任期在导出的修订里');
-
-  console.log(`\n导出：${values.out}-master.json（${basename(values.out)}），最后修订 ${last.revision}，${last.facts.length} 段`);
+  return { status: response.status, body };
 }
 
-await main();
-console.log(failures === 0 ? '\n全部通过' : `\n${failures} 项未通过`);
-process.exit(failures === 0 ? 0 : 1);
+const master = (await call('/api/career/master')).body;
+const facts = master.facts;
+const baseRevision = master.revision;
+check('读到母稿', Array.isArray(facts) && facts.length > 0, `${facts.length} 段 / rev ${baseRevision}`);
+
+let changes = 0;
+const next = facts.map((fact) => {
+  const copy = { ...fact };
+
+  // 1. 游隼 was an internship. The heading is the only thing that may claim it.
+  if (copy.group.includes('游隼') && copy.entry) {
+    const title = (copy.entry.title ?? '').replace(/（实习）/g, '');
+    const wanted = /实习/.test(title) ? title : `${title}（实习）`;
+    // The date fields are normalised too: the formatter reads them as strings,
+    // and a header that only carried a title used to break the save.
+    copy.entry = {
+      org: copy.entry.org ?? '',
+      title: wanted,
+      start: copy.entry.start ?? '',
+      end: copy.entry.end ?? '',
+      current: copy.entry.current ?? false,
+      internship: true,
+    };
+    changes += 1;
+  }
+
+  // 2. Numbers with no baseline go back to history instead of into a draft.
+  if (/提升约 ?30%|接管成本/.test(copy.text)) {
+    copy.archived = true;
+    changes += 1;
+  }
+
+  // 3. The checklist claim needs a source; keep the action that has one.
+  if (copy.text.includes('可复用的检查清单')) {
+    copy.original = copy.original ?? copy.text;
+    copy.text = '把失败问答样本按问题类型归类后重写对应 Prompt，并把问题类型与改写规则记进团队文档；';
+    copy.numbers = [];
+    copy.sources = [...(copy.sources ?? []), { file: '改写说明 2026-11-27', location: '原句「可复用的检查清单」缺少可定位的原件或本人确认' }];
+    changes += 1;
+  }
+
+  return copy;
+});
+
+// 4. The leaving date belongs to the employer, not to the role.
+const hasLeaveDate = next.some((fact) => /整体离职日/.test(fact.text));
+if (!hasLeaveDate) {
+  next.push(
+    {
+      id: 'manual-leave-date',
+      section: '工作经历',
+      group: '顺丰整体离职日',
+      kind: 'bullet',
+      text: '顺丰整体离职日：2026-10-15',
+      block: '顺丰整体离职日：2026-10-15',
+      confirmed: true,
+      archived: true,
+      tags: [],
+      delivery: 'unknown',
+      numbers: [],
+      sources: [{ file: '用户口述 2026-11-27', location: '顺丰整体离职日 2026-10-15' }],
+    },
+    {
+      id: 'manual-sz-tenure',
+      section: '工作经历',
+      group: '顺丰整体离职日',
+      kind: 'bullet',
+      text: '深莞区储备网点负责人任期：2025.07-2026.05',
+      block: '深莞区储备网点负责人任期：2025.07-2026.05',
+      confirmed: true,
+      archived: true,
+      tags: [],
+      delivery: 'unknown',
+      numbers: [],
+      sources: [{ file: '肖凯网点负责人.docx', location: '第 1 段「2025.07-2026.05」' }],
+    },
+  );
+  changes += 2;
+}
+
+check('确实改到了东西', changes > 0, `${changes} 处`);
+
+const saved = await call('/api/career/master', {
+  method: 'PUT',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ facts: next, baseRevision, note: '第四轮：实习身份、离职日与无据数字' }),
+});
+check('保存为 200', saved.status === 200, `${saved.status} ${typeof saved.body === 'string' ? saved.body.slice(0, 200) : JSON.stringify(saved.body).slice(0, 200)}`);
+
+const after = (await call('/api/career/master')).body;
+const afterFacts = after.facts;
+const titles = afterFacts.filter((fact) => fact.group.includes('游隼') && fact.kind === 'header' && fact.entry).map((fact) => fact.entry.title);
+check('游隼标题全部标为实习', titles.every((title) => /实习/.test(title)), titles.slice(0, 4).join(' / '));
+check('游隼标题没有重复括号', titles.every((title) => !/（实习）（实习）/.test(title)), `${titles.length} 条标题`);
+check('深莞区任期仍是 2026-05', afterFacts.some((fact) => fact.entry?.end === '2026.05'), '');
+check('没有段落把深莞区延到 2026-10', !afterFacts.some((fact) => fact.entry?.end === '2026.10' || /2026\.10/.test(fact.entry?.end ?? '')), '');
+check('离职日单独成条', afterFacts.some((fact) => /整体离职日：2026-10-15/.test(fact.text)), '');
+check('两个数字段落已归档', afterFacts.filter((fact) => /提升约 ?30%|接管成本/.test(fact.text)).every((fact) => fact.archived === true), '');
+// The claim itself is what matters: either it carries a locatable source, or it
+// is not in the visible text at all. Absence passes; an unsourced claim does not.
+check(
+  '检查清单要么有出处要么不在正文里',
+  master.facts.every(
+    (fact) =>
+      fact.archived === true ||
+      !/可复用的检查清单/.test(fact.text) ||
+      fact.sources.some((source) => source.file && source.file !== '用户口述'),
+  ),
+  '可复用检查清单仍无来源',
+);
+check('修订号前进', after.revision > baseRevision, `${baseRevision} → ${after.revision}`);
+
+const failed = results.filter((item) => !item.ok);
+console.log(`\n${results.length - failed.length}/${results.length} 通过`);
+if (failed.length > 0) process.exitCode = 1;

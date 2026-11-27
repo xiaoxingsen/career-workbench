@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { useParams } from 'next/navigation';
 import { useRouter } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
@@ -8,6 +9,7 @@ import { InterviewerPicker } from '@/components/interview/interviewer-picker';
 import type { InterviewerConfig } from '@/types/interview';
 import { Notice } from './notice';
 import { Sources } from './sources';
+import { FileCheckPanel } from './file-check-panel';
 import { downloadFinal, formatTime, post, put, request } from '@/lib/career/client';
 import type { Draft, Evidence, Fact, Overrides, Pick, Requirement } from '@/lib/career/types';
 
@@ -40,6 +42,8 @@ const EVIDENCE: Record<Evidence['type'], { label: string; className: string }> =
 };
 
 export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRegenerate?: () => void }) {
+  const params = useParams<{ locale?: string }>();
+  const locale = typeof params?.locale === 'string' && params.locale ? params.locale : 'zh';
   const [draft, setDraft] = useState<DraftView | null>(null);
   const [finals, setFinals] = useState<FinalView[]>([]);
   const [error, setError] = useState('');
@@ -152,7 +156,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
             <span className="ml-2 text-sm font-normal text-zinc-500">第 {draft.version} 版 · {formatTime(draft.updatedAt)}</span>
           </h2>
           <p className="mt-1 text-sm text-zinc-500">
-            {draft.pages} 页版式 · PDF 实际 {draft.pageCount > 0 ? `${draft.pageCount} 页` : '页数待排版确认'} · {draft.mode === 'model' ? '模型建议改写（已逐句核对）' : '本地选材，句子保持原文'} · 基于母稿第 {draft.masterRevision} 次修订
+            {draft.pages === 0 ? '不限（内容优先）' : `${draft.pages} 页版式`} · PDF 实际 {draft.pageCount > 0 ? `${draft.pageCount} 页` : '页数待排版确认'} · {draft.mode === 'model' ? '模型建议改写（已逐句核对）' : '本地选材，句子保持原文'} · 基于母稿第 {draft.masterRevision} 次修订
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -161,7 +165,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
               重新生成
             </Button>
           )}
-          <Button variant="outline" onClick={() => window.open(`/editor/${draft.resumeId}`, '_blank')}>
+          <Button variant="outline" onClick={() => window.open(`/${locale}/editor/${draft.resumeId}`, '_blank')}>
             在完整编辑器中排版
           </Button>
           <Button disabled={busy} onClick={() => void finalize()}>
@@ -345,6 +349,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                 <Button variant="outline" size="xs" onClick={() => void downloadFinal(item.id, 'pdf').catch((err) => setError(err.message))}>
                   下载 PDF
                 </Button>
+                <FileCheckPanel finalId={item.id} />
                 <InterviewStarter finalId={item.id} />
               </div>
             ))}

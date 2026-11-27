@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { resumeRepository } from '@/lib/db/repositories/resume.repository';
-import { syncDraftEditsFromSections } from '@/lib/career/service';
+import * as service from '@/lib/career/service';
 import { resolveUser, getUserIdFromRequest } from '@/lib/auth/helpers';
 
 export async function GET(
@@ -64,6 +64,22 @@ export async function PUT(
 
     // Sync sections: create new, update existing, delete removed
     if (sections && Array.isArray(sections)) {
+      // A career draft is saved through the draft pipeline: comparing the
+      // version, replacing the sections, folding the wording back into the
+      // draft's edits and bumping the token all happen in one transaction.
+      // Writing the sections on their own first is what let the per-sentence
+      // editor rebuild from stale text and lose an edited email.
+      const saved = await service.saveEditorSections(
+        user.id,
+        id,
+        sections as never,
+        typeof body?.expectedUpdatedAt === 'string' ? body.expectedUpdatedAt : undefined,
+      );
+      if (saved) {
+        const stored = await resumeRepository.findById(id);
+        return NextResponse.json({ ...stored, updatedAt: saved.updatedAt, synced: saved.synced });
+      }
+
       const existingSections = resume.sections || [];
       const existingIds = new Set(existingSections.map((s: any) => s.id));
       const incomingIds = new Set(sections.map((s: any) => s.id));
@@ -96,23 +112,6 @@ export async function PUT(
             content: section.content,
           });
         }
-      }
-
-      // The full editor writes the sections; a later per-sentence rebuild writes
-      // them from the draft's picks. Folding the text back into the draft's edits
-      // here is what keeps the second editor from undoing the first one.
-      try {
-        const updated = await resumeRepository.findById(id);
-        if (updated) {
-          await syncDraftEditsFromSections(
-            user.id,
-            id,
-            (updated.sections || []) as never,
-            typeof body?.expectedUpdatedAt === 'string' ? body.expectedUpdatedAt : undefined,
-          );
-        }
-      } catch (error) {
-        console.error('career draft sync after resume update failed:', error);
       }
     }
 

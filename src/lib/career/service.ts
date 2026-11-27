@@ -5,6 +5,7 @@ import { and, desc, eq } from 'drizzle-orm';
 import { type LanguageModel } from 'ai';
 import { db, dbReady } from '@/lib/db';
 import { careerDrafts, careerFinals, careerJobs, careerMasterRevisions } from '@/lib/db/schema-career';
+import { resumes, resumeSections } from '@/lib/db/schema';
 import { interviewSessions } from '@/lib/db/schema';
 import { resumeRepository } from '@/lib/db/repositories/resume.repository';
 import { interviewRepository } from '@/lib/db/repositories/interview.repository';
@@ -25,7 +26,7 @@ import { researchCompany } from './research';
 import { suggestRewrites } from './model';
 import { canonicalSection, parseEntryMeta } from './structure';
 import { parseProjectDoc } from './project-doc';
-import { detectDelivery, extractNumbers, stableFactId } from './text';
+import { detectDelivery, extractNumbers, similarity, stableFactId } from './text';
 import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type Job, type ManualItem, type Overrides, type Pick, type Requirement } from './types';
 import type { InterviewerConfig } from '@/types/interview';
 
@@ -385,8 +386,11 @@ export async function researchJob(userId: string, jobId: string, officialLink?: 
   const job = await getJob(userId, jobId);
   if (!job) throw new Error('岗位不存在');
   const research = await researchCompany({ company: job.company, link: job.link, officialLink });
-  await db.update(careerJobs).set({ research, updatedAt: now() }).where(eq(careerJobs.id, jobId));
-  return research;
+  // The reading time is part of the evidence: a draft must be able to say when
+  // the company background it used was actually read.
+  const stamped = { ...research, readAt: research.readAt ?? new Date().toISOString() };
+  await db.update(careerJobs).set({ research: stamped, updatedAt: now() }).where(eq(careerJobs.id, jobId));
+  return stamped;
 }
 
 // ───────────── drafts ─────────────
@@ -452,8 +456,9 @@ async function fitPages(
     if (!next) break;
     dropped.push(next.factId);
     const remaining = picks.filter((pick) => !dropped.includes(pick.factId));
-    await writeSections(resumeId, buildSections(facts, remaining, jobTitle));
-    pageCount = await measurePages(await resumeRepository.findById(resumeId));
+    // Measure the candidate layout without touching the stored sections: the
+    // save that follows is the only write, and it is one transaction.
+    pageCount = await measurePages({ ...(resume as object), sections: buildSections(facts, remaining, jobTitle) });
   }
   return { picks: picks.filter((pick) => !dropped.includes(pick.factId)), pageCount, dropped };
 }
@@ -757,12 +762,18 @@ export async function reviseDraft(
   });
   const applied = applyOverrides(automatic, merged);
   const allFacts = [...facts, ...manualFacts(merged)];
-  await writeSections(current.resumeId, buildSections(allFacts, applied.picks, job.title));
+  // Fitting measures the rendered page; it writes nothing, so the only write is
+  // the transaction below. A save is all-or-nothing.
   const fitted = await fitPages(current.resumeId, allFacts, applied.picks, job.title, current.pages);
-  await db
-    .update(careerDrafts)
-    .set({ picks: fitted.picks, overrides: merged, gaps: applied.gaps, evidence: applied.evidence, pageCount: fitted.pageCount, updatedAt: now() })
-    .where(eq(careerDrafts.id, draftId));
+  await writeDraftState({
+    userId,
+    draft: current,
+    resumeId: current.resumeId,
+    sections: buildSections(allFacts, fitted.picks, job.title),
+    overrides: merged,
+    patch: { picks: fitted.picks, gaps: applied.gaps, evidence: applied.evidence, pageCount: fitted.pageCount },
+    expectedUpdatedAt,
+  });
   return getDraft(userId, draftId);
 }
 
@@ -819,6 +830,10 @@ interface FinalContent {
   jd?: string;
   background?: string;
   backgroundStatus?: string;
+  /** Where the posting came from, frozen with the draft. */
+  jobLink?: string;
+  /** When the company background was read, so a later re-run cannot rewrite it. */
+  backgroundReadAt?: string;
   /** Digest of the content at finalisation; equal content finalised twice is the same final. */
   fingerprint: string;
   fullName: string;
@@ -856,116 +871,378 @@ export function finalizeFingerprint(input: FinalFingerprintInput): string {
 }
 
 /**
- * Carries text changed in the full editor back into the draft's per-sentence
- * edits. The two editors write different places — the full editor writes the
- * résumé sections, the per-sentence one writes `overrides.edits` — so without
- * this a later rebuild dropped whatever the full editor had changed.
+ * One transaction for everything a save touches: compare the version, replace
+ * the sections, store the derived wording and bump the draft's `updatedAt`.
  *
- * Only sentences the rebuild can map back to a fact are taken: an entry whose
- * number of bullets no longer matches is left alone and counted, never guessed.
+ * `updatedAt` is the version token: it is bumped monotonically (never backwards,
+ * never equal for two saves), so two windows saving inside the same millisecond
+ * cannot both succeed on the same token.
  */
+/** Sections come back from the database with an id and go out to the renderer without one. */
+function sectionId(section: ResumeSection): string {
+  return (section as ResumeSection & { id?: string }).id ?? crypto.randomUUID();
+}
+
+async function writeDraftState(params: {
+  userId: string;
+  draft: { id: string };
+  resumeId: string;
+  sections: ResumeSection[];
+  overrides: Overrides;
+  patch?: Record<string, unknown>;
+  expectedUpdatedAt?: string;
+}): Promise<number> {
+  await dbReady;
+  const stamp = db.transaction((tx: any) => {
+    const rows = tx
+      .select()
+      .from(careerDrafts)
+      .where(and(eq(careerDrafts.id, params.draft.id), eq(careerDrafts.userId, params.userId)))
+      .limit(1)
+      .all();
+    const current = rows[0];
+    if (!current) throw new Error('稿件不存在');
+    const stored = new Date(current.updatedAt).getTime();
+    if (params.expectedUpdatedAt) {
+      const expected = new Date(params.expectedUpdatedAt).getTime();
+      if (!Number.isFinite(expected) || expected !== stored) throw new DraftConflictError(current);
+    }
+    const next = Math.max(Date.now(), stored + 1);
+    tx.delete(resumeSections).where(eq(resumeSections.resumeId, params.resumeId)).run();
+    params.sections.forEach((section, index) => {
+      tx.insert(resumeSections)
+        .values({
+          id: sectionId(section),
+          resumeId: params.resumeId,
+          type: section.type,
+          title: section.title,
+          sortOrder: index,
+          visible: section.visible !== false,
+          content: section.content as never,
+        })
+        .run();
+    });
+    tx.update(careerDrafts)
+      .set({ overrides: params.overrides, updatedAt: new Date(next), ...(params.patch ?? {}) })
+      .where(eq(careerDrafts.id, params.draft.id))
+      .run();
+    tx.update(resumes).set({ updatedAt: new Date(next) }).where(eq(resumes.id, params.resumeId)).run();
+    return next;
+  });
+  return stamp as number;
+}
+
+/**
+ * Carries text changed in the full editor back into the draft's per-sentence
+ * edits, and writes both places in one transaction.
+ *
+ * The two editors address different storage: the full editor posts résumé
+ * sections, the per-sentence editor posts `overrides`. Before this function the
+ * sections were written first and the overrides derived afterwards, so a
+ * concurrent save — or a crash between the two writes — left a window where the
+ * other editor rebuilt the draft from stale overrides and dropped the change
+ * (an edited email came back as the old one; a sentence typed in the full
+ * editor disappeared). Now the comparison, both writes and the version bump are
+ * one SQLite transaction guarded by the draft's `updatedAt`.
+ */
+
+/** The label printed in front of a contact field, on the article itself. */
+const FIELD_LABELS: ReadonlyArray<readonly [string, string]> = [
+  ['fullName', '姓名'],
+  ['jobTitle', '职位'],
+  ['email', '邮箱'],
+  ['phone', '电话'],
+  ['location', '住址'],
+  ['jobIntention', '求职意向'],
+];
+
+/** `邮箱：xk@example.com` → `xk@example.com`; a line without a label is itself. */
+function fieldValueOf(text: string): string {
+  const at = text.search(/[：:]/);
+  return (at >= 0 ? text.slice(at + 1) : text).trim();
+}
+
+function labelled(group: string, value: string): string {
+  return value === '' ? '' : `${group}：${value}`;
+}
+
+interface LineAlignment {
+  pairs: Array<[number, number]>;
+  onlyPrevious: number[];
+  onlyNext: number[];
+}
+
+/**
+ * Lines that came from the draft and lines that came back from the editor, in
+ * order. The editor may have inserted, deleted or swapped lines, so identical
+ * text wins first, then a similarity floor — never a bare index.
+ */
+function alignLines(previous: string[], next: string[]): LineAlignment {
+  const used = new Set<number>();
+  const pairs: Array<[number, number]> = [];
+  next.forEach((line, at) => {
+    const exact = previous.findIndex((candidate, index) => !used.has(index) && candidate === line);
+    if (exact >= 0) {
+      used.add(exact);
+      pairs.push([exact, at]);
+    }
+  });
+  next.forEach((line, at) => {
+    if (pairs.some(([, to]) => to === at)) return;
+    let best = -1;
+    let bestScore = 0.55;
+    previous.forEach((candidate, index) => {
+      if (used.has(index)) return;
+      const score = similarity(candidate, line);
+      if (score > bestScore) {
+        best = index;
+        bestScore = score;
+      }
+    });
+    if (best >= 0) {
+      used.add(best);
+      pairs.push([best, at]);
+    }
+  });
+  const onlyPrevious = previous.map((_, index) => index).filter((index) => !used.has(index));
+  const pairedNext = new Set(pairs.map(([, to]) => to));
+  const onlyNext = next.map((_, index) => index).filter((index) => !pairedNext.has(index));
+  return { pairs, onlyPrevious, onlyNext };
+}
+
+interface SectionSync {
+  edits: Record<string, string>;
+  added: ManualItem[];
+  removed: Set<string>;
+  synced: number;
+  skipped: number;
+}
+
+/** Reads the shape the renderer emitted for one section (fields, prose, skills or entries). */
+function syncOneSection(
+  section: ResumeSection,
+  previous: ResumeSection | undefined,
+  picks: Pick[],
+  facts: Map<string, Fact>,
+  result: SectionSync,
+): void {
+  const next = (section.content ?? {}) as Record<string, unknown>;
+  const before = (previous?.content ?? {}) as Record<string, unknown>;
+  const title = section.title ?? section.type;
+  const pickOfGroup = (group: string, kind: 'field' | 'bullet') =>
+    picks.find((pick) => {
+      const fact = facts.get(pick.factId);
+      return fact?.group === group && fact?.kind === kind;
+    });
+
+  // Contact block: one value per column, printed without a label by the template.
+  if (!Array.isArray(next.items) && !Array.isArray(next.categories) && typeof next.text !== 'string') {
+    for (const [key, group] of FIELD_LABELS) {
+      if (!(key in next)) continue;
+      const pick = pickOfGroup(group, 'field');
+      if (!pick) continue;
+      const wanted = String(next[key] ?? '').trim();
+      if (wanted === fieldValueOf(pick.text)) continue;
+      result.edits[pick.factId] = labelled(group, wanted);
+      result.synced += 1;
+    }
+    return;
+  }
+
+  // Personal summary: one paragraph.
+  if (typeof next.text === 'string') {
+    const pick = pickOfGroup('个人简介', 'bullet') ?? picks.find((candidate) => facts.get(candidate.factId)?.group === '个人简介');
+    if (!pick) return;
+    const wanted = next.text.trim();
+    if (wanted !== (typeof before.text === 'string' ? before.text.trim() : pick.text.trim())) {
+      result.edits[pick.factId] = wanted;
+      result.synced += 1;
+    }
+    return;
+  }
+
+  // Skills: one line per category, `名称：条目，条目`.
+  if (Array.isArray(next.categories)) {
+    const skills = picks.filter((pick) => {
+      const fact = facts.get(pick.factId);
+      return fact?.group === '专业技能';
+    });
+    const previousCategories = Array.isArray(before.categories) ? (before.categories as Array<Record<string, unknown>>) : [];
+    const seen = new Set<string>();
+    for (const raw of next.categories) {
+      if (!isRecord(raw)) continue;
+      const name = String(raw.name ?? '').trim();
+      // The renderer calls this list `skills`; older payloads said `items`.
+      const source = Array.isArray(raw.items) ? raw.items : Array.isArray(raw.skills) ? raw.skills : [];
+      const items = source.map((item) => String(item).trim()).filter(Boolean);
+      if (!name) continue;
+      const pick = skills.find((candidate) => !seen.has(candidate.factId) && fieldValueOf(candidate.text).startsWith(name))
+        ?? skills.find((candidate) => !seen.has(candidate.factId) && candidate.text.includes(name));
+      const line = `${name}：${items.join(items.some((item) => item.includes('，') || item.includes('、')) ? '' : '、')}`;
+      if (pick) {
+        seen.add(pick.factId);
+        const wasKnown = previousCategories.some((category) => String(category.name ?? '').trim() === name);
+        if (wasKnown && pick.text.trim() !== line) {
+          result.edits[pick.factId] = line;
+          result.synced += 1;
+        }
+        continue;
+      }
+      result.added.push({ id: manualId(title, '专业技能', line), section: title, group: '专业技能', text: line });
+    }
+    for (const pick of skills) if (!seen.has(pick.factId)) result.removed.add(pick.factId);
+    return;
+  }
+
+  // Entries: a heading line plus its bullets.
+  const previousItems = Array.isArray(before.items) ? (before.items as Array<Record<string, unknown>>) : [];
+  const nextItems = Array.isArray(next.items) ? (next.items as Array<Record<string, unknown>>) : [];
+  const previousIds = new Set(previousItems.map((item) => String(item.id ?? '')));
+  for (const raw of nextItems) {
+    if (!isRecord(raw)) continue;
+    const headingId = typeof raw.id === 'string' ? raw.id : '';
+    const heading = headingId ? facts.get(headingId) : undefined;
+    if (!heading) {
+      result.skipped += 1;
+      continue;
+    }
+    const postedHeading = [raw.name, raw.role, raw.org].map((value) => String(value ?? '').trim()).filter(Boolean).join(' · ');
+    // The heading renders from name/role/org, not from the scraped line (which
+    // also carries the dates), so compare it with what this page posted last
+    // time. Comparing against the facts' text rewrote every heading on every
+    // save and made an untouched draft look edited.
+    const beforeItem = previousItems.find((item) => String(item.id ?? '') === String(raw.id ?? ''));
+    const beforeHeading = beforeItem
+      ? [beforeItem.name, beforeItem.role, beforeItem.org].map((value) => String(value ?? '').trim()).filter(Boolean).join(' · ')
+      : '';
+    if (postedHeading && postedHeading !== beforeHeading && previousIds.has(headingId)) {
+      result.edits[headingId] = postedHeading;
+      result.synced += 1;
+    }
+    const bullets = picks.filter((pick) => {
+      const fact = facts.get(pick.factId);
+      return fact?.group === heading.group && fact?.kind === 'bullet';
+    });
+    const nextLines = Array.isArray(raw.highlights) ? raw.highlights.map((line) => String(line).trim()).filter(Boolean) : [];
+    const { pairs, onlyPrevious, onlyNext } = alignLines(bullets.map((pick) => pick.text.trim()), nextLines);
+    for (const [from, to] of pairs) {
+      if (bullets[from].text.trim() === nextLines[to]) continue;
+      result.edits[bullets[from].factId] = nextLines[to];
+      result.synced += 1;
+    }
+    for (const index of onlyPrevious) result.removed.add(bullets[index].factId);
+    for (const index of onlyNext) {
+      const text = nextLines[index];
+      if (!text) continue;
+      result.added.push({ id: manualId(title, heading.group, text), section: title, group: heading.group, text });
+      result.synced += 1;
+    }
+  }
+  // An entry removed wholesale takes its paragraphs with it.
+  const keptIds = new Set(nextItems.map((item) => String(item.id ?? '')));
+  for (const item of previousItems) {
+    const headingId = String(item.id ?? '');
+    if (!headingId || keptIds.has(headingId)) continue;
+    result.removed.add(headingId);
+    for (const pick of picks) {
+      const fact = facts.get(pick.factId);
+      if (fact && fact.group === (facts.get(headingId)?.group ?? '\u0000') && fact.kind === 'bullet') result.removed.add(pick.factId);
+    }
+  }
+}
+
+/** Compares the sections the editor posted with the ones the draft rendered. */
+function syncFromSections(
+  previous: ResumeSection[],
+  next: ResumeSection[],
+  picks: Pick[],
+  facts: Map<string, Fact>,
+  overrides: Overrides,
+): SectionSync {
+  const result: SectionSync = { edits: {}, added: [], removed: new Set(overrides.removed ?? []), synced: 0, skipped: 0 };
+  const matched = new Set<string>();
+  // Match on the title first: 工作经历 and 实习经历 share one type, and pairing
+  // the wrong one marks every duty of the other as deleted.
+  for (const section of next) {
+    const before =
+      previous.find((candidate) => candidate.title === section.title && !matched.has(sectionId(candidate)))
+      ?? previous.find((candidate) => candidate.type === section.type && !matched.has(sectionId(candidate)));
+    if (before) matched.add(sectionId(before));
+    syncOneSection(section, before, picks, facts, result);
+  }
+  for (const section of previous) {
+    if (matched.has(sectionId(section))) continue;
+    for (const pick of picks) {
+      const fact = facts.get(pick.factId);
+      if (fact && fact.section === (section.title ?? section.type)) result.removed.add(pick.factId);
+    }
+  }
+  return result;
+}
+
 export async function syncDraftEditsFromSections(
   userId: string,
   resumeId: string,
   sections: ResumeSection[],
   expectedUpdatedAt?: string,
-): Promise<{ synced: number; skipped: number }> {
+): Promise<{ synced: number; skipped: number; updatedAt?: string }> {
   await dbReady;
-  const rows = await db.select().from(careerDrafts).where(and(eq(careerDrafts.userId, userId), eq(careerDrafts.resumeId, resumeId))).limit(1);
+  const rows = await db
+    .select()
+    .from(careerDrafts)
+    .where(and(eq(careerDrafts.userId, userId), eq(careerDrafts.resumeId, resumeId)))
+    .limit(1);
   const draft = rows[0];
   if (!draft) return { synced: 0, skipped: 0 };
-  // The full editor saves through the résumé route; it gets the same guard the
-  // sentence editor has, so neither window can quietly undo the other.
-  if (expectedUpdatedAt && !sameVersion(expectedUpdatedAt, String(draft.updatedAt))) {
-    throw new DraftConflictError(draft);
-  }
+  const previous = await db.select().from(resumeSections).where(eq(resumeSections.resumeId, resumeId)).orderBy(resumeSections.sortOrder);
   const picks = draft.picks as Pick[];
-  const facts = draft.facts as Fact[];
-  const byFact = new Map(picks.map((pick) => [pick.factId, pick] as const));
+  const facts = new Map((draft.facts as Fact[]).map((fact) => [fact.id, fact] as const));
   const overrides = draft.overrides as Overrides;
-  const edits: Record<string, string> = {};
-  const added: ManualItem[] = [];
-  const removed = new Set(overrides.removed ?? []);
-  const seenBullets = new Set<string>();
-  let skipped = 0;
-  for (const section of sections) {
-    const content = section.content;
-    if (!isRecord(content) || !Array.isArray(content.items)) continue;
-    for (const item of content.items) {
-      if (!isRecord(item)) continue;
-      const heading = typeof item.id === 'string' ? facts.find((fact) => fact.id === item.id) : undefined;
-      const highlights = Array.isArray(item.highlights) ? item.highlights.filter((line): line is string => typeof line === 'string') : [];
-      if (!heading || highlights.length === 0) continue;
-      const bullets = picks.filter((pick) => facts.find((fact) => fact.id === pick.factId)?.group === heading.group
-        && facts.find((fact) => fact.id === pick.factId)?.kind === 'bullet');
-      // Sentences are matched by text, not by position: the full editor may have
-      // inserted a line, deleted one, or reordered them, and a position-based
-      // match would then rewrite the wrong paragraph.
-      const matched = new Set<string>();
-      for (const line of highlights) {
-        const same = bullets.find((pick) => pick.text === line && !matched.has(pick.factId));
-        if (same) {
-          matched.add(same.factId);
-          seenBullets.add(same.factId);
-          continue;
-        }
-        const edited = bullets.find((pick) => (edits[pick.factId] ?? pick.text) === line && !matched.has(pick.factId));
-        if (edited) {
-          matched.add(edited.factId);
-          seenBullets.add(edited.factId);
-          edits[edited.factId] = line;
-          continue;
-        }
-        // Nothing in the draft says this: the user typed it.
-        added.push({
-          id: manualId(section.title ?? section.type, heading.group, line),
-          section: section.title ?? section.type,
-          group: heading.group,
-          text: line,
-        });
+  const result = syncFromSections(previous as ResumeSection[], sections, picks, facts, overrides);
+
+  // A manual sentence still visible somewhere stays; one that is gone was deleted.
+  const visible = new Set<string>();
+  const collect = (list: ResumeSection[]) => {
+    for (const section of list) {
+      const content = section.content as { items?: Array<{ highlights?: unknown }> };
+      for (const item of content?.items ?? []) {
+        if (!Array.isArray(item?.highlights)) continue;
+        for (const line of item.highlights) if (typeof line === 'string') visible.add(line.trim());
       }
+      const fields = content as Record<string, unknown>;
+      for (const value of Object.values(fields)) if (typeof value === 'string') visible.add(value.trim());
     }
-  }
-  // A sentence that disappeared from the editor was deleted there.
-  for (const pick of picks) {
-    const fact = facts.find((item) => item.id === pick.factId);
-    if (fact?.kind === 'bullet' && !seenBullets.has(pick.factId) && !added.some((item) => item.group === fact.group)) {
-      // Only act when the whole entry was edited; otherwise the pick simply is
-      // not part of this section and must stay as it was.
-      if (sections.some((section) => (section.content as { items?: { id?: string }[] } | undefined)?.items?.some((item) => item.id === fact.group))) {
-        removed.add(pick.factId);
-      }
-    }
-  }
-  // A manual sentence that is no longer anywhere in the sections was deleted in
-  // the full editor; a manual sentence still there is kept as it is.
-  const seenLines = new Set<string>();
-  for (const section of sections) {
-    const content = section.content;
-    if (!isRecord(content) || !Array.isArray(content.items)) continue;
-    for (const item of content.items) {
-      if (!isRecord(item) || !Array.isArray(item.highlights)) continue;
-      for (const line of item.highlights) if (typeof line === 'string') seenLines.add(line);
-    }
-  }
-  const keptAdded = (overrides.added ?? []).filter((item) => seenLines.has(item.text));
-  const addedById = new Map([...keptAdded, ...added].map((item) => [item.id, item] as const));
+  };
+  collect(sections);
+  const addedById = new Map<string, ManualItem>();
+  for (const item of overrides.added ?? []) if (visible.has(item.text.trim()) || result.added.some((next) => next.id === item.id)) addedById.set(item.id, item);
+  for (const item of result.added) addedById.set(item.id, item);
   const merged: Overrides = {
     ...overrides,
-    edits: { ...overrides.edits, ...edits },
+    edits: { ...overrides.edits, ...result.edits },
     added: [...addedById.values()],
-    removed: [...removed],
+    removed: [...result.removed],
   };
-  // Writing is skipped only when nothing at all changed: a deletion in the full
-  // editor leaves `edits` and the typed lines empty, so an early return here
-  // would keep the deleted sentence on the draft.
-  const unchanged = Object.keys(merged.edits ?? {}).length === Object.keys(overrides.edits ?? {}).length
-    && (merged.added ?? []).length === (overrides.added ?? []).length
-    && (merged.removed ?? []).length === (overrides.removed ?? []).length;
-  if (unchanged) return { synced: 0, skipped };
-  await db.update(careerDrafts).set({ overrides: merged, updatedAt: now() }).where(eq(careerDrafts.id, draft.id));
-  return { synced: Object.keys(edits).length + added.length, skipped };
+  const stamp = await writeDraftState({ userId, draft, resumeId, sections, overrides: merged, expectedUpdatedAt });
+  return { synced: result.synced, skipped: result.skipped, updatedAt: new Date(stamp).toISOString() };
 }
+
+/**
+ * The résumé editor's save: sections, derived wording and the version bump in
+ * one transaction, so the per-sentence editor can never rebuild from a draft
+ * that has the old contact detail or miss a sentence typed here.
+ */
+export async function saveEditorSections(
+  userId: string,
+  resumeId: string,
+  sections: ResumeSection[],
+  expectedUpdatedAt?: string,
+): Promise<{ synced: number; skipped: number; updatedAt: string } | null> {
+  const synced = await syncDraftEditsFromSections(userId, resumeId, sections, expectedUpdatedAt);
+  if (!synced.updatedAt) return null;
+  return { synced: synced.synced, skipped: synced.skipped, updatedAt: synced.updatedAt };
+}
+
 
 /** Stable id for a sentence that exists only in this draft: same text, same entry, same id. */
 export function manualId(section: string, group: string, text: string): string {
@@ -1027,6 +1304,8 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   // the template and the theme the files were made with. Hashing all of it
   // makes "the same content" mean the same files, not just the same lines.
   const jd = job?.jd ?? '';
+  const jobLink = job?.link ?? '';
+  const backgroundReadAt = job?.research?.readAt ?? '';
   const background = job?.research?.status === 'official' ? job.research.background : '';
   // Why the background is empty is part of the record: "no research" and
   // "research said nothing" lead to different reading of the draft.
@@ -1042,7 +1321,7 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   const version = Math.max(0, ...siblings.map((row) => row.version)) + 1;
   const id = crypto.randomUUID();
   const fullName = fullNameOf(draft.picks, draft.facts);
-  const content: FinalContent = { title: resume.title, template: resume.template, sections, fingerprint, fullName, theme, jd, background, backgroundStatus };
+  const content: FinalContent = { title: resume.title, template: resume.template, sections, fingerprint, fullName, theme, jd, background, backgroundStatus, jobLink, backgroundReadAt };
   const { docx, pdf, pageCount } = await renderFinal({ ...resume, themeConfig: theme } as typeof resume);
   const dir = exportsDir();
   const docxPath = join(dir, `${id}.docx`);

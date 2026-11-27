@@ -121,6 +121,8 @@ export type ResearchStatus = 'official' | 'candidates' | 'unverified' | 'failed'
 
 export interface CompanyResearch {
   status: ResearchStatus;
+  /** ISO time the page was actually read; frozen with each draft. */
+  readAt?: string;
   /** What the company does, in the site's own words, trimmed for matching. */
   background: string;
   sources: CompanySource[];
@@ -178,7 +180,8 @@ export interface Draft {
   resumeId: string;
   version: number;
   masterRevision: number;
-  pages: 1 | 2;
+  /** 0 = content first: no page target, nothing is dropped to fit a page count. */
+  pages: 0 | 1 | 2;
   mode: DraftMode;
   template: string;
   /** Snapshot of every master paragraph the draft may draw on, as of that revision. */

@@ -167,16 +167,19 @@ export const useResumeStore = create<ResumeStore>((set, get) => ({
         ? localStorage.getItem('jade_fingerprint')
         : null;
 
-      await fetch(`/api/resume/${currentResume.id}`, {
+      const response = await fetch(`/api/resume/${currentResume.id}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
           ...(fingerprint ? { 'x-fingerprint': fingerprint } : {}),
         },
+        // The token this page loaded. A second window saving first makes this
+        // one a 409 instead of a silent overwrite; the text stays on screen.
         body: JSON.stringify({
           title: currentResume.title,
           template: currentResume.template,
           themeConfig: currentResume.themeConfig,
+          expectedUpdatedAt: currentResume.updatedAt,
           sections: sections.map((s, i) => ({
             id: s.id,
             type: s.type,
@@ -187,6 +190,21 @@ export const useResumeStore = create<ResumeStore>((set, get) => ({
           })),
         }),
       });
+      if (response.status === 409) {
+        throw new Error('这份简历在另一个窗口里已经改过了。先刷新再保存，刚才输入的内容还在这一页。');
+      }
+      if (response.ok) {
+        // A mocked or proxied response may not carry a body; the token is an
+        // optimisation for the next save, never a reason for this one to fail.
+        const saved =
+          typeof response.json === 'function' ? await response.json().catch(() => null) : null;
+        if (saved?.updatedAt) {
+          const now = get().currentResume;
+          if (now && now.id === currentResume.id) {
+            set({ currentResume: { ...now, updatedAt: saved.updatedAt } });
+          }
+        }
+      }
     })();
 
     set({ isSaving: true, _savePromise: request });
