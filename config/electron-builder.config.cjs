@@ -27,15 +27,44 @@ const { join, relative, sep } = require('node:path');
  *     the build if anything slipped through (a new extraResources entry, a
  *     changed Next output layout, a hand-run `cp`).
  */
-const FORBIDDEN_DIRS = ['data', 'release', 'release-next', 'release-old', 'win-unpacked', '交付'];
+const FORBIDDEN_DIRS = ['data', 'release', 'release-next', 'release-old', 'win-unpacked', '交付', '.git'];
 const FORBIDDEN_EXTENSIONS = ['.db', '.db-wal', '.db-shm', '.docx', '.doc', '.pdf'];
 
-/** electron-builder filter strings for the standalone copy. */
+/**
+ * What the packaged server actually reads at runtime:
+ *
+ *   server.js + package.json  the entry point
+ *   .next/**                  the compiled server and static chunks
+ *   node_modules/**           the traced dependencies (see COMPLETE_PACKAGES)
+ *   drizzle/**                migrations, applied on first run
+ *   public/**                 the assets a page links to
+ *
+ * Everything else in the tracing output is the rest of the repository. A deny
+ * list got this wrong twice: `data/`, then `.git/` (598 MB of history) with the
+ * whole source tree beside it — the 0.1.3 build came out at 416 MB because the
+ * tracer had copied the checkout, not the app. A list of what to keep cannot
+ * silently grow a new directory the way a list of what to drop can.
+ */
+const EXTRA_RESOURCES_INCLUDE = [
+  'server.js',
+  'package.json',
+  'node_modules/**/*',
+  '.next/**/*',
+  'drizzle/**/*',
+  'public/**/*',
+];
+
+/**
+ * The FileSet filter is a glob array, not a callback, so the allow list stays a
+ * list. It is matched against the same relative paths electron-builder uses.
+ */
 const EXTRA_RESOURCES_FILTER = [
-  '**/*',
-  ...FORBIDDEN_DIRS.map((dir) => `!${dir}`).concat(
-    FORBIDDEN_DIRS.map((dir) => `!${dir}/**/*`),
+  // The dot directory needs its own patterns: electron-builder matches entries
+  // without `dot: true`, so `.next/**/*` alone leaves the directory out.
+  ...EXTRA_RESOURCES_INCLUDE.flatMap((pattern) =>
+    pattern.startsWith('.') ? [pattern.split('/')[0], pattern] : [pattern],
   ),
+  ...FORBIDDEN_DIRS.map((dir) => `!${dir}/**/*`),
   ...FORBIDDEN_EXTENSIONS.map((ext) => `!**/*${ext}`),
 ];
 
