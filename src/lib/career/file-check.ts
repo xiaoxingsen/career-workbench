@@ -27,6 +27,8 @@ interface Expectation {
   tokens: string[];
   /** Must appear in this relative order. */
   ordered: string[];
+  /** Tokens that name a person, a company or a school, so a miss says which. */
+  labelled: { token: string; label: string }[];
 }
 
 function text(value: unknown): string {
@@ -37,6 +39,7 @@ function expectations(section: ResumeSection): Expectation {
   const content = section.content as unknown as Record<string, unknown>;
   const tokens: string[] = [];
   const ordered: string[] = [];
+  const labelled: { token: string; label: string }[] = [];
 
   const field = (key: string) => text(content[key]);
   for (const key of ['fullName', 'jobTitle', 'email', 'phone', 'location', 'jobIntention']) {
@@ -62,12 +65,25 @@ function expectations(section: ResumeSection): Expectation {
   }
 
   const items = Array.isArray(content.items) ? (content.items as Record<string, unknown>[]) : [];
+  const ITEM_LABELS: Record<string, string> = {
+    name: '项目名或岗位名',
+    position: '职位',
+    company: '公司名',
+    school: '学校名',
+    degree: '学位',
+    major: '专业',
+    org: '单位名',
+  };
   items.forEach((item, index) => {
     // The heading is printed as one line, but with separators that differ per
-    // template; each part has to be findable on its own.
-    for (const key of ['name', 'position', 'company', 'school', 'degree', 'major', 'org']) {
+    // template; each part has to be findable on its own. A miss names the part,
+    // and the entry's own title, so the reader knows which line to fix.
+    for (const key of Object.keys(ITEM_LABELS)) {
       const value = text(item[key]);
-      if (value) tokens.push(value);
+      if (!value) continue;
+      tokens.push(value);
+      const entry = text(item.name) || text(item.org) || text(item.school) || `第 ${index + 1} 条`;
+      labelled.push({ token: value, label: `${entry} 的${ITEM_LABELS[key]}` });
     }
     const highlights = Array.isArray(item.highlights) ? item.highlights : [];
     highlights.forEach((line, lineIndex) => {
@@ -83,7 +99,7 @@ function expectations(section: ResumeSection): Expectation {
   const certifications = Array.isArray(content.certifications) ? content.certifications : [];
   for (const entry of certifications) tokens.push(text(entry));
 
-  return { tokens: [...new Set(tokens.filter(Boolean))], ordered };
+  return { tokens: [...new Set(tokens.filter(Boolean))], ordered, labelled };
 }
 
 function squash(value: string): string {
@@ -106,6 +122,48 @@ function find(text: string, squashed: string, token: string): number {
  * one on screen, a paragraph that went missing, two paragraphs that swapped
  * places, a sentence that appears twice, and text the PDF layer cannot search.
  */
+/** Overlap of two strings measured on two-character chunks. */
+function overlap(left: string, right: string): number {
+  const chunks = (value: string) => {
+    const flat = squash(value);
+    const out = new Set<string>();
+    for (let i = 0; i + 2 <= flat.length; i += 1) out.add(flat.slice(i, i + 2));
+    return out;
+  };
+  const a = chunks(left);
+  const b = chunks(right);
+  if (a.size === 0 || b.size === 0) return 0;
+  let shared = 0;
+  for (const chunk of a) if (b.has(chunk)) shared += 1;
+  return shared / Math.min(a.size, b.size);
+}
+
+/**
+ * Paragraphs a Word file prints that no frozen line explains.
+ *
+ * A DOCX keeps its paragraphs separate, so an extra sentence is measurable;
+ * a PDF wraps lines and would report most sentences as extras.
+ */
+function extraParagraphs(source: string, tokens: string[]): string[] {
+  const extras: string[] = [];
+  const lines = source.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length >= 8);
+  for (const line of lines) {
+    if (/^[\d\s.,%·|/-]+$/.test(line)) continue;
+    let best = 0;
+    for (const token of tokens) {
+      if (token.includes(line) || line.includes(token)) {
+        best = 1;
+        break;
+      }
+      const score = overlap(line, token);
+      if (score > best) best = score;
+      if (best >= 0.7) break;
+    }
+    if (best < 0.7) extras.push(line);
+  }
+  return extras;
+}
+
 export function inspectText(source: string, sections: ResumeSection[], format: FileCheck['format']): FileCheck {
   const findings: FileFinding[] = [];
   const radicals = (source.match(RADICAL) ?? []).length;
@@ -127,18 +185,35 @@ export function inspectText(source: string, sections: ResumeSection[], format: F
       }
     }
   }
+  let lastHeadingAt = -1;
   for (const section of sections) {
     if (section.visible === false) continue;
     const heading = section.title ?? '';
-    if (heading && section.type !== 'personal_info' && section.type !== 'qrcodes' && find(source, squashed, heading) < 0) {
+    const headingAt = heading ? find(source, squashed, heading) : -1;
+    if (heading && section.type !== 'personal_info' && section.type !== 'qrcodes' && headingAt < 0) {
       findings.push({ field: heading, problem: '文件里找不到这个小节标题（可能只印成了图片）', expected: heading, sectionId: section.id });
+    }
+    // Two chapters that swapped places still have all their lines, so only the
+    // order of the headings themselves gives it away.
+    if (headingAt >= 0 && section.type !== 'personal_info') {
+      if (lastHeadingAt >= 0 && headingAt < lastHeadingAt) {
+        findings.push({ field: heading, problem: '这一节印在了上一节的前面', expected: '小节顺序和定稿一致', sectionId: section.id });
+      }
+      lastHeadingAt = headingAt;
     }
 
     if (section.type === 'personal_info') continue;
-    const { tokens, ordered } = expectations(section);
+    const { tokens, ordered, labelled } = expectations(section);
+    const labelOf = new Map(labelled.map((entry) => [entry.token, entry.label]));
     for (const token of tokens) {
       if (find(source, squashed, token) < 0) {
-        findings.push({ field: heading || section.type, problem: '文件里找不到这段正文', expected: token, sectionId: section.id });
+        const label = labelOf.get(token);
+        findings.push({
+          field: label ?? (heading || section.type),
+          problem: label ? `文件里的${label}和定稿不一致` : '文件里找不到这段正文',
+          expected: token,
+          sectionId: section.id,
+        });
       } else if (token.length >= 6 && squashed.split(squash(token)).length - 1 > 1) {
         findings.push({
           field: heading || section.type,
@@ -167,6 +242,13 @@ export function inspectText(source: string, sections: ResumeSection[], format: F
         }
       }
       cursor = Math.max(cursor, at);
+    }
+  }
+
+  if (format === 'docx') {
+    const frozen = sections.filter((section) => section.visible !== false).flatMap((section) => expectations(section).tokens);
+    for (const line of extraParagraphs(source, frozen).slice(0, 5)) {
+      findings.push({ field: '文件里多出的一段', problem: '这一段不在定稿里', found: line });
     }
   }
 

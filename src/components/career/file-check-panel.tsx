@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import Link from 'next/link';
+import { useParams } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 
 interface Finding {
@@ -22,7 +24,9 @@ interface CheckResult {
  * did not make it into the file is invisible until someone opens it. This shows
  * exactly which field is off and which section to go back to.
  */
-export function FileCheckPanel({ finalId }: { finalId: string }) {
+export function FileCheckPanel({ finalId, resumeId }: { finalId: string; resumeId: string }) {
+  const params = useParams<{ locale?: string }>();
+  const locale = typeof params?.locale === 'string' && params.locale ? params.locale : 'zh';
   const [state, setState] = useState<{ loading: boolean; results?: CheckResult[]; error?: string }>({ loading: false });
 
   const run = async () => {
@@ -56,6 +60,14 @@ export function FileCheckPanel({ finalId }: { finalId: string }) {
                 <p key={index} className="text-zinc-600 dark:text-zinc-400">
                   {finding.field}：{finding.problem}
                   {finding.expected ? `（应为「${finding.expected.slice(0, 24)}」）` : ''}
+                  {finding.sectionId ? (
+                    <Link
+                      className="ml-1 underline underline-offset-2"
+                      href={`/${locale}/editor/${resumeId}?focus=${encodeURIComponent(finding.sectionId)}`}
+                    >
+                      去改这一节
+                    </Link>
+                  ) : null}
                 </p>
               ))}
             </div>

@@ -105,4 +105,36 @@ describe('file check', () => {
     const check = inspectText(text, sections, 'pdf');
     expect(check.radicals).toBe(2);
   });
+  it('names the company when the wrong one was printed', () => {
+    const text = good.replace('合成供应链有限公司', '合成供应链股份有限公司');
+    const check = inspectText(text, sections, 'docx');
+    const finding = check.findings.find((entry) => entry.field.includes('公司名'));
+    expect(finding).toBeTruthy();
+    expect(finding?.expected).toBe('合成供应链有限公司');
+  });
+
+  it('reports two chapters printed in the other order', () => {
+    const text = [
+      '合成顾言',
+      '产品经理',
+      'new@example.invalid',
+      '13000000000',
+      '上海',
+      '工作经历',
+      '运营负责人 · 合成供应链有限公司',
+      '负责区域仓配一体的日常运营与指标复盘。',
+      '推动调度规则优化，把平均在途时间压缩了 6%。',
+      '个人简介',
+      '十年物流信息化经验，做过调度与仿真。',
+    ].join('\n');
+    const check = inspectText(text, sections, 'docx');
+    expect(check.findings.some((entry) => entry.problem.includes('印在了上一节'))).toBe(true);
+  });
+
+  it('reports a paragraph that is not in the frozen version', () => {
+    const text = good + '\n负责海外仓的选址与谈判，签下三处仓库。';
+    const check = inspectText(text, sections, 'docx');
+    expect(check.findings.some((entry) => entry.field.includes('多出的一段'))).toBe(true);
+    expect(check.ok).toBe(false);
+  });
 });

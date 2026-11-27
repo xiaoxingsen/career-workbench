@@ -349,7 +349,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                 <Button variant="outline" size="xs" onClick={() => void downloadFinal(item.id, 'pdf').catch((err) => setError(err.message))}>
                   下载 PDF
                 </Button>
-                <FileCheckPanel finalId={item.id} />
+                <FileCheckPanel finalId={item.id} resumeId={draft.resumeId} />
                 <InterviewStarter finalId={item.id} />
               </div>
             ))}
