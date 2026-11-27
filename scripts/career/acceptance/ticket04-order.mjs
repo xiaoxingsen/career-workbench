@@ -102,6 +102,18 @@ const JD = `岗位职责
 
 
 async function importMaster() {
+  // This script needs its own synthetic master. On a database that already has
+  // one, adding the fixture would mix two people's evidence — so stop instead.
+  const current = await call('/api/career/master');
+  const facts = current.body?.facts ?? [];
+  if (facts.length > 0) {
+    const hasFixture = facts.some((fact) => String(fact.text ?? '').includes('订单履约'));
+    if (!hasFixture) {
+      console.log('✗ 这个库已经有母稿，且不是本脚本的合成素材；请指向一个空库（例如 data/qa/order/jade.db）');
+      process.exit(2);
+    }
+    return;
+  }
   const form = new FormData();
   form.append('file', new Blob([MASTER], { type: 'text/markdown' }), '合成订单母稿.md');
   form.append('adopt', 'true');
@@ -189,15 +201,9 @@ function assertOrder(label, text, order) {
 
 async function main() {
   mkdirSync(OUT, { recursive: true });
-  if (DB) {
-    // start from a clean master in the test database
-    const db = new Database(DB);
-    db.exec('delete from career_master_revisions');
-    db.exec('delete from career_drafts');
-    db.exec('delete from career_finals');
-    db.exec('delete from career_jobs');
-    db.close();
-  }
+  // This script only adds its own two jobs. An earlier version deleted every
+  // job, draft and final first, which wiped the delivered finals of whatever
+  // database it was pointed at — passing tests must not cost someone's work.
   await importMaster();
 
   const logistics = await createJob('合成冷链运输有限公司', '本公司主营冷链干线运输、仓储配送与车辆调度，覆盖华东 30 个城市的门店配送。');

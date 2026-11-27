@@ -99,6 +99,31 @@ function expectations(section: ResumeSection): Expectation {
   const certifications = Array.isArray(content.certifications) ? content.certifications : [];
   for (const entry of certifications) tokens.push(text(entry));
 
+  // Everything else a template prints — a project's technologies line, a skill
+  // category's items, an entry's description — lives somewhere in the section.
+  // Collecting the strings generically keeps the extra-paragraph check honest
+  // without repeating each template's field list here.
+  const IGNORED = new Set(['id', 'type', 'visible', 'title', 'createdAt', 'updatedAt', 'sortOrder']);
+  const collect = (value: unknown, depth = 0) => {
+    if (depth > 4 || value === null || value === undefined) return;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.length >= 2) tokens.push(trimmed);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const entry of value) collect(entry, depth + 1);
+      return;
+    }
+    if (typeof value === 'object') {
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        if (IGNORED.has(key) || key.startsWith('_')) continue;
+        collect(entry, depth + 1);
+      }
+    }
+  };
+  collect(content);
+
   return { tokens: [...new Set(tokens.filter(Boolean))], ordered, labelled };
 }
 
@@ -122,20 +147,22 @@ function find(text: string, squashed: string, token: string): number {
  * one on screen, a paragraph that went missing, two paragraphs that swapped
  * places, a sentence that appears twice, and text the PDF layer cannot search.
  */
-/** Overlap of two strings measured on two-character chunks. */
-function overlap(left: string, right: string): number {
-  const chunks = (value: string) => {
-    const flat = squash(value);
-    const out = new Set<string>();
-    for (let i = 0; i + 2 <= flat.length; i += 1) out.add(flat.slice(i, i + 2));
-    return out;
-  };
-  const a = chunks(left);
-  const b = chunks(right);
-  if (a.size === 0 || b.size === 0) return 0;
-  let shared = 0;
-  for (const chunk of a) if (b.has(chunk)) shared += 1;
-  return shared / Math.min(a.size, b.size);
+/**
+ * A paragraph is explained when its wording already lives in the frozen sections.
+ *
+ * Comparing paragraph to token one by one kept mis-reading joined lines (the
+ * contact block prints three fields on one line, a skill category prints its
+ * name and items together) and truncated highlights. Coverage of two-character
+ * chunks against the whole frozen JSON answers the question that matters: is
+ * there wording here that the frozen version never had?
+ */
+function explainedBy(line: string, universe: Set<string>): boolean {
+  const flat = squash(line);
+  const chunks: string[] = [];
+  for (let i = 0; i + 2 <= flat.length; i += 1) chunks.push(flat.slice(i, i + 2));
+  if (chunks.length === 0) return true;
+  const known = chunks.filter((chunk) => universe.has(chunk)).length;
+  return known / chunks.length >= 0.6;
 }
 
 /**
@@ -144,22 +171,13 @@ function overlap(left: string, right: string): number {
  * A DOCX keeps its paragraphs separate, so an extra sentence is measurable;
  * a PDF wraps lines and would report most sentences as extras.
  */
-function extraParagraphs(source: string, tokens: string[]): string[] {
+function extraParagraphs(source: string, universe: Set<string>): string[] {
   const extras: string[] = [];
-  const lines = source.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length >= 8);
-  for (const line of lines) {
-    if (/^[\d\s.,%·|/-]+$/.test(line)) continue;
-    let best = 0;
-    for (const token of tokens) {
-      if (token.includes(line) || line.includes(token)) {
-        best = 1;
-        break;
-      }
-      const score = overlap(line, token);
-      if (score > best) best = score;
-      if (best >= 0.7) break;
-    }
-    if (best < 0.7) extras.push(line);
+  for (const raw of source.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.length < 8) continue;
+    if ((line.match(/[\u4e00-\u9fff]/g) ?? []).length < 12) continue;
+    if (!explainedBy(line, universe)) extras.push(line);
   }
   return extras;
 }
@@ -214,7 +232,7 @@ export function inspectText(source: string, sections: ResumeSection[], format: F
           expected: token,
           sectionId: section.id,
         });
-      } else if (token.length >= 6 && squashed.split(squash(token)).length - 1 > 1) {
+      } else if (ordered.includes(token) && token.length >= 6 && squashed.split(squash(token)).length - 1 > 1) {
         findings.push({
           field: heading || section.type,
           problem: '这段正文重复出现',
@@ -246,8 +264,10 @@ export function inspectText(source: string, sections: ResumeSection[], format: F
   }
 
   if (format === 'docx') {
-    const frozen = sections.filter((section) => section.visible !== false).flatMap((section) => expectations(section).tokens);
-    for (const line of extraParagraphs(source, frozen).slice(0, 5)) {
+    const universe = new Set<string>();
+    const flat = squash(JSON.stringify(sections));
+    for (let i = 0; i + 2 <= flat.length; i += 1) universe.add(flat.slice(i, i + 2));
+    for (const line of extraParagraphs(source, universe).slice(0, 5)) {
       findings.push({ field: '文件里多出的一段', problem: '这一段不在定稿里', found: line });
     }
   }
