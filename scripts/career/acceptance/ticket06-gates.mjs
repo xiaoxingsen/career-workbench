@@ -222,6 +222,55 @@ if (!sevenZip) {
   record('app.asar 已解出', size > 0, `${size} 字节`);
 }
 
+// 13: a leftover WAL/SHM pair is the same leak as the database itself.
+{
+  const root = tree('with-wal');
+  writeFileSync(join(root, 'resources/standalone/jade.db-wal'), 'x');
+  const { code, verdict } = gate(['--dir', root]);
+  record('目录里有 db-wal 判定为违规', code === 1, `退出码 ${code}；${verdict}`);
+}
+
+// 14: a PDF export in the archive is a hit, not just .docx.
+{
+  const root = tree('with-pdf');
+  mkdirSync(join(root, 'resources/standalone/exports'), { recursive: true });
+  writeFileSync(join(root, 'resources/standalone/exports/稿.pdf'), 'x');
+  const file = archive(root, 'with-pdf');
+  const { code, verdict } = gate(['--exe', file]);
+  record('归档里有 pdf 判定为违规', code === 1, `退出码 ${code}；${verdict}`);
+}
+
+// 15: a path that is not there is unknown, never clean.
+{
+  const { code, verdict } = gate(['--exe', join(work, 'does-not-exist.exe')]);
+  record('不存在的路径判定为无法检查', code === 2, `退出码 ${code}；${verdict}`);
+}
+
+// 16: the delivery folder itself must never ship.
+{
+  const root = tree('with-delivery');
+  mkdirSync(join(root, 'resources/standalone/交付'), { recursive: true });
+  writeFileSync(join(root, 'resources/standalone/交付/索引.md'), 'x');
+  const { code, verdict } = gate(['--dir', root]);
+  record('目录里有交付目录判定为违规', code === 1, `退出码 ${code}；${verdict}`);
+}
+
+// 17: nested release-next inside the payload is a hit as well.
+{
+  const root = tree('with-release-next');
+  mkdirSync(join(root, 'resources/standalone/release-next/win-unpacked'), { recursive: true });
+  writeFileSync(join(root, 'resources/standalone/release-next/win-unpacked/x.exe'), 'x');
+  const file = archive(root, 'with-release-next');
+  const { code, verdict } = gate(['--exe', file]);
+  record('归档里有 nested release-next 判定为违规', code === 1, `退出码 ${code}；${verdict}`);
+}
+
+// 18: --dir pointed at a file is a misuse the gate answers as unknown.
+{
+  const { code, verdict } = gate(['--dir', cleanInstaller]);
+  record('--dir 指向文件判定为无法检查', code === 2, `退出码 ${code}；${verdict}`);
+}
+
 const report = {
   generatedAt: new Date().toISOString(),
   installer: cleanInstaller,
@@ -231,7 +280,7 @@ const report = {
   results,
 };
 writeFileSync(join(work, 'report.json'), JSON.stringify(report, null, 2));
-const outDir = process.argv[3] ? resolve(process.argv[3]) : join(projectRoot, '交付/工单01-06/03_验收证据/06_安装包与回归');
+const outDir = process.argv[3] ? resolve(process.argv[3]) : join(projectRoot, '交付/工单01-06_第四轮返工/03_逐单复验证据/06_包体门禁与回归');
 mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, 'report.json'), JSON.stringify(report, null, 2));
 console.log(`\n${results.length - failures}/${results.length} 通过 → ${join(outDir, 'report.json')}`);
