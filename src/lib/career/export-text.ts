@@ -37,10 +37,22 @@ function decodeXml(value: string): string {
 export function docxParagraphs(buffer: Buffer): string[] {
   const document = readZip(buffer).get('word/document.xml');
   if (!document) throw new Error('word/document.xml missing');
-  return decodeXml(document.toString('utf8'))
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean);
+  // The whole document is one line of XML, so splitting on newlines returned the
+  // markup itself. Paragraphs are <w:p>…</w:p>; the visible text is whatever the
+  // <w:t> runs inside them hold, with tabs and breaks as whitespace.
+  const xml = document.toString('utf8');
+  const paragraphs: string[] = [];
+  for (const match of xml.matchAll(/<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g)) {
+    const body = match[1] ?? '';
+    const parts: string[] = [];
+    for (const run of body.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)) {
+      parts.push(decodeXml(run[1] ?? ''));
+    }
+    if (/<w:tab\b/.test(body)) parts.push('\t');
+    const line = parts.join('').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim();
+    if (line) paragraphs.push(line);
+  }
+  return paragraphs;
 }
 
 export function docxText(buffer: Buffer): string {
