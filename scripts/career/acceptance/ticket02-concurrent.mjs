@@ -6,7 +6,8 @@
  * whole draft from its own copy of the picks. The token has to make exactly one
  * of them lose, and the loser has to be told so it can keep its text.
  */
-const base = process.argv[2] ?? 'http://127.0.0.1:30610';
+const flag = process.argv.indexOf('--base');
+const base = flag >= 0 ? process.argv[flag + 1] : (process.argv[2] ?? process.env.BASE_URL ?? 'http://127.0.0.1:30610');
 let failures = 0;
 const check = (name, ok, detail) => {
   console.log(`${ok ? '✓' : '✗'} ${name}${detail ? ` — ${detail}` : ''}`);
