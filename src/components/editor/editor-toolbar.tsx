@@ -25,7 +25,7 @@ export function EditorToolbar({ resumeId }: EditorToolbarProps) {
   const t = useTranslations('editor.toolbar');
   const router = useRouter();
   const { toggleThemeEditor, showThemeEditor, undo, redo, undoStack, redoStack } = useEditorStore();
-  const { isSaving, isDirty, currentResume, sections, reorderSections, save } = useResumeStore();
+  const { isSaving, isDirty, lastSaveError, currentResume, sections, reorderSections, save } = useResumeStore();
   const { openModal } = useUIStore();
   const autoSave = useSettingsStore((s) => s.autoSave);
 
@@ -58,9 +58,24 @@ export function EditorToolbar({ resumeId }: EditorToolbarProps) {
         <span className="min-w-0 max-w-[8rem] truncate text-sm font-medium text-zinc-900 sm:max-w-48 dark:text-zinc-100">
           {currentResume?.title || ''}
         </span>
-        <span className="hidden text-xs text-zinc-400 sm:inline">
-          {isSaving ? t('saving') : isDirty ? (autoSave ? '' : t('unsaved')) : t('autoSaved')}
+        <span className="hidden text-xs text-zinc-400 sm:inline" title={lastSaveError ?? undefined}>
+          {isSaving ? t('saving') : lastSaveError ? t('saveFailed') : isDirty ? (autoSave ? '' : t('unsaved')) : t('autoSaved')}
         </span>
+        {lastSaveError && !isSaving && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              void save().catch(() => {
+                // the message stays on screen; the text is still in the editor
+              });
+            }}
+            className="cursor-pointer gap-1 text-red-600 hover:text-red-700 hover:bg-red-50"
+          >
+            <Save className="h-3.5 w-3.5" />
+            <span className="text-xs">{t('retrySave')}</span>
+          </Button>
+        )}
         {!autoSave && isDirty && !isSaving && (
           <Button
             variant="ghost"

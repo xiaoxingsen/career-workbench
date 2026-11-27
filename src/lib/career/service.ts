@@ -532,11 +532,14 @@ export function manualFacts(overrides: Overrides): Fact[] {
  */
 export class DraftConflictError extends Error {
   status = 409;
-  serverRevision: string;
-  constructor(current: { updatedAt: Date | string }) {
+  /** The revision the server holds. Send it back after reloading, or re-merge. */
+  serverRevision: number;
+  serverUpdatedAt: string;
+  constructor(current: { revision?: number; updatedAt: Date | string }) {
     super('这份稿件在另一个窗口里已经改过了。先刷新再保存，刚才输入的内容还在这一页。');
     this.name = 'DraftConflictError';
-    this.serverRevision = new Date(current.updatedAt).toISOString();
+    this.serverRevision = current.revision ?? 0;
+    this.serverUpdatedAt = new Date(current.updatedAt).toISOString();
   }
 }
 
@@ -606,6 +609,16 @@ export async function generateDraft(
   const fitted = await fitPages(resume.id, facts, applied.picks, job.title, input.pages);
 
   const provisional = facts.some((fact) => fact.provisional && fitted.picks.some((pick) => pick.factId === fact.id));
+  // Freeze the job description and the company background as they are right now:
+  // re-researching the company later must not rewrite what an old draft was
+  // written against, and finalising an old draft as it stands has to use these.
+  const snapshot = {
+    jd: job.jd ?? '',
+    jobLink: job.link ?? '',
+    background: research.status === 'official' ? research.background : '',
+    backgroundStatus: research.status ?? 'skipped',
+    backgroundReadAt: research.readAt ?? '',
+  };
   const draft: Draft = {
     id: crypto.randomUUID(),
     company: job.company,
@@ -624,6 +637,8 @@ export async function generateDraft(
     evidence: applied.evidence,
     gaps: applied.gaps,
     pageCount: fitted.pageCount,
+    revision: 1,
+    snapshot,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -644,6 +659,8 @@ export async function generateDraft(
     evidence: draft.evidence,
     gaps: draft.gaps,
     pageCount: fitted.pageCount,
+    revision: 1,
+    snapshot,
     createdAt: now(),
     updatedAt: now(),
   });
@@ -670,6 +687,8 @@ function toDraft(row: DraftRow, company: string, jobTitle: string): Draft {
   return {
     ...rest,
     pages: row.pages === 2 ? 2 : row.pages === 0 ? 0 : 1,
+    revision: row.revision ?? 1,
+    snapshot: (row.snapshot ?? {}) as Record<string, unknown>,
     company,
     jobTitle,
     provisional: Boolean(row.provisional),
@@ -685,6 +704,17 @@ function toDraft(row: DraftRow, company: string, jobTitle: string): Draft {
  */
 const sameVersion = (left: string, right: string): boolean =>
   Math.floor(new Date(left).getTime() / 1000) === Math.floor(new Date(right).getTime() / 1000);
+
+/** The revision of the draft backing a résumé, if it is a career draft. */
+export async function draftRevisionOf(userId: string, resumeId: string): Promise<number | null> {
+  await dbReady;
+  const rows = await db
+    .select()
+    .from(careerDrafts)
+    .where(and(eq(careerDrafts.userId, userId), eq(careerDrafts.resumeId, resumeId)))
+    .limit(1);
+  return rows[0]?.revision ?? null;
+}
 
 export async function getDraft(
   userId: string,
@@ -716,14 +746,14 @@ export async function reviseDraft(
   userId: string,
   draftId: string,
   overrides: Overrides,
-  expectedUpdatedAt?: string,
+  expectedRevision?: number,
 ) {
   await dbReady;
   const current = await getDraft(userId, draftId);
   if (!current) throw new Error('稿件不存在');
   // Two windows, one draft: the second save is refused instead of silently
   // overwriting what the other window wrote.
-  if (expectedUpdatedAt && !sameVersion(expectedUpdatedAt, String(current.updatedAt))) {
+  if (expectedRevision !== undefined && expectedRevision !== current.revision) {
     throw new DraftConflictError(current);
   }
   const job = await getJob(userId, current.jobId);
@@ -772,7 +802,7 @@ export async function reviseDraft(
     sections: buildSections(allFacts, fitted.picks, job.title),
     overrides: merged,
     patch: { picks: fitted.picks, gaps: applied.gaps, evidence: applied.evidence, pageCount: fitted.pageCount },
-    expectedUpdatedAt,
+    expectedRevision,
   });
   return getDraft(userId, draftId);
 }
@@ -849,9 +879,31 @@ type FinalFingerprintInput = {
   jd: string;
   /** The company background the draft was written against; empty when research ran short. */
   background?: string;
+  backgroundStatus?: string;
+  jobLink?: string;
+  backgroundReadAt?: string;
   sources: unknown[];
   theme: Record<string, unknown>;
 };
+
+/**
+ * Rendering the same draft again must hash the same thing. `resume_sections`
+ * rows carry `createdAt`/`updatedAt` (and a row id) that change on every rebuild
+ * without changing a word of what is sent; hashing them turned two identical
+ * finalisations into two versions. Only content is hashed.
+ */
+function stripVolatile(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripVolatile);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (key === 'createdAt' || key === 'updatedAt' || key === 'sortOrder') continue;
+      out[key] = stripVolatile(item);
+    }
+    return out;
+  }
+  return value;
+}
 
 /** The digest a final is identified by: text, sources, job, template and theme. */
 export function finalizeFingerprint(input: FinalFingerprintInput): string {
@@ -860,10 +912,13 @@ export function finalizeFingerprint(input: FinalFingerprintInput): string {
       JSON.stringify({
         title: input.title,
         template: input.template,
-        sections: input.sections,
+        sections: stripVolatile(input.sections),
         jd: input.jd,
         background: input.background ?? '',
-        sources: input.sources,
+        backgroundStatus: input.backgroundStatus ?? '',
+        jobLink: input.jobLink ?? '',
+        backgroundReadAt: input.backgroundReadAt ?? '',
+        sources: stripVolatile(input.sources),
         theme: input.theme,
       }),
     )
@@ -890,7 +945,10 @@ async function writeDraftState(params: {
   sections: ResumeSection[];
   overrides: Overrides;
   patch?: Record<string, unknown>;
-  expectedUpdatedAt?: string;
+  /** Title, template or theme, written with the sections and only when the revision matches. */
+  resumePatch?: Record<string, unknown>;
+  /** The revision the caller last saw; a different one is a conflict, not an overwrite. */
+  expectedRevision?: number;
 }): Promise<number> {
   await dbReady;
   const stamp = db.transaction((tx: any) => {
@@ -902,12 +960,12 @@ async function writeDraftState(params: {
       .all();
     const current = rows[0];
     if (!current) throw new Error('稿件不存在');
-    const stored = new Date(current.updatedAt).getTime();
-    if (params.expectedUpdatedAt) {
-      const expected = new Date(params.expectedUpdatedAt).getTime();
-      if (!Number.isFinite(expected) || expected !== stored) throw new DraftConflictError(current);
+    const stored = current.revision ?? 0;
+    if (params.expectedRevision !== undefined && params.expectedRevision !== stored) {
+      // Nothing is written: the caller reloads and re-merges instead of losing a change.
+      throw new DraftConflictError(current);
     }
-    const next = Math.max(Date.now(), stored + 1);
+    const next = stored + 1;
     tx.delete(resumeSections).where(eq(resumeSections.resumeId, params.resumeId)).run();
     params.sections.forEach((section, index) => {
       tx.insert(resumeSections)
@@ -923,10 +981,13 @@ async function writeDraftState(params: {
         .run();
     });
     tx.update(careerDrafts)
-      .set({ overrides: params.overrides, updatedAt: new Date(next), ...(params.patch ?? {}) })
+      .set({ overrides: params.overrides, revision: next, updatedAt: new Date(), ...(params.patch ?? {}) })
       .where(eq(careerDrafts.id, params.draft.id))
       .run();
-    tx.update(resumes).set({ updatedAt: new Date(next) }).where(eq(resumes.id, params.resumeId)).run();
+    tx.update(resumes)
+      .set({ ...(params.resumePatch ?? {}), updatedAt: new Date() })
+      .where(eq(resumes.id, params.resumeId))
+      .run();
     return next;
   });
   return stamp as number;
@@ -1184,8 +1245,9 @@ export async function syncDraftEditsFromSections(
   userId: string,
   resumeId: string,
   sections: ResumeSection[],
-  expectedUpdatedAt?: string,
-): Promise<{ synced: number; skipped: number; updatedAt?: string }> {
+  expectedRevision?: number,
+  resumePatch?: Record<string, unknown>,
+): Promise<{ synced: number; skipped: number; updatedAt?: string; revision?: number }> {
   await dbReady;
   const rows = await db
     .select()
@@ -1223,8 +1285,8 @@ export async function syncDraftEditsFromSections(
     added: [...addedById.values()],
     removed: [...result.removed],
   };
-  const stamp = await writeDraftState({ userId, draft, resumeId, sections, overrides: merged, expectedUpdatedAt });
-  return { synced: result.synced, skipped: result.skipped, updatedAt: new Date(stamp).toISOString() };
+  const stamp = await writeDraftState({ userId, draft, resumeId, sections, overrides: merged, expectedRevision, resumePatch });
+  return { synced: result.synced, skipped: result.skipped, updatedAt: new Date().toISOString(), revision: stamp };
 }
 
 /**
@@ -1236,11 +1298,12 @@ export async function saveEditorSections(
   userId: string,
   resumeId: string,
   sections: ResumeSection[],
-  expectedUpdatedAt?: string,
-): Promise<{ synced: number; skipped: number; updatedAt: string } | null> {
-  const synced = await syncDraftEditsFromSections(userId, resumeId, sections, expectedUpdatedAt);
-  if (!synced.updatedAt) return null;
-  return { synced: synced.synced, skipped: synced.skipped, updatedAt: synced.updatedAt };
+  expectedRevision?: number,
+  resumePatch?: Record<string, unknown>,
+): Promise<{ synced: number; skipped: number; updatedAt: string; revision: number } | null> {
+  const synced = await syncDraftEditsFromSections(userId, resumeId, sections, expectedRevision, resumePatch);
+  if (!synced.updatedAt || synced.revision === undefined) return null;
+  return { synced: synced.synced, skipped: synced.skipped, updatedAt: synced.updatedAt, revision: synced.revision };
 }
 
 
@@ -1303,14 +1366,18 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   // What was sent is the text, where it came from, the job it was written for,
   // the template and the theme the files were made with. Hashing all of it
   // makes "the same content" mean the same files, not just the same lines.
-  const jd = job?.jd ?? '';
-  const jobLink = job?.link ?? '';
-  const backgroundReadAt = job?.research?.readAt ?? '';
-  const background = job?.research?.status === 'official' ? job.research.background : '';
+  // Read from the draft's own snapshot. Re-researching the company later must
+  // not change what an old draft says it was written against, and finalising an
+  // old draft as it stands has to use the evidence of that moment.
+  const snapshot = (frozen.snapshot ?? {}) as { jd?: string; jobLink?: string; background?: string; backgroundStatus?: string; backgroundReadAt?: string };
+  const jd = snapshot.jd ?? job?.jd ?? '';
+  const jobLink = snapshot.jobLink ?? job?.link ?? '';
+  const backgroundReadAt = snapshot.backgroundReadAt ?? job?.research?.readAt ?? '';
+  const background = snapshot.background ?? (job?.research?.status === 'official' ? job.research.background : '');
   // Why the background is empty is part of the record: "no research" and
   // "research said nothing" lead to different reading of the draft.
-  const backgroundStatus = job?.research?.status ?? 'skipped';
-  const fingerprint = finalizeFingerprint({ title: resume.title, template: resume.template, sections, jd, background, sources, theme });
+  const backgroundStatus = snapshot.backgroundStatus ?? job?.research?.status ?? 'skipped';
+  const fingerprint = finalizeFingerprint({ title: resume.title, template: resume.template, sections, jd, background, backgroundStatus, jobLink, backgroundReadAt, sources, theme });
   const previous = (await listFinals(userId) as FinalRow[]).find((row) => row.draftId === draftId);
   if (previous && (previous.content as FinalContent).fingerprint === fingerprint) {
     const base = finalFileName(previous, (previous.content as FinalContent).fullName, '');
@@ -1326,27 +1393,25 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   const dir = exportsDir();
   const docxPath = join(dir, `${id}.docx`);
   const pdfPath = join(dir, `${id}.pdf`);
-  // Stage both files, then move them into place. A failure while rendering or
-  // writing leaves no half-finished pair behind for the next download to pick
-  // up, and a retry simply writes the same content again.
+  // Order matters: stage both files, commit the row, then move the files into
+  // place. If the database refuses the row, nothing was renamed and the staged
+  // files are removed; if a rename fails, the row is taken back out. A failed
+  // attempt therefore leaves no orphan files and no half-final, and the old
+  // finals are never touched.
   const staged: string[] = [];
-  try {
-    for (const [target, bytes] of [[docxPath, docx], [pdfPath, pdf]] as const) {
-      const temp = `${target}.${process.pid}.tmp`;
-      writeFileSync(temp, bytes);
-      staged.push(temp);
-    }
-    renameSync(staged[0], docxPath);
-    renameSync(staged[1], pdfPath);
-  } catch (error) {
+  const cleanupStaged = () => {
     for (const temp of staged) {
       try {
         unlinkSync(temp);
       } catch {
-        // the temp file may already have been moved; nothing to clean up
+        // already moved or never written
       }
     }
-    throw error;
+  };
+  for (const [target, bytes] of [[docxPath, docx], [pdfPath, pdf]] as const) {
+    const temp = `${target}.${process.pid}.tmp`;
+    writeFileSync(temp, bytes);
+    staged.push(temp);
   }
   const row = {
     id,
@@ -1354,6 +1419,7 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
     draftId,
     jobId: draft.jobId,
     version,
+    fingerprint,
     company: draft.company,
     title: draft.jobTitle,
     jd: job?.jd ?? '',
@@ -1364,7 +1430,41 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
     pageCount,
     createdAt: now(),
   };
-  await db.insert(careerFinals).values(row);
+  // Two clicks in the same instant both reach this point with the same
+  // fingerprint. The unique index on (draft_id, fingerprint) decides which one
+  // becomes the row; the loser cleans its staged files and answers with the
+  // winner, so the caller never sees two versions of the same content.
+  let inserted = 0;
+  try {
+    const result = await db
+      .insert(careerFinals)
+      .values(row)
+      .onConflictDoNothing({ target: [careerFinals.draftId, careerFinals.fingerprint] })
+      .run();
+    inserted = Number(result?.changes ?? 0);
+  } catch (error) {
+    cleanupStaged();
+    throw error;
+  }
+  if (inserted === 0) {
+    cleanupStaged();
+    const [existing] = await db
+      .select()
+      .from(careerFinals)
+      .where(and(eq(careerFinals.draftId, draftId), eq(careerFinals.fingerprint, fingerprint)))
+      .limit(1);
+    if (!existing) throw new Error('同一份内容已经在定稿中被占用，但找不到那条定稿。');
+    const existingContent = existing.content as FinalContent;
+    return { ...(existing as unknown as FinalRecord), fileName: finalFileName(existing, existingContent.fullName, '') };
+  }
+  try {
+    renameSync(staged[0], docxPath);
+    renameSync(staged[1], pdfPath);
+  } catch (error) {
+    cleanupStaged();
+    await db.delete(careerFinals).where(eq(careerFinals.id, id));
+    throw error;
+  }
   return { ...(row as unknown as FinalRecord), fileName: finalFileName(row, fullName, '') };
 }
 

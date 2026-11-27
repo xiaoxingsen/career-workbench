@@ -81,7 +81,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
       // if another window wrote in between, instead of silently overwriting it.
       setDraft(await put<DraftView>(`/api/career/drafts/${draftId}`, {
         ...patch,
-        expectedUpdatedAt: draft?.updatedAt,
+        expectedRevision: draft?.revision,
       }));
       setEditing(null);
       setReplacing(null);

@@ -57,6 +57,10 @@ export const careerDrafts = sqliteTable('career_drafts', {
   overrides: text('overrides', { mode: 'json' }).notNull().default({}),
   evidence: text('evidence', { mode: 'json' }).notNull().default([]),
   gaps: text('gaps', { mode: 'json' }).notNull().default([]),
+  /** Monotonic save counter. Both editors compare this, never a timestamp: SQLite stores seconds. */
+  revision: integer('revision').notNull().default(1),
+  /** The job description and company background exactly as they stood when this draft was generated. */
+  snapshot: text('snapshot', { mode: 'json' }).notNull().default({}),
   pageCount: integer('page_count').notNull().default(0),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
@@ -68,6 +72,8 @@ export const careerFinals = sqliteTable('career_finals', {
   draftId: text('draft_id').notNull().references(() => careerDrafts.id, { onDelete: 'cascade' }),
   jobId: text('job_id').notNull().references(() => careerJobs.id, { onDelete: 'cascade' }),
   version: integer('version').notNull(),
+  /** Digest of what the files contain, so the same content cannot become two versions. */
+  fingerprint: text('fingerprint').notNull().default(''),
   company: text('company').notNull(),
   title: text('title').notNull(),
   jd: text('jd').notNull(),

@@ -169,6 +169,15 @@ export interface Evidence {
 /** Which engine produced the draft. Shown to the user, never hidden. */
 export type DraftMode = 'model' | 'local';
 
+/** What the draft was written against, frozen when it was generated. */
+export interface DraftSnapshot {
+  jd?: string;
+  jobLink?: string;
+  background?: string;
+  backgroundStatus?: string;
+  backgroundReadAt?: string;
+}
+
 export interface Draft {
   id: string;
   company: string;
@@ -194,6 +203,10 @@ export interface Draft {
   gaps: string[];
   /** Result of rendering the draft: actual page count of the PDF. */
   pageCount: number;
+  /** The save counter the client must send back; a mismatch is a conflict, not an overwrite. */
+  revision: number;
+  /** Job description, company background, link and read time frozen at generation. */
+  snapshot?: DraftSnapshot;
   createdAt: string;
   updatedAt: string;
 }

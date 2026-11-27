@@ -57,6 +57,20 @@
       "when": 1795603039885,
       "tag": "0007_robust_solo",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1795765392035,
+      "tag": "0008_draft_revision",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1795765684876,
+      "tag": "0009_final_fingerprint",
+      "breakpoints": true
     }
   ]
 }

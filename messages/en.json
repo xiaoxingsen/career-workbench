@@ -2,7 +2,6 @@
   "career": {
     "nav": "Career"
   },
-
   "common": {
     "appName": "Career Workbench",
     "save": "Save",
@@ -135,7 +134,9 @@
       "grammarCheck": "Grammar",
       "share": "Share",
       "import": "Import",
-      "previewError": "Preview failed to render — the content may be malformed. Edit it on the left to fix, or undo the recent AI changes."
+      "previewError": "Preview failed to render — the content may be malformed. Edit it on the left to fix, or undo the recent AI changes.",
+      "saveFailed": "Save failed",
+      "retrySave": "Retry"
     },
     "aiPolish": "AI Polish",
     "invalidSectionContent": "This section has invalid data. Please use AI to regenerate the content.",
@@ -933,51 +934,51 @@
     "save": "Save",
     "cancel": "Cancel",
     "list": {
-        "back": "Roles",
-        "backToCandidates": "Candidates",
-        "jobSettings": "Role settings",
-        "summary": "{total} candidates · {interviewing} in progress · {questions} questions",
-        "searchPlaceholder": "Search candidates",
-        "progress": "{done}/{total} recorded",
-        "noQuestions": "No questions yet",
-        "noResume": "No resume yet"
+      "back": "Roles",
+      "backToCandidates": "Candidates",
+      "jobSettings": "Role settings",
+      "summary": "{total} candidates · {interviewing} in progress · {questions} questions",
+      "searchPlaceholder": "Search candidates",
+      "progress": "{done}/{total} recorded",
+      "noQuestions": "No questions yet",
+      "noResume": "No resume yet"
     },
     "actions": {
-        "uploadResume": "Add resume",
-        "generateQuestions": "Generate questions",
-        "startInterview": "Start interview",
-        "continueInterview": "Resume {done}/{total}",
-        "viewReport": "View report",
-        "viewRecord": "View",
-        "operation": "Action"
+      "uploadResume": "Add resume",
+      "generateQuestions": "Generate questions",
+      "startInterview": "Start interview",
+      "continueInterview": "Resume {done}/{total}",
+      "viewReport": "View report",
+      "viewRecord": "View",
+      "operation": "Action"
     },
     "prep": {
-        "title": "Prepare",
-        "dimensionsTitle": "Competencies",
-        "dimensionsHint": "Questions are split across competencies by weight. Changing this affects every candidate for this role.",
-        "editJobConfig": "Edit role config",
-        "generateHint": "You go straight to the interview stage after generating",
-        "hasQuestions": "{count} questions ready"
+      "title": "Prepare",
+      "dimensionsTitle": "Competencies",
+      "dimensionsHint": "Questions are split across competencies by weight. Changing this affects every candidate for this role.",
+      "editJobConfig": "Edit role config",
+      "generateHint": "You go straight to the interview stage after generating",
+      "hasQuestions": "{count} questions ready"
     },
     "stage": {
-        "elapsed": "{minutes} min elapsed",
-        "finish": "End interview",
-        "backToReport": "Back to report",
-        "next": "Next",
-        "noRecord": "No interview notes for this question",
-        "prev": "Previous",
-        "recordNext": "Save & next",
-        "recordFinish": "Save & finish",
-        "skip": "Skip question",
-        "unskip": "Undo skip",
-        "exit": "Exit",
-        "shortcutNext": "next",
-        "shortcutExit": "exit",
-        "empty": "This candidate has no questions yet",
-        "goPrep": "Generate questions"
+      "elapsed": "{minutes} min elapsed",
+      "finish": "End interview",
+      "backToReport": "Back to report",
+      "next": "Next",
+      "noRecord": "No interview notes for this question",
+      "prev": "Previous",
+      "recordNext": "Save & next",
+      "recordFinish": "Save & finish",
+      "skip": "Skip question",
+      "unskip": "Undo skip",
+      "exit": "Exit",
+      "shortcutNext": "next",
+      "shortcutExit": "exit",
+      "empty": "This candidate has no questions yet",
+      "goPrep": "Generate questions"
     },
     "report": {
-        "title": "Report"
+      "title": "Report"
     },
     "overview": {
       "stats": "{total} candidates · {evaluated} evaluated",
@@ -1036,27 +1037,27 @@
       "teamwork": "Teamwork",
       "learning": "Learning ability",
       "motivation": "Motivation & stability",
-      "leadership": "Leadership"
-      ,"go_fundamentals": "Go Fundamentals"
-      ,"backend_fundamentals": "Backend Fundamentals"
-      ,"middleware_database": "Middleware & Databases"
-      ,"project_deep_dive": "Project Deep Dive"
-      ,"system_scenario": "System Scenarios"
-      ,"communication_pressure": "Communication & Pressure"
-      ,"hr_motivation": "Motivation & HR"
+      "leadership": "Leadership",
+      "go_fundamentals": "Go Fundamentals",
+      "backend_fundamentals": "Backend Fundamentals",
+      "middleware_database": "Middleware & Databases",
+      "project_deep_dive": "Project Deep Dive",
+      "system_scenario": "System Scenarios",
+      "communication_pressure": "Communication & Pressure",
+      "hr_motivation": "Motivation & HR"
     },
-      "addFlow": {
-        "createTitle": "Add candidate",
-        "resumeLabel": "Resume",
-        "stepCreate": "Create candidate",
-        "stepResume": "Parse resume",
-        "stepQuestions": "Generate questions",
-        "submit": "Create & generate questions",
-        "retry": "Retry failed step",
-        "needResumeFirst": "Upload a resume file or paste the text first",
-        "reupload": "Replace resume",
-        "reuploadSubmit": "Save & regenerate questions"
-      },
+    "addFlow": {
+      "createTitle": "Add candidate",
+      "resumeLabel": "Resume",
+      "stepCreate": "Create candidate",
+      "stepResume": "Parse resume",
+      "stepQuestions": "Generate questions",
+      "submit": "Create & generate questions",
+      "retry": "Retry failed step",
+      "needResumeFirst": "Upload a resume file or paste the text first",
+      "reupload": "Replace resume",
+      "reuploadSubmit": "Save & regenerate questions"
+    },
     "candidates": {
       "title": "Candidates",
       "add": "Add candidate",

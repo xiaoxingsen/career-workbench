@@ -9,6 +9,8 @@ interface ResumeStore {
   sections: ResumeSection[];
   isDirty: boolean;
   isSaving: boolean;
+  /** The last refused save, so the toolbar can say so instead of 已自动保存. */
+  lastSaveError: string | null;
   _saveTimeout: ReturnType<typeof setTimeout> | null;
   /** 正在飞的那次 PUT。用来串行化，避免两次保存乱序落库 */
   _savePromise: Promise<void> | null;
@@ -33,6 +35,7 @@ export const useResumeStore = create<ResumeStore>((set, get) => ({
   sections: [],
   isDirty: false,
   isSaving: false,
+  lastSaveError: null,
   _saveTimeout: null,
   _savePromise: null,
 
@@ -179,7 +182,7 @@ export const useResumeStore = create<ResumeStore>((set, get) => ({
           title: currentResume.title,
           template: currentResume.template,
           themeConfig: currentResume.themeConfig,
-          expectedUpdatedAt: currentResume.updatedAt,
+          expectedRevision: currentResume.revision,
           sections: sections.map((s, i) => ({
             id: s.id,
             type: s.type,
@@ -193,15 +196,27 @@ export const useResumeStore = create<ResumeStore>((set, get) => ({
       if (response.status === 409) {
         throw new Error('这份简历在另一个窗口里已经改过了。先刷新再保存，刚才输入的内容还在这一页。');
       }
+      if (!response.ok) {
+        // A refused save is not a save. Before this check a 500 fell through to
+        // "isDirty: false" and the toolbar said 已自动保存 while the database
+        // still held the old e-mail.
+        throw new Error(`保存失败（HTTP ${response.status}），刚才的修改还没有写进数据库。`);
+      }
       if (response.ok) {
         // A mocked or proxied response may not carry a body; the token is an
         // optimisation for the next save, never a reason for this one to fail.
         const saved =
           typeof response.json === 'function' ? await response.json().catch(() => null) : null;
-        if (saved?.updatedAt) {
+        if (saved?.updatedAt || typeof saved?.revision === 'number') {
           const now = get().currentResume;
           if (now && now.id === currentResume.id) {
-            set({ currentResume: { ...now, updatedAt: saved.updatedAt } });
+            set({
+              currentResume: {
+                ...now,
+                updatedAt: saved?.updatedAt ?? now.updatedAt,
+                revision: typeof saved?.revision === 'number' ? saved.revision : now.revision,
+              },
+            });
           }
         }
       }
@@ -215,10 +230,14 @@ export const useResumeStore = create<ResumeStore>((set, get) => ({
       // 会被当成「已保存」——下次 flushSave 直接跳过，AI 还是读到旧的。
       const after = get();
       if (after.sections === sections && after.currentResume === currentResume) {
-        set({ isDirty: false });
+        set({ isDirty: false, lastSaveError: null });
       }
     } catch (error) {
+      // Keep dirty: the words on screen are still the only copy of this change.
       console.error('Failed to save resume:', error);
+      const message = error instanceof Error ? error.message : '保存失败';
+      set({ lastSaveError: message });
+      throw error;
     } finally {
       set({ isSaving: false, _savePromise: null });
     }

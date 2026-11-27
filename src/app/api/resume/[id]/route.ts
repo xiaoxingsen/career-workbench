@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { resumeRepository } from '@/lib/db/repositories/resume.repository';
 import * as service from '@/lib/career/service';
 import { resolveUser, getUserIdFromRequest } from '@/lib/auth/helpers';
+import { failure } from '@/lib/career/http';
 
 export async function GET(
   request: NextRequest,
@@ -23,7 +24,10 @@ export async function GET(
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
-    return NextResponse.json(resume);
+    // A career draft's résumé must hand out the draft's revision, so the full
+    // editor saves with the same token the per-sentence editor uses.
+    const revision = await service.draftRevisionOf(user.id, id).catch(() => null);
+    return NextResponse.json(revision === null ? resume : { ...resume, revision });
   } catch (error) {
     console.error('GET /api/resume/[id] error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
@@ -52,15 +56,11 @@ export async function PUT(
 
     const body = await request.json();
     const { title, template, themeConfig, sections } = body;
-
-    // Update resume metadata
-    if (title || template || themeConfig) {
-      await resumeRepository.update(id, {
-        ...(title && { title }),
-        ...(template && { template }),
-        ...(themeConfig && { themeConfig }),
-      });
-    }
+    const resumePatch = {
+      ...(title ? { title } : {}),
+      ...(template ? { template } : {}),
+      ...(themeConfig ? { themeConfig } : {}),
+    };
 
     // Sync sections: create new, update existing, delete removed
     if (sections && Array.isArray(sections)) {
@@ -73,11 +73,16 @@ export async function PUT(
         user.id,
         id,
         sections as never,
-        typeof body?.expectedUpdatedAt === 'string' ? body.expectedUpdatedAt : undefined,
+        typeof body?.expectedRevision === 'number' ? body.expectedRevision : undefined,
+        resumePatch,
       );
       if (saved) {
         const stored = await resumeRepository.findById(id);
-        return NextResponse.json({ ...stored, updatedAt: saved.updatedAt, synced: saved.synced });
+        return NextResponse.json({ ...stored, updatedAt: saved.updatedAt, revision: saved.revision, synced: saved.synced });
+      }
+      // Not a career draft: fall through to the plain résumé writes below.
+      if (title || template || themeConfig) {
+        await resumeRepository.update(id, resumePatch);
       }
 
       const existingSections = resume.sections || [];
@@ -119,7 +124,9 @@ export async function PUT(
     return NextResponse.json(updated);
   } catch (error) {
     console.error('PUT /api/resume/[id] error:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    // A revision mismatch is a conflict carrying the revision to reload, not a
+    // 500 the toolbar could mistake for a stored save.
+    return failure(error);
   }
 }
 
@@ -147,6 +154,8 @@ export async function DELETE(
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('DELETE /api/resume/[id] error:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    // A revision mismatch is a conflict with the revision the client must reload,
+    // not a 500 that the toolbar could mistake for a stored save.
+    return failure(error);
   }
 }

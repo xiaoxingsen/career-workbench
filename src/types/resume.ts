@@ -187,4 +187,6 @@ export interface Resume {
   sections: ResumeSection[];
   createdAt: Date;
   updatedAt: Date;
+  /** Present when this résumé backs a career draft: the save counter the editor must echo back. */
+  revision?: number;
 }
