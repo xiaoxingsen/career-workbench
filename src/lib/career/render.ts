@@ -91,7 +91,7 @@ export function describeEntry(title: Fact | undefined, subtitles: Fact[]): Entry
 
 const squash = (text: string) => text.replace(/\s+/g, ' ').trim();
 
-export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string, _order: string[] = []): ResumeSection[] {
+export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): ResumeSection[] {
   const picked = picks.filter((pick) => facts.some((fact) => fact.id === pick.factId));
   const factOf = new Map(facts.map((fact) => [fact.id, fact]));
   const sections: ResumeSection[] = [];

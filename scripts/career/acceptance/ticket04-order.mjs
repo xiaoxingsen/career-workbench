@@ -100,9 +100,6 @@ const JD = `岗位职责
 2. 熟悉 SQL 与数据分析
 `;
 
-async function reset() {
-  await call('/api/career/master', { method: 'POST', ...json({}) }).catch(() => {});
-}
 
 async function importMaster() {
   const form = new FormData();

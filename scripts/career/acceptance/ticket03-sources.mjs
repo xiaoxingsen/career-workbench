@@ -41,6 +41,7 @@ if (resign) {
 let term = facts.find((fact) => /深莞区.*任期/.test(fact.text));
 if (!term) {
   const template = facts.find((fact) => fact.block === '邮箱') ?? facts[0];
+  void template; // only a shape reference: the writer rejects half-shaped objects
   term = {
     // Shape copied from a stored fact: the writer normalises fields (block,
     // provisional, ids) and a half-shaped object is a 400, not a default.
