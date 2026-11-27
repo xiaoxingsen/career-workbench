@@ -140,6 +140,19 @@ function find(text: string, squashed: string, token: string): number {
   return squashed.indexOf(wanted);
 }
 
+/** Is the token in the file, allowing a block to be checked line by line? */
+function contains(squashed: string, token: string): boolean {
+  const wanted = squash(token);
+  if (!wanted) return true;
+  if (squashed.includes(wanted)) return true;
+  // A project-document block prints as several bullets, and a PDF may reorder
+  // them, so a block counts as present when most of its own lines are there.
+  const lines = token.split(/\r?\n/).map((line) => squash(line)).filter((line) => line.length >= 8);
+  if (lines.length < 2) return false;
+  const found = lines.filter((line) => squashed.includes(line)).length;
+  return found / lines.length >= 0.8;
+}
+
 /**
  * Compares a produced file against the version that was frozen.
  *
@@ -224,7 +237,7 @@ export function inspectText(source: string, sections: ResumeSection[], format: F
     const { tokens, ordered, labelled } = expectations(section);
     const labelOf = new Map(labelled.map((entry) => [entry.token, entry.label]));
     for (const token of tokens) {
-      if (find(source, squashed, token) < 0) {
+      if (!contains(squashed, token)) {
         const label = labelOf.get(token);
         findings.push({
           field: label ?? (heading || section.type),
