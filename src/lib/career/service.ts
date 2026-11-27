@@ -697,14 +697,6 @@ function toDraft(row: DraftRow, company: string, jobTitle: string): Draft {
   } as unknown as Draft;
 }
 
-/**
- * SQLite keeps timestamps to the second, so a value that went through the database loses its
- * milliseconds. Comparing the two as-is would reject every save made with the timestamp the
- * create response handed out — the version token has to mean the same thing on both sides.
- */
-const sameVersion = (left: string, right: string): boolean =>
-  Math.floor(new Date(left).getTime() / 1000) === Math.floor(new Date(right).getTime() / 1000);
-
 /** The revision of the draft backing a résumé, if it is a career draft. */
 export async function draftRevisionOf(userId: string, resumeId: string): Promise<number | null> {
   await dbReady;

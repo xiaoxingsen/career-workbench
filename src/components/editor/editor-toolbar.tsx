@@ -25,7 +25,7 @@ export function EditorToolbar({ resumeId }: EditorToolbarProps) {
   const t = useTranslations('editor.toolbar');
   const router = useRouter();
   const { toggleThemeEditor, showThemeEditor, undo, redo, undoStack, redoStack } = useEditorStore();
-  const { isSaving, isDirty, lastSaveError, currentResume, sections, reorderSections, save } = useResumeStore();
+  const { isSaving, isDirty, lastSaveError, currentResume, reorderSections, save } = useResumeStore();
   const { openModal } = useUIStore();
   const autoSave = useSettingsStore((s) => s.autoSave);
 
@@ -44,7 +44,7 @@ export function EditorToolbar({ resumeId }: EditorToolbarProps) {
   };
 
   return (
-    <div className="flex h-12 items-center justify-between gap-2 border-b bg-white px-2 sm:px-3 dark:bg-background dark:border-zinc-800">
+    <div data-resume-id={resumeId} className="flex h-12 items-center justify-between gap-2 border-b bg-white px-2 sm:px-3 dark:bg-background dark:border-zinc-800">
       <div className="flex min-w-0 flex-1 items-center gap-1 sm:gap-2">
         <Button
           variant="ghost"

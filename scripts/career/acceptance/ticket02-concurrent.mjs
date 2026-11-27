@@ -30,36 +30,47 @@ async function json(path, init) {
 }
 
 const jobs = await fetch(`${base}/api/career/jobs`).then((r) => r.json());
-const job = Array.isArray(jobs) ? jobs[0] : jobs.jobs?.[0];
-const draft = await json(`/api/career/jobs/${job.id}/drafts`, {
-  method: 'POST',
-  body: JSON.stringify({ pages: 0, allowModel: false, allowProvisional: true }),
-});
-check('created a draft', draft.status === 201, `${draft.status}`);
-
-const draftId = draft.body?.draft?.id ?? draft.body?.id;
-const detail = await fetch(`${base}/api/career/drafts/${draftId}`).then((r) => r.json());
-const resume = await fetch(`${base}/api/resume/${detail.resumeId}`).then((r) => r.json());
-const work = (resume.sections ?? []).find((s) => s.type === 'work_experience' && s.visible !== false);
-const bullets = work.content.items[0].highlights;
-// The paragraph editor addresses facts, not <li> elements: picks carry the
-// factId the override is keyed by.
-const claimed = (detail.picks ?? []).filter((pick) => bullets.includes(pick.text)).slice(0, 2);
+const list = Array.isArray(jobs) ? jobs : (jobs.jobs ?? []);
+// A job made from a thin master cannot supply two claimable paragraphs; walk the
+// list until one does instead of assuming the first job is rich enough.
+let detail = null;
+let draftId = null;
+let claimed = [];
+for (const job of list) {
+  const draft = await json(`/api/career/jobs/${job.id}/drafts`, {
+    method: 'POST',
+    body: JSON.stringify({ pages: 0, allowModel: false, allowProvisional: true }),
+  });
+  if (draft.status !== 201) continue;
+  const id = draft.body?.draft?.id ?? draft.body?.id;
+  const body = await fetch(`${base}/api/career/drafts/${id}`).then((r) => r.json());
+  const resume = await fetch(`${base}/api/resume/${body.resumeId}`).then((r) => r.json());
+  const work = (resume.sections ?? []).find((s) => s.type === 'work_experience' && s.visible !== false);
+  const bullets = work?.content?.items?.[0]?.highlights ?? [];
+  // The paragraph editor addresses facts, not <li> elements: picks carry the
+  // factId the override is keyed by.
+  const picks = (body.picks ?? []).filter((pick) => bullets.includes(pick.text)).slice(0, 2);
+  detail = body;
+  draftId = id;
+  claimed = picks;
+  if (picks.length === 2) break;
+}
+check('created a draft', Boolean(draftId), String(draftId));
 if (claimed.length < 2) {
-  console.error('✗ this draft has fewer than two claimable paragraphs in the first job');
+  console.error('✗ no job on this instance has two claimable paragraphs');
   process.exit(1);
 }
 const targets = claimed.map((pick) => ({ factId: pick.factId, text: pick.text }));
 // The token belongs to the draft row: saving rewrites both rows, and the
 // resume's timestamp is not the one the writer compares against.
-const token = detail.updatedAt;
+const token = detail.revision;
 
 const send = (marker) =>
   json(`/api/career/drafts/${draftId}`, {
     method: 'PUT',
     body: JSON.stringify({
       edits: Object.fromEntries(targets.map((b) => [b.factId, `${marker}${b.text}`])),
-      expectedUpdatedAt: token,
+      expectedRevision: token,
     }),
   });
 
@@ -67,7 +78,7 @@ const [first, second] = await Promise.all([send('甲'), send('乙')]);
 const statuses = [first.status, second.status].sort();
 check('one save wins, the other conflicts', statuses[0] === 200 && statuses[1] === 409, statuses.join('/'));
 const conflict = [first, second].find((r) => r.status === 409);
-check('the loser is told which revision it has', typeof conflict?.body?.serverRevision === 'string', conflict?.body?.serverRevision);
+check('the loser is told which revision it has', typeof conflict?.body?.serverRevision === 'number', conflict?.body?.serverRevision);
 
 const after = await fetch(`${base}/api/resume/${detail.resumeId}`).then((r) => r.json());
 const text = JSON.stringify((after.sections ?? []).find((s) => s.type === 'work_experience'));
@@ -86,7 +97,7 @@ const retry = await json(`/api/career/drafts/${draftId}`, {
   method: 'PUT',
   body: JSON.stringify({
     edits: Object.fromEntries(targets.slice(0, 1).map((b) => [b.factId, `${loser}${b.text}`])),
-    expectedUpdatedAt: after.updatedAt,
+    expectedRevision: after.revision,
   }),
 });
 check('the loser can retry once it refreshes', retry.status === 200, `${retry.status}`);

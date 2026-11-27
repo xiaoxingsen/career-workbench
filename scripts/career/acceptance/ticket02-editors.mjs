@@ -86,7 +86,7 @@ async function main() {
 
   const savedFull = await put(`/api/resume/${resumeId}`, {
     sections: sections0,
-    expectedUpdatedAt: draft.updatedAt,
+    expectedRevision: draft.revision,
   });
   check(savedFull.status === 200, '完整编辑器保存（新增一句）', `${savedFull.status} ${JSON.stringify(savedFull.body).slice(0, 160)}`);
 
@@ -101,7 +101,7 @@ async function main() {
   check(Boolean(firstPick), '逐段编辑器能找到那句原文', JSON.stringify((draft.picks ?? []).map((p) => p.text).slice(0, 3)));
   const revised = await put(`/api/career/drafts/${draftId}`, {
     edits: { [firstPick.factId]: REWORDED },
-    expectedUpdatedAt: draft.updatedAt,
+    expectedRevision: draft.revision,
   });
   check(revised.status === 200, '逐段编辑器保存（改写另一句）', `${revised.status} ${JSON.stringify(revised.body?.error ?? '').slice(0, 120)}`);
 
@@ -118,7 +118,7 @@ async function main() {
   // --- 4. saving the same thing twice adds nothing -------------------------
   const again = await put(`/api/career/drafts/${draftId}`, {
     added: [{ id: addedIds[0], section: '工作经历', group: (rebuilt.overrides?.added ?? [])[0]?.group, text: MANUAL }],
-    expectedUpdatedAt: rebuilt.updatedAt,
+    expectedRevision: rebuilt.revision,
   });
   check(again.status === 200, '重复保存同一句', String(again.status));
   const afterAgain = (await call(`/api/career/drafts/${draftId}`)).body;
@@ -127,10 +127,10 @@ async function main() {
   // --- 5. a stale window is refused, and its text is kept on the page ------
   const stale = await put(`/api/career/drafts/${draftId}`, {
     edits: { [firstPick.factId]: `${REWORDED}（另一个窗口）` },
-    expectedUpdatedAt: rebuilt.createdAt,
+    expectedRevision: Math.max(1, rebuilt.revision - 1),
   });
   check(stale.status === 409, '旧窗口的保存被拒绝（409）', `${stale.status} ${JSON.stringify(stale.body).slice(0, 160)}`);
-  check(typeof stale.body?.serverRevision === 'string', '拒绝时带回服务器上的版本', JSON.stringify(stale.body).slice(0, 160));
+  check(typeof stale.body?.serverRevision === 'number', '拒绝时带回服务器上的版本', JSON.stringify(stale.body).slice(0, 160));
   const untouched = (await call(`/api/career/drafts/${draftId}`)).body;
   check((untouched.overrides?.edits ?? {})[firstPick.factId] === REWORDED, '被拒绝的保存没有写进库');
 
@@ -141,7 +141,7 @@ async function main() {
   const holder = workNow.content.items.find((item) => (item.highlights ?? []).includes(MANUAL));
   check(Boolean(holder), '重建后仍能找到手工那句所在的条目');
   holder.highlights = holder.highlights.filter((line) => line !== MANUAL);
-  const deleted = await put(`/api/resume/${resumeId}`, { sections: sectionsNow, expectedUpdatedAt: untouched.updatedAt });
+  const deleted = await put(`/api/resume/${resumeId}`, { sections: sectionsNow, expectedRevision: untouched.revision });
   check(deleted.status === 200, '完整编辑器删掉手工那句', String(deleted.status));
   const afterDelete = (await call(`/api/career/drafts/${draftId}`)).body;
   check((afterDelete.overrides?.added ?? []).length === 0, '删掉的手工句不再出现在稿件里', JSON.stringify(afterDelete.overrides?.added ?? {}).slice(0, 160));
