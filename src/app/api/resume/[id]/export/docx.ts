@@ -25,6 +25,8 @@ type LayoutType = 'single' | 'sidebar-left';
 interface TemplateStyle {
   headerBg?: string;
   accent?: string;
+  /** Accent darkened until it reaches 4.5:1 on white; use for text, not for rules. */
+  ink?: string;
   secondary?: string;
   headingStyle?: HeadingStyle;
   headerAlign?: 'center' | 'left';
@@ -107,6 +109,8 @@ const TEMPLATE_STYLES: Record<string, TemplateStyle> = {
 interface DocxTheme {
   primary: string;
   accent: string;
+  /** Accent darkened until small text on white reaches 4.5:1. */
+  ink: string;
   secondary: string;
   headerBg: string;
   headerText: string;
@@ -209,6 +213,7 @@ function resolveTheme(cfg: unknown, template?: string): DocxTheme {
   const uniform = (twips: number) => ({ top: twips, right: twips, bottom: twips, left: twips });
 
   return {
+    ink: inkOnWhite(accent),
     primary, accent, secondary, headerBg, headerText, headerLight,
     headingStyle, headerAlign: tc?.headerAlign ?? 'center', itemBorder,
     fontWest: t.fontFamily || 'Calibri',
@@ -338,13 +343,46 @@ function wrapItem(children: DocxChild[], borderColor: string, useBorder: boolean
   return [...children, spacer(gap(theme, 80, 20))];
 }
 
+// ─── Ink colour: an accent that stays readable on white ──────────────────
+
+/** sRGB relative luminance, used only to keep small text readable. */
+function luminance(hex: string): number {
+  const clean = hex.replace('#', '');
+  const channels = [0, 2, 4].map((offset) => parseInt(clean.slice(offset, offset + 2), 16) / 255);
+  const linear = channels.map((value) => (value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+/** WCAG contrast ratio between two colours, from 1 to 21. */
+export function contrastRatio(a: string, b: string): number {
+  const [bright, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (bright + 0.05) / (dark + 0.05);
+}
+
+/**
+ * A theme accent is chosen to look good as a rule or a badge, which means light
+ * greys (`#d4d4d8`) end up at 1.5:1 when they are used for text. Small text has
+ * to reach 4.5:1, so text uses this darker twin while rules keep the original.
+ */
+export function inkOnWhite(accent: string, minimum = 4.5): string {
+  const clean = accent.replace('#', '').toUpperCase();
+  if (!/^[0-9A-F]{6}$/.test(clean)) return '222222';
+  let [r, g, b] = [0, 2, 4].map((offset) => parseInt(clean.slice(offset, offset + 2), 16));
+  for (let step = 0; step < 20 && contrastRatio(`#${[r, g, b].map((value) => value.toString(16).padStart(2, '0')).join('')}`, '#FFFFFF') < minimum; step += 1) {
+    r = Math.round(r * 0.86);
+    g = Math.round(g * 0.86);
+    b = Math.round(b * 0.86);
+  }
+  return [r, g, b].map((value) => value.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+
 // ─── Section heading (3 variants) ────────────────────────────
 
 function sectionHeading(title: string, theme: DocxTheme): DocxChild[] {
   switch (theme.headingStyle) {
     case 'plain':
       return [new Paragraph({
-        children: [run(title.toUpperCase(), theme, { size: theme.bodySize - 2, bold: true, color: theme.accent })],
+        children: [run(title.toUpperCase(), theme, { size: theme.bodySize - 2, bold: true, color: theme.ink })],
         spacing: { before: theme.sectionSpacing, after: gap(theme, 80, 30) },
         // A heading alone at the top of a page leaves the page before it mostly
         // empty; Word keeps it with the first line of its section instead.
@@ -384,7 +422,7 @@ function sectionHeading(title: string, theme: DocxTheme): DocxChild[] {
     case 'left-border':
     default:
       return [new Paragraph({
-        children: [run(title.toUpperCase(), theme, { size: theme.h2Size, bold: true, color: theme.accent })],
+        children: [run(title.toUpperCase(), theme, { size: theme.h2Size, bold: true, color: theme.ink })],
         spacing: { before: theme.sectionSpacing, after: 120 },
         border: {
           left: { style: BorderStyle.SINGLE, size: 18, color: theme.accent, space: 8 },
@@ -440,7 +478,7 @@ function buildHeaderDark(info: PersonalInfoContent, theme: DocxTheme): DocxChild
   }
   if (info.jobTitle) {
     headerParas.push(new Paragraph({
-      children: [run(info.jobTitle, theme, { size: theme.h3Size, color: theme.accent })],
+      children: [run(info.jobTitle, theme, { size: theme.h3Size, color: theme.ink })],
       spacing: { after: gap(theme, 160, 60) },
     }));
   }
@@ -573,7 +611,7 @@ function buildWorkExperience(c: WorkExperienceContent, title: string, theme: Doc
       // layout spends a whole extra line on the company, which is a page's worth
       // across a career of five entries.
       const left: TextRun[] = [run(safe(item.position), theme, { bold: true, size: theme.h3Size, color: theme.primary })];
-      if (companyLine) left.push(run(` · ${companyLine}`, theme, { color: theme.accent }));
+      if (companyLine) left.push(run(` · ${companyLine}`, theme, { color: theme.ink }));
       itemChildren.push(twoColRow(left, [run(dateStr, theme, { color: '71717a', size: theme.bodySize - 2 })]));
     } else {
       itemChildren.push(twoColRow(
@@ -583,7 +621,7 @@ function buildWorkExperience(c: WorkExperienceContent, title: string, theme: Doc
 
       if (item.company) {
         itemChildren.push(new Paragraph({
-          children: [run(companyLine, theme, { color: theme.accent })],
+          children: [run(companyLine, theme, { color: theme.ink })],
           spacing: { after: gap(theme, 60, 20) },
         }));
       }
@@ -677,7 +715,7 @@ function buildProjects(c: ProjectsContent, title: string, theme: DocxTheme): Doc
     const itemChildren: DocxChild[] = [];
 
     const nameRuns: TextRun[] = [run(safe(item.name), theme, { bold: true, size: theme.h3Size, color: theme.primary })];
-    if (item.url) nameRuns.push(run(`  ${item.url}`, theme, { color: theme.accent, size: theme.bodySize - 2 }));
+    if (item.url) nameRuns.push(run(`  ${item.url}`, theme, { color: theme.ink, size: theme.bodySize - 2 }));
     itemChildren.push(twoColRow(
       nameRuns,
       [run(dateStr, theme, { color: '71717a', size: theme.bodySize - 2 })],
@@ -746,7 +784,7 @@ function buildGitHub(c: GitHubContent, title: string, theme: DocxTheme): DocxChi
     if (item.description) itemChildren.push(bodyPara(item.description, theme, { before: 40, after: 40 }));
     if (item.repoUrl) {
       itemChildren.push(new Paragraph({
-        children: [run(item.repoUrl, theme, { color: theme.accent, size: theme.bodySize - 2 })],
+        children: [run(item.repoUrl, theme, { color: theme.ink, size: theme.bodySize - 2 })],
         spacing: { after: 80 },
       }));
     }
@@ -945,7 +983,7 @@ function buildSidebarHeader(info: PersonalInfoContent, theme: DocxTheme): DocxCh
   }
   if (info.jobTitle) {
     res.push(new Paragraph({
-      children: [run(info.jobTitle, theme, { size: theme.bodySize, color: theme.accent })],
+      children: [run(info.jobTitle, theme, { size: theme.bodySize, color: theme.ink })],
       spacing: { after: 120 },
     }));
   }
@@ -1027,7 +1065,7 @@ function buildSidebarLayout(
     }
     if (info.jobTitle) {
       mainChildren.push(new Paragraph({
-        children: [run(info.jobTitle, theme, { size: theme.bodySize, color: theme.accent })],
+        children: [run(info.jobTitle, theme, { size: theme.bodySize, color: theme.ink })],
         spacing: { after: 80 },
       }));
     }

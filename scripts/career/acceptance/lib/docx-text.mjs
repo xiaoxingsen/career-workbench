@@ -72,3 +72,11 @@ export function docxParagraphs(buffer) {
 export function docxText(buffer) {
   return docxParagraphs(buffer).join('\n');
 }
+
+/** Raw word/document.xml, for checks that need styles rather than text. */
+export function docxXml(buffer) {
+  const entries = readZip(buffer);
+  const document = entries.get('word/document.xml');
+  if (!document) throw new Error('word/document.xml missing');
+  return document.toString('utf8');
+}

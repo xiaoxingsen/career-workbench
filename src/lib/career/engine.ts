@@ -435,17 +435,18 @@ const head = (text: string) => normalize(text).slice(0, 14);
  * of either wording, different paragraphs of one job at most 33%), and the
  * same figures told in a sentence that largely repeats itself.
  */
-function sameClaim(a: Fact, b: Fact, pages: 0 | 1 | 2): boolean {
+function sameClaim(a: Fact, b: Fact, _pages: 0 | 1 | 2): boolean {
   if (a.group !== b.group) return false;
   const repeated = containment(a.text, b.text);
-  // Content first: two paragraphs of one job are not "another wording of the
-  // same claim" unless they really are the same sentence. A page target has to
-  // choose between versions; asking for everything does not.
-  const threshold = pages === 0 ? 0.75 : 0.42;
-  const direct = pages === 0 ? 0.85 : 0.5;
-  if (similarity(a.text, b.text) >= direct || head(a.text) === head(b.text) || repeated >= threshold) return true;
+  // The same claim arrives several times when a master is imported from several
+  // files ("面向顺丰小件业务组织经营场景…" with one word changed). Deduplication is
+  // about that, not about the page budget: content first keeps distinct
+  // paragraphs (see PER_EXPERIENCE / PER_REQUIREMENT) but still prints one copy
+  // of each claim. Relaxing these thresholds produced three pages of
+  // near-identical bullets in the delivered file.
+  if (similarity(a.text, b.text) >= 0.5 || head(a.text) === head(b.text) || repeated >= 0.42) return true;
   const figures = (fact: Fact) => [...fact.numbers].sort().join('|');
-  return a.numbers.length > 0 && figures(a) === figures(b) && repeated >= (pages === 0 ? 0.6 : 0.3);
+  return a.numbers.length > 0 && figures(a) === figures(b) && repeated >= 0.3;
 }
 
 /**
