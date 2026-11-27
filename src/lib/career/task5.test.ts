@@ -188,7 +188,10 @@ describe('the e-mail printed is the one this draft selected', () => {
   });
 
   it('prints nothing rather than guessing when no e-mail was selected', () => {
-    expect(emailOf([name, old, confirmedNew], [pick(name)])).toBe('old@example.com');
+    // Ticket 01: the header used to fall back to the first e-mail paragraph in
+    // the master, which is how an address the draft had dropped came back into
+    // the printed file. A draft that selected no e-mail prints none.
+    expect(emailOf([name, old, confirmedNew], [pick(name)])).toBe('');
     expect(emailOf([name], [pick(name)])).toBe('');
   });
 });

@@ -29,16 +29,23 @@ const INTERNSHIP = /实习|Intern(?:ship)?\b/i;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 
-function fieldValue(facts: Fact[], label: string, preferred: Fact[] = []): string {
-  // The line under the name is printed from the value this draft actually
-  // selected, so a paragraph the tailor left out (an old email, say) cannot
-  // reappear in the header. Falls back to the whole master only when the draft
-  // picked no such field at all.
-  const match = (list: Fact[]) =>
-    list.find((item) => item.section === '基本信息' && item.group === label && item.kind === 'field');
-  const fact = match(preferred) ?? match(facts);
-  if (!fact) return '';
-  return fact.text.replace(/^[^：:]+[：:]\s*/, '').trim();
+/**
+ * The header line for one field, read from THIS draft's picks only.
+ *
+ * It used to fall back to the first matching paragraph in the whole master. That
+ * fallback is what put an old address back into the file: editing (or deleting)
+ * the field in the draft left no pick behind, the fallback found the paragraph
+ * the master still had, and the frozen file printed it. A draft that decided not
+ * to print a field now prints nothing; the master paragraph stays in the source
+ * panel, where it belongs.
+ */
+function fieldValue(picks: Pick[], factOf: Map<string, Fact>, label: string): string {
+  const pick = picks.find((item) => {
+    const fact = factOf.get(item.factId);
+    return Boolean(fact && fact.section === '基本信息' && fact.group === label && fact.kind === 'field');
+  });
+  if (!pick) return '';
+  return pick.text.replace(/^[^：:]+[：:]+\s*/, '').trim();
 }
 
 /** `2024.07` or `2024.7` → `2024-07`, the form the templates print. */
@@ -87,10 +94,6 @@ const squash = (text: string) => text.replace(/\s+/g, ' ').trim();
 export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): ResumeSection[] {
   const picked = picks.filter((pick) => facts.some((fact) => fact.id === pick.factId));
   const factOf = new Map(facts.map((fact) => [fact.id, fact]));
-  // What this draft chose, in pick order — the header reads from here first.
-  const pickedFacts = picked
-    .map((pick) => factOf.get(pick.factId))
-    .filter((fact): fact is Fact => Boolean(fact));
   const sections: ResumeSection[] = [];
 
   sections.push({
@@ -99,11 +102,11 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
     visible: true,
     content: {
       // The line under the name is the job applied for, never a past title.
-      fullName: fieldValue(facts, '姓名', pickedFacts),
+      fullName: fieldValue(picked, factOf, '姓名'),
       jobTitle: jobTitle,
-      email: fieldValue(facts, '邮箱', pickedFacts),
-      phone: fieldValue(facts, '电话', pickedFacts),
-      location: fieldValue(facts, '住址', pickedFacts),
+      email: fieldValue(picked, factOf, '邮箱'),
+      phone: fieldValue(picked, factOf, '电话'),
+      location: fieldValue(picked, factOf, '住址'),
     },
   });
 

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { and, desc, eq } from 'drizzle-orm';
 import { type LanguageModel } from 'ai';
@@ -469,7 +469,9 @@ function applyOverrides(output: ReturnType<typeof tailor>, overrides: Overrides)
       const edited = overrides.edits?.[pick.factId];
       return {
         ...pick,
-        text: edited !== undefined && edited.trim() ? edited.trim() : pick.text,
+        // An empty string is a decision, not a missing edit: the user cleared
+        // this line on purpose (a contact detail they do not want printed).
+        text: edited !== undefined ? edited.trim() : pick.text,
         ...(overrides.pinned?.includes(pick.factId) ? { pinned: true } : {}),
       };
     })
@@ -853,11 +855,20 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   if (!resume) throw new Error('稿件对应的简历不存在');
   const sections = (resume.sections as ResumeSection[]).filter((section) => section.visible !== false);
   const job = await getJob(userId, draft.jobId);
-  const sources = draft.picks.map((pick) => ({
+  // The full editor writes sections; the sentence editor writes picks. Freeze
+  // both onto the same revision before anything is rendered or hashed, so
+  // "source list" and "file" cannot describe two different drafts.
+  try {
+    await syncDraftEditsFromSections(userId, draft.resumeId, sections);
+  } catch (error) {
+    console.error('[career] sync before finalize failed:', error);
+  }
+  const frozen = (await getDraft(userId, draftId)) ?? draft;
+  const sources = frozen.picks.map((pick) => ({
     factId: pick.factId,
     text: pick.text,
     original: pick.original,
-    sources: draft.facts.find((fact) => fact.id === pick.factId)?.sources ?? [],
+    sources: frozen.facts.find((fact) => fact.id === pick.factId)?.sources ?? [],
     requirementIds: pick.requirementIds,
   }));
   const theme = (resume.themeConfig ?? {}) as Record<string, unknown>;
@@ -880,8 +891,28 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   const dir = exportsDir();
   const docxPath = join(dir, `${id}.docx`);
   const pdfPath = join(dir, `${id}.pdf`);
-  writeFileSync(docxPath, docx);
-  writeFileSync(pdfPath, pdf);
+  // Stage both files, then move them into place. A failure while rendering or
+  // writing leaves no half-finished pair behind for the next download to pick
+  // up, and a retry simply writes the same content again.
+  const staged: string[] = [];
+  try {
+    for (const [target, bytes] of [[docxPath, docx], [pdfPath, pdf]] as const) {
+      const temp = `${target}.${process.pid}.tmp`;
+      writeFileSync(temp, bytes);
+      staged.push(temp);
+    }
+    renameSync(staged[0], docxPath);
+    renameSync(staged[1], pdfPath);
+  } catch (error) {
+    for (const temp of staged) {
+      try {
+        unlinkSync(temp);
+      } catch {
+        // the temp file may already have been moved; nothing to clean up
+      }
+    }
+    throw error;
+  }
   const row = {
     id,
     userId,
