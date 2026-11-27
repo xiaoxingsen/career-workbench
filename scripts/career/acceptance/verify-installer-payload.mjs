@@ -292,6 +292,13 @@ function main() {
     process.exit(2);
   }
 
+  // `--dir` names a directory. Answering for a file would be a guess about the
+  // caller's intent, and a guess that reads clean is the worst kind.
+  if (args.dir && !statSync(target).isDirectory()) {
+    console.error(`✗ --dir expects a directory: ${target}`);
+    process.exit(2);
+  }
+
   const size = statSync(target).size;
   console.log(`auditing ${target} (${size.toLocaleString('en-US')} bytes)`);
 
