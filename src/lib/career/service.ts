@@ -567,7 +567,7 @@ export async function generateDraft(
     facts,
     requirements,
     background: research.status === 'official' ? research.background : '',
-    pages: input.pages === 1 ? 1 : 2,
+    pages: input.pages,
   });
 
   let mode: Draft['mode'] = 'local';
@@ -673,6 +673,14 @@ function toDraft(row: DraftRow, company: string, jobTitle: string): Draft {
   } as unknown as Draft;
 }
 
+/**
+ * SQLite keeps timestamps to the second, so a value that went through the database loses its
+ * milliseconds. Comparing the two as-is would reject every save made with the timestamp the
+ * create response handed out — the version token has to mean the same thing on both sides.
+ */
+const sameVersion = (left: string, right: string): boolean =>
+  Math.floor(new Date(left).getTime() / 1000) === Math.floor(new Date(right).getTime() / 1000);
+
 export async function getDraft(
   userId: string,
   draftId: string,
@@ -710,7 +718,7 @@ export async function reviseDraft(
   if (!current) throw new Error('稿件不存在');
   // Two windows, one draft: the second save is refused instead of silently
   // overwriting what the other window wrote.
-  if (expectedUpdatedAt && expectedUpdatedAt !== new Date(current.updatedAt).toISOString()) {
+  if (expectedUpdatedAt && !sameVersion(expectedUpdatedAt, String(current.updatedAt))) {
     throw new DraftConflictError(current);
   }
   const job = await getJob(userId, current.jobId);
@@ -743,7 +751,7 @@ export async function reviseDraft(
     facts,
     requirements: job.requirements,
     background: job.research?.status === 'official' ? job.research.background : '',
-    pages: current.pages === 1 ? 1 : 2,
+    pages: current.pages,
     pinned: merged.pinned,
     removed: merged.removed,
   });
@@ -803,6 +811,14 @@ interface FinalContent {
   sections: unknown[];
   /** The theme the files were actually rendered with, so a re-render looks the same. */
   theme?: Record<string, unknown>;
+  /**
+   * The job description and the company background the draft was written
+   * against, frozen as they stood at finalisation. A later edit of the job must
+   * not change what an old final says it was written for.
+   */
+  jd?: string;
+  background?: string;
+  backgroundStatus?: string;
   /** Digest of the content at finalisation; equal content finalised twice is the same final. */
   fingerprint: string;
   fullName: string;
@@ -816,6 +832,8 @@ type FinalFingerprintInput = {
   template: string;
   sections: unknown[];
   jd: string;
+  /** The company background the draft was written against; empty when research ran short. */
+  background?: string;
   sources: unknown[];
   theme: Record<string, unknown>;
 };
@@ -829,6 +847,7 @@ export function finalizeFingerprint(input: FinalFingerprintInput): string {
         template: input.template,
         sections: input.sections,
         jd: input.jd,
+        background: input.background ?? '',
         sources: input.sources,
         theme: input.theme,
       }),
@@ -857,7 +876,7 @@ export async function syncDraftEditsFromSections(
   if (!draft) return { synced: 0, skipped: 0 };
   // The full editor saves through the résumé route; it gets the same guard the
   // sentence editor has, so neither window can quietly undo the other.
-  if (expectedUpdatedAt && expectedUpdatedAt !== new Date(draft.updatedAt).toISOString()) {
+  if (expectedUpdatedAt && !sameVersion(expectedUpdatedAt, String(draft.updatedAt))) {
     throw new DraftConflictError(draft);
   }
   const picks = draft.picks as Pick[];
@@ -1007,7 +1026,12 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   // What was sent is the text, where it came from, the job it was written for,
   // the template and the theme the files were made with. Hashing all of it
   // makes "the same content" mean the same files, not just the same lines.
-  const fingerprint = finalizeFingerprint({ title: resume.title, template: resume.template, sections, jd: job?.jd ?? '', sources, theme });
+  const jd = job?.jd ?? '';
+  const background = job?.research?.status === 'official' ? job.research.background : '';
+  // Why the background is empty is part of the record: "no research" and
+  // "research said nothing" lead to different reading of the draft.
+  const backgroundStatus = job?.research?.status ?? 'skipped';
+  const fingerprint = finalizeFingerprint({ title: resume.title, template: resume.template, sections, jd, background, sources, theme });
   const previous = (await listFinals(userId) as FinalRow[]).find((row) => row.draftId === draftId);
   if (previous && (previous.content as FinalContent).fingerprint === fingerprint) {
     const base = finalFileName(previous, (previous.content as FinalContent).fullName, '');
@@ -1018,7 +1042,7 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   const version = Math.max(0, ...siblings.map((row) => row.version)) + 1;
   const id = crypto.randomUUID();
   const fullName = fullNameOf(draft.picks, draft.facts);
-  const content: FinalContent = { title: resume.title, template: resume.template, sections, fingerprint, fullName, theme };
+  const content: FinalContent = { title: resume.title, template: resume.template, sections, fingerprint, fullName, theme, jd, background, backgroundStatus };
   const { docx, pdf, pageCount } = await renderFinal({ ...resume, themeConfig: theme } as typeof resume);
   const dir = exportsDir();
   const docxPath = join(dir, `${id}.docx`);

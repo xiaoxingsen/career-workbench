@@ -27,7 +27,12 @@ export interface TailorInput {
   requirements: Requirement[];
   /** What the company does, in its own words. Empty when research failed. */
   background: string;
-  pages: 1 | 2;
+  /**
+   * 1 and 2 are page targets: the caller trims to that many pages afterwards,
+   * so the selection is kept inside a budget. 0 means "content first": the
+   * paragraph caps below stop applying, nothing is dropped for space.
+   */
+  pages: 0 | 1 | 2;
   /** Paragraphs the user chose by hand; always kept. */
   pinned?: string[];
   /** Paragraphs the user removed; never picked again. */
@@ -107,9 +112,12 @@ function shingles(text: string): Set<string> {
   for (const filler of FILLER_SHINGLES) out.delete(filler);
   return out;
 }
-const PER_REQUIREMENT: Record<1 | 2, number> = { 1: 2, 2: 3 };
-const PER_EXPERIENCE: Record<1 | 2, number> = { 1: 4, 2: 8 };
-const FLAT_COUNT: Record<string, Record<1 | 2, number>> = { 个人简介: { 1: 1, 2: 2 }, 专业技能: { 1: 2, 2: 4 } };
+const PER_REQUIREMENT: Record<0 | 1 | 2, number> = { 0: Number.POSITIVE_INFINITY, 1: 2, 2: 3 };
+const PER_EXPERIENCE: Record<0 | 1 | 2, number> = { 0: Number.POSITIVE_INFINITY, 1: 4, 2: 8 };
+const FLAT_COUNT: Record<string, Record<0 | 1 | 2, number>> = {
+  个人简介: { 0: Number.POSITIVE_INFINITY, 1: 1, 2: 2 },
+  专业技能: { 0: Number.POSITIVE_INFINITY, 1: 2, 2: 4 },
+};
 
 const ITEM_SECTIONS = ['工作经历', '实习经历', '项目经历', '科研经历', '荣誉奖项'];
 const ALWAYS_KEPT = ['工作经历', '实习经历', '教育背景'];
@@ -286,7 +294,9 @@ export function tailor(input: TailorInput): TailorOutput {
   /** Every paragraph taken so far: a later step may not add another version of one of them. */
   const claimed: Fact[] = [];
   const perSection = new Map<string, number>();
-  let budget = PAGE_BUDGET_CHARS * pages;
+  // Content first: no character budget at all, so a long master keeps every
+  // paragraph the JD actually supports.
+  let budget = pages === 0 ? Number.POSITIVE_INFINITY : PAGE_BUDGET_CHARS * pages;
   const requirementText = (id: string) => substantive.find((requirement) => requirement.id === id)?.text.slice(0, 40) ?? '';
 
   const push = (fact: Fact, item: Scored | undefined, extra?: string) => {
@@ -351,7 +361,7 @@ export function tailor(input: TailorInput): TailorOutput {
     // One summary and a fixed number of skill lines, however full the page still is.
     (perSection.get(item.fact.section) ?? 0) < (FLAT_COUNT[item.fact.section]?.[pages] ?? Infinity);
   // Another wording of a paragraph already taken is left out; the user can still add it by hand.
-  const take = (item: Scored) => room(item) && !claimed.some((fact) => sameClaim(fact, item.fact)) && push(item.fact, item);
+  const take = (item: Scored) => room(item) && !claimed.some((fact) => sameClaim(fact, item.fact, pages)) && push(item.fact, item);
 
   // 3. Summary and skills are chosen by the same evidence, never written afresh.
   //    Résumé versions repeat a skill line with small differences: one per label,
@@ -385,12 +395,15 @@ export function tailor(input: TailorInput): TailorOutput {
       if (take(item)) perRequirementCount.set(requirementId, (perRequirementCount.get(requirementId) ?? 0) + 1);
     });
 
-  // 5. Fill the remaining space by weight.
+  // 5. Fill the remaining space by weight. Content first keeps everything the
+  //    job description supports, and nothing it does not: a paragraph that
+  //    answers no sentence of the JD stays out however much room is left.
   scored
     .filter((item) => !used.has(item.fact.id))
     .sort((a, b) => b.total - a.total)
     .forEach((item) => {
-      if (item.total > 0) take(item);
+      const wanted = item.total > 0 && (pages !== 0 || item.perRequirement.size > 0);
+      if (wanted) take(item);
     });
 
   // A job with nothing to say for itself still gets its most relevant paragraph,
@@ -422,12 +435,17 @@ const head = (text: string) => normalize(text).slice(0, 14);
  * of either wording, different paragraphs of one job at most 33%), and the
  * same figures told in a sentence that largely repeats itself.
  */
-function sameClaim(a: Fact, b: Fact): boolean {
+function sameClaim(a: Fact, b: Fact, pages: 0 | 1 | 2): boolean {
   if (a.group !== b.group) return false;
   const repeated = containment(a.text, b.text);
-  if (similarity(a.text, b.text) >= 0.5 || head(a.text) === head(b.text) || repeated >= 0.42) return true;
+  // Content first: two paragraphs of one job are not "another wording of the
+  // same claim" unless they really are the same sentence. A page target has to
+  // choose between versions; asking for everything does not.
+  const threshold = pages === 0 ? 0.75 : 0.42;
+  const direct = pages === 0 ? 0.85 : 0.5;
+  if (similarity(a.text, b.text) >= direct || head(a.text) === head(b.text) || repeated >= threshold) return true;
   const figures = (fact: Fact) => [...fact.numbers].sort().join('|');
-  return a.numbers.length > 0 && figures(a) === figures(b) && repeated >= 0.3;
+  return a.numbers.length > 0 && figures(a) === figures(b) && repeated >= (pages === 0 ? 0.6 : 0.3);
 }
 
 /**
