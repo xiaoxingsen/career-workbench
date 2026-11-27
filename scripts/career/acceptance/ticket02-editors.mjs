@@ -45,10 +45,6 @@ const MANUAL = '整理过 12 个网点的派件时效报表，并把异常件按
 const REWORDED = '负责把每日运营数据整理成周报，跟进异常单的处理进度，每周复盘一次。';
 
 const workSection = (sections) => sections.find((section) => section.type === 'work_experience' && section.visible !== false);
-const bulletsOf = (section) => {
-  const items = section?.content?.items ?? [];
-  return items.flatMap((item, itemIndex) => (item.highlights ?? []).map((line) => ({ itemIndex, line })));
-};
 const allHighlightText = (sections) =>
   (sections ?? [])
     .flatMap((section) => section?.content?.items ?? [])

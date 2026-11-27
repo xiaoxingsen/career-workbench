@@ -361,7 +361,7 @@ export function tailor(input: TailorInput): TailorOutput {
     // One summary and a fixed number of skill lines, however full the page still is.
     (perSection.get(item.fact.section) ?? 0) < (FLAT_COUNT[item.fact.section]?.[pages] ?? Infinity);
   // Another wording of a paragraph already taken is left out; the user can still add it by hand.
-  const take = (item: Scored) => room(item) && !claimed.some((fact) => sameClaim(fact, item.fact, pages)) && push(item.fact, item);
+  const take = (item: Scored) => room(item) && !claimed.some((fact) => sameClaim(fact, item.fact)) && push(item.fact, item);
 
   // 3. Summary and skills are chosen by the same evidence, never written afresh.
   //    Résumé versions repeat a skill line with small differences: one per label,
@@ -435,7 +435,7 @@ const head = (text: string) => normalize(text).slice(0, 14);
  * of either wording, different paragraphs of one job at most 33%), and the
  * same figures told in a sentence that largely repeats itself.
  */
-function sameClaim(a: Fact, b: Fact, _pages: 0 | 1 | 2): boolean {
+function sameClaim(a: Fact, b: Fact): boolean {
   if (a.group !== b.group) return false;
   const repeated = containment(a.text, b.text);
   // The same claim arrives several times when a master is imported from several

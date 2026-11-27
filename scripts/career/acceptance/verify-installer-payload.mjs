@@ -297,7 +297,9 @@ function main() {
 
   let clean = true;
 
-  if (target.toLowerCase().endsWith('.exe')) {
+  // A directory is audited by walking it; anything else is an archive, whatever
+  // its extension. Synthetic fixtures in the gate replay are named `*.7z`.
+  if (!statSync(target).isDirectory()) {
     const sevenZip = find7za();
     if (sevenZip === null) {
       console.error('✗ no 7-Zip binary found — set SEVEN_ZIP to audit the installer');
@@ -315,7 +317,11 @@ function main() {
 
     console.log(`  sha256: ${sha256(target)}`);
   } else {
-    const entries = listDirectory(target).map((entry) =>
+    const listing = listDirectory(target);
+    if (listing.length === 0) {
+      cannotInspect(`${target} is empty — nothing to inspect`);
+    }
+    const entries = listing.map((entry) =>
       entry.startsWith('resources/') ? entry : `resources/${entry}`,
     );
     clean = report(basename(target), collectViolations(entries)) && clean;

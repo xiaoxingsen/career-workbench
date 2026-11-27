@@ -11,7 +11,7 @@
  * made on the restored machine. Only synthetic case D's JD is read from a file.
  */
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import Database from 'better-sqlite3';
@@ -123,7 +123,7 @@ async function main() {
       picks: draft.picks?.length ?? null,
       pageCount: draft.pageCount,
       finalId,
-      fingerprint: finalRes.body?.fingerprint ?? finalRes.body?.final?.fingerprint ?? null,
+      fingerprint: finalRes.body?.content?.fingerprint ?? finalRes.body?.fingerprint ?? finalRes.body?.final?.fingerprint ?? null,
       files,
     });
   }
