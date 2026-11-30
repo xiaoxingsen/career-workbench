@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { extractAIConfig, getModel } from '@/lib/ai/provider';
+import { extractAIConfig, getModel, isLocalBaseURL } from '@/lib/ai/provider';
 import { failure, requireUser, unauthorized } from '@/lib/career/http';
 import { optimizeExperienceText, type ExperienceOptimizeStyle } from '@/lib/career/model';
 
@@ -14,9 +14,9 @@ export async function POST(request: NextRequest) {
       style?: unknown;
     };
     const config = extractAIConfig(request);
-    if (!config.apiKey) {
+    if (!config.apiKey && !isLocalBaseURL(config.baseURL)) {
       return NextResponse.json(
-        { error: '请先点右上角「设置」填写模型密钥（支持 OpenAI / DeepSeek / Anthropic / Gemini）' },
+        { error: '请先点右上角「设置」填写模型密钥（支持内置预设或自定义添加任意供应商）' },
         { status: 400 },
       );
     }

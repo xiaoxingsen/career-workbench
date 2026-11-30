@@ -1,7 +1,8 @@
 import { NextRequest } from 'next/server';
 import { generateText, type LanguageModel } from 'ai';
 import { describe, expect, it, vi } from 'vitest';
-import { extractAIConfig, getJsonProviderOptions } from '@/lib/ai/provider';
+import { extractAIConfig, getJsonProviderOptions, getModel, isLocalBaseURL } from '@/lib/ai/provider';
+import { resolveProviderProtocol, useSettingsStore } from '@/stores/settings-store';
 import { DE_AI_WRITING_RULES, optimizeExperienceText } from './model';
 import { filterFactsForExport } from './service';
 import type { Fact } from './types';
@@ -59,6 +60,40 @@ describe('DeepSeek provider configuration', () => {
     expect(getJsonProviderOptions(cfg)).toEqual({
       openai: { response_format: { type: 'json_object' } },
     });
+  });
+
+  it('supports user-defined custom providers and localhost keyless endpoints', () => {
+    const id = useSettingsStore.getState().addCustomProvider({
+      name: '硅基流动',
+      protocol: 'openai',
+      baseURL: 'https://api.siliconflow.cn/v1',
+      defaultModel: 'deepseek-ai/DeepSeek-V3',
+      models: ['Qwen/Qwen2.5-72B-Instruct'],
+      apiKey: 'sk-custom-demo',
+    });
+
+    const state = useSettingsStore.getState();
+    expect(state.aiProvider).toBe(id);
+    expect(state.aiBaseURL).toBe('https://api.siliconflow.cn/v1');
+    expect(state.aiModel).toBe('deepseek-ai/DeepSeek-V3');
+    expect(resolveProviderProtocol(id, state.customProviders)).toBe('openai');
+
+    useSettingsStore.getState().updateCustomProvider(id, { defaultModel: 'Qwen/Qwen2.5-72B-Instruct' });
+    expect(useSettingsStore.getState().aiModel).toBe('Qwen/Qwen2.5-72B-Instruct');
+
+    useSettingsStore.getState().removeCustomProvider(id);
+    expect(useSettingsStore.getState().customProviders.some((p) => p.id === id)).toBe(false);
+
+    expect(isLocalBaseURL('http://localhost:11434/v1')).toBe(true);
+    expect(isLocalBaseURL('https://api.openai.com/v1')).toBe(false);
+    expect(() =>
+      getModel({
+        provider: 'openai',
+        apiKey: '',
+        baseURL: 'http://localhost:11434/v1',
+        model: 'qwen2.5:14b',
+      }),
+    ).not.toThrow();
   });
 });
 

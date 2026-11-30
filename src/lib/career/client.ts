@@ -44,14 +44,19 @@ export const patch = <T,>(path: string, body: unknown, headers?: Record<string, 
 export const del = <T,>(path: string, headers?: Record<string, string>) =>
   request<T>(path, { method: 'DELETE', headers });
 
-/** The model's settings, when the user has configured one; empty otherwise. */
+/** The model's settings, when the user has configured a key or a localhost model endpoint; empty otherwise. */
 export function modelHeaders(): Record<string, string> {
   const headers = getAIHeaders();
-  return headers['x-api-key'] ? headers : {};
+  const base = headers['x-base-url'] ?? '';
+  const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(base.trim());
+  return headers['x-api-key'] || isLocal ? headers : {};
 }
 
 export function hasModel(): boolean {
-  return Boolean(getAIHeaders()['x-api-key']);
+  const headers = getAIHeaders();
+  const base = headers['x-base-url'] ?? '';
+  const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(base.trim());
+  return Boolean(headers['x-api-key'] || isLocal);
 }
 
 /** Saves a final's Word or PDF file under the name the app gives it. */

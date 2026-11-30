@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { useLocale } from 'next-intl';
 import { useTheme } from 'next-themes';
-import { Settings, Cpu, Paintbrush, PenTool, Eye, EyeOff, Sun, Moon, Monitor, ChevronsUpDown, Check, Loader2 } from 'lucide-react';
+import { Settings, Cpu, Paintbrush, PenTool, Eye, EyeOff, Sun, Moon, Monitor, ChevronsUpDown, Check, Loader2, Plus, Pencil, Trash2 } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -20,25 +20,29 @@ import { Slider } from '@/components/ui/slider';
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
+  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useUIStore } from '@/stores/ui-store';
-import { useSettingsStore, getAIHeaders, type AIProvider } from '@/stores/settings-store';
+import {
+  BUILTIN_PROVIDERS,
+  CUSTOM_PROVIDER_TEMPLATES,
+  getAIHeaders,
+  useSettingsStore,
+  type AIProtocol,
+  type AIProvider,
+  type CustomProviderDefinition,
+} from '@/stores/settings-store';
 import { useTourStore } from '@/stores/tour-store';
 import { usePathname, useRouter } from '@/i18n/routing';
 import { locales, localeNames } from '@/i18n/config';
 import { cn } from '@/lib/utils';
-
-const AI_PROVIDERS: { value: AIProvider; label: string }[] = [
-  { value: 'openai', label: 'OpenAI' },
-  { value: 'deepseek', label: 'DeepSeek' },
-  { value: 'anthropic', label: 'Anthropic' },
-  { value: 'gemini', label: 'Google Gemini' },
-];
 
 export function SettingsDialog() {
   const t = useTranslations('settings');
@@ -53,6 +57,7 @@ export function SettingsDialog() {
     aiApiKey,
     aiBaseURL,
     aiModel,
+    customProviders,
     autoSave,
     autoSaveInterval,
     showLegacyModules,
@@ -60,6 +65,9 @@ export function SettingsDialog() {
     setAIApiKey,
     setAIBaseURL,
     setAIModel,
+    addCustomProvider,
+    updateCustomProvider,
+    removeCustomProvider,
     setAutoSave,
     setAutoSaveInterval,
     setShowLegacyModules,
@@ -69,6 +77,15 @@ export function SettingsDialog() {
 
   const startTour = useTourStore((s) => s.startTour);
   const [showApiKey, setShowApiKey] = useState(false);
+  const [customFormOpen, setCustomFormOpen] = useState(false);
+  const [editingCustomId, setEditingCustomId] = useState<string | null>(null);
+  const [customName, setCustomName] = useState('');
+  const [customProtocol, setCustomProtocol] = useState<AIProtocol>('openai');
+  const [customBaseURL, setCustomBaseURL] = useState('');
+  const [customDefaultModel, setCustomDefaultModel] = useState('');
+  const [customExtraModels, setCustomExtraModels] = useState('');
+  const [customApiKey, setCustomApiKey] = useState('');
+  const [customFormError, setCustomFormError] = useState('');
   const isOpen = activeModal === 'settings';
 
   // Model combobox state
@@ -129,15 +146,83 @@ export function SettingsDialog() {
     }
   }, [modelOpen]);
 
+  const activeCustom = customProviders.find((p) => p.id === aiProvider) ?? null;
+  const activeBuiltin = BUILTIN_PROVIDERS.find((p) => p.id === aiProvider) ?? null;
   const candidateModels =
     fetchedModels.length > 0
       ? fetchedModels
-      : aiProvider === 'deepseek'
-        ? ['deepseek-chat', 'deepseek-reasoner']
-        : [];
+      : activeCustom?.models.length
+        ? activeCustom.models
+        : activeBuiltin?.models ?? [];
   const filteredModels = candidateModels.filter((m) =>
     m.toLowerCase().includes(modelSearch.toLowerCase())
   );
+
+  const openNewCustomForm = () => {
+    setEditingCustomId(null);
+    setCustomName('');
+    setCustomProtocol('openai');
+    setCustomBaseURL('');
+    setCustomDefaultModel('');
+    setCustomExtraModels('');
+    setCustomApiKey('');
+    setCustomFormError('');
+    setCustomFormOpen(true);
+  };
+
+  const openEditCustomForm = (def: CustomProviderDefinition) => {
+    setEditingCustomId(def.id);
+    setCustomName(def.name);
+    setCustomProtocol(def.protocol);
+    setCustomBaseURL(def.baseURL);
+    setCustomDefaultModel(def.defaultModel);
+    setCustomExtraModels(def.models.filter((m) => m !== def.defaultModel).join(', '));
+    setCustomApiKey(aiProvider === def.id ? aiApiKey : '');
+    setCustomFormError('');
+    setCustomFormOpen(true);
+  };
+
+  const submitCustomProvider = () => {
+    if (!customName.trim()) {
+      setCustomFormError('请填写供应商名称');
+      return;
+    }
+    if (!customBaseURL.trim()) {
+      setCustomFormError('请填写 Base URL');
+      return;
+    }
+    if (!customDefaultModel.trim()) {
+      setCustomFormError('请填写默认模型名称');
+      return;
+    }
+    const extraList = customExtraModels
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (editingCustomId) {
+      updateCustomProvider(editingCustomId, {
+        name: customName,
+        protocol: customProtocol,
+        baseURL: customBaseURL,
+        defaultModel: customDefaultModel,
+        models: [customDefaultModel.trim(), ...extraList],
+        ...(customApiKey.trim() ? { apiKey: customApiKey.trim() } : {}),
+      });
+    } else {
+      addCustomProvider({
+        name: customName,
+        protocol: customProtocol,
+        baseURL: customBaseURL,
+        defaultModel: customDefaultModel,
+        models: extraList,
+        apiKey: customApiKey,
+      });
+    }
+    setCustomFormOpen(false);
+    setEditingCustomId(null);
+    setCustomFormError('');
+  };
 
   const handleLocaleChange = (newLocale: string) => {
     router.replace(pathname, { locale: newLocale });
@@ -176,22 +261,202 @@ export function SettingsDialog() {
           </div>
 
           {/* AI Configuration Tab */}
-          <TabsContent value="ai" className="px-6 pb-6 pt-4 space-y-5">
+          <TabsContent value="ai" className="max-h-[72vh] overflow-y-auto px-6 pb-6 pt-4 space-y-5">
             {/* Provider */}
             <div className="space-y-2">
-              <Label>{t('ai.provider')}</Label>
+              <div className="flex items-center justify-between gap-2">
+                <Label>{t('ai.provider')}</Label>
+                <div className="flex items-center gap-1">
+                  {activeCustom && (
+                    <>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="h-7 px-2 text-xs text-zinc-600"
+                        onClick={() => openEditCustomForm(activeCustom)}
+                        title="编辑当前自定义供应商"
+                      >
+                        <Pencil className="mr-1 h-3 w-3" />
+                        编辑
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="h-7 px-2 text-xs text-rose-600 hover:bg-rose-50 hover:text-rose-700"
+                        onClick={() => {
+                          removeCustomProvider(activeCustom.id);
+                          setCustomFormOpen(false);
+                        }}
+                        title="删除当前自定义供应商"
+                      >
+                        <Trash2 className="mr-1 h-3 w-3" />
+                        删除
+                      </Button>
+                    </>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => (customFormOpen ? setCustomFormOpen(false) : openNewCustomForm())}
+                  >
+                    <Plus className="mr-1 h-3 w-3" />
+                    添加供应商
+                  </Button>
+                </div>
+              </div>
+
               <Select value={aiProvider} onValueChange={(v) => setAIProvider(v as AIProvider)}>
                 <SelectTrigger className="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {AI_PROVIDERS.map((p) => (
-                    <SelectItem key={p.value} value={p.value}>
-                      {p.label}
-                    </SelectItem>
-                  ))}
+                  <SelectGroup>
+                    <SelectLabel>内置预设</SelectLabel>
+                    {BUILTIN_PROVIDERS.map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        {p.name}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                  {customProviders.length > 0 && (
+                    <>
+                      <SelectSeparator />
+                      <SelectGroup>
+                        <SelectLabel>自定义供应商</SelectLabel>
+                        {customProviders.map((p) => (
+                          <SelectItem key={p.id} value={p.id}>
+                            {p.name}（{p.protocol === 'openai' ? 'OpenAI 兼容' : p.protocol === 'anthropic' ? 'Anthropic 兼容' : 'Gemini 兼容'}）
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </>
+                  )}
                 </SelectContent>
               </Select>
+
+              {customFormOpen && (
+                <div className="mt-2 space-y-3 rounded-xl border border-zinc-200 bg-zinc-50/70 p-3.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                      {editingCustomId ? '编辑自定义供应商' : '添加自定义供应商（支持任意兼容接口）'}
+                    </span>
+                  </div>
+
+                  {!editingCustomId && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {CUSTOM_PROVIDER_TEMPLATES.map((tpl) => (
+                        <button
+                          key={tpl.label}
+                          type="button"
+                          onClick={() => {
+                            setCustomName(tpl.name);
+                            setCustomProtocol(tpl.protocol);
+                            setCustomBaseURL(tpl.baseURL);
+                            setCustomDefaultModel(tpl.defaultModel);
+                            setCustomExtraModels(tpl.models.filter((m) => m !== tpl.defaultModel).join(', '));
+                            setCustomFormError('');
+                          }}
+                          className="rounded-full border border-zinc-200 bg-white px-2.5 py-0.5 text-[11px] text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                        >
+                          {tpl.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <Label className="mb-1 block text-[11px]">显示名称</Label>
+                      <Input
+                        value={customName}
+                        onChange={(e) => setCustomName(e.target.value)}
+                        placeholder="如：硅基流动 / 本地 Ollama"
+                        className="h-8 bg-white text-xs dark:bg-zinc-950"
+                      />
+                    </div>
+                    <div>
+                      <Label className="mb-1 block text-[11px]">兼容协议</Label>
+                      <Select value={customProtocol} onValueChange={(v) => setCustomProtocol(v as AIProtocol)}>
+                        <SelectTrigger className="h-8 w-full bg-white text-xs dark:bg-zinc-950">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="openai">OpenAI 兼容 (/chat/completions)</SelectItem>
+                          <SelectItem value="anthropic">Anthropic 兼容</SelectItem>
+                          <SelectItem value="gemini">Gemini 兼容</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <Label className="mb-1 block text-[11px]">Base URL</Label>
+                    <Input
+                      value={customBaseURL}
+                      onChange={(e) => setCustomBaseURL(e.target.value)}
+                      placeholder="https://api.siliconflow.cn/v1"
+                      className="h-8 bg-white text-xs dark:bg-zinc-950"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <Label className="mb-1 block text-[11px]">默认模型</Label>
+                      <Input
+                        value={customDefaultModel}
+                        onChange={(e) => setCustomDefaultModel(e.target.value)}
+                        placeholder="deepseek-ai/DeepSeek-V3"
+                        className="h-8 bg-white text-xs dark:bg-zinc-950"
+                      />
+                    </div>
+                    <div>
+                      <Label className="mb-1 block text-[11px]">API Key（本地模型可留空）</Label>
+                      <Input
+                        type="password"
+                        value={customApiKey}
+                        onChange={(e) => setCustomApiKey(e.target.value)}
+                        placeholder="sk-..."
+                        className="h-8 bg-white text-xs dark:bg-zinc-950"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <Label className="mb-1 block text-[11px]">备选模型列表（逗号分隔，可选）</Label>
+                    <Input
+                      value={customExtraModels}
+                      onChange={(e) => setCustomExtraModels(e.target.value)}
+                      placeholder="Qwen/Qwen2.5-72B-Instruct, glm-4-plus"
+                      className="h-8 bg-white text-xs dark:bg-zinc-950"
+                    />
+                  </div>
+
+                  {customFormError && (
+                    <div className="text-rose-600">{customFormError}</div>
+                  )}
+
+                  <div className="flex justify-end gap-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setCustomFormOpen(false);
+                        setEditingCustomId(null);
+                      }}
+                    >
+                      取消
+                    </Button>
+                    <Button type="button" size="xs" onClick={submitCustomProvider}>
+                      保存并切换
+                    </Button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* API Key */}
@@ -224,7 +489,7 @@ export function SettingsDialog() {
               <Input
                 value={aiBaseURL}
                 onChange={(e) => setAIBaseURL(e.target.value)}
-                placeholder={aiProvider === 'deepseek' ? 'https://api.deepseek.com/v1' : 'https://api.openai.com/v1'}
+                placeholder={activeCustom?.baseURL || activeBuiltin?.baseURL || 'https://api.openai.com/v1'}
               />
             </div>
 

@@ -20,27 +20,34 @@ export function extractAIConfig(request: NextRequest): AIConfig {
   return { provider, apiKey, baseURL, model };
 }
 
+export function isLocalBaseURL(baseURL?: string): boolean {
+  if (!baseURL) return false;
+  return /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(baseURL.trim());
+}
+
 export function getModel(config: AIConfig, modelOverride?: string) {
-  if (!config.apiKey) {
+  const localEndpoint = isLocalBaseURL(config.baseURL);
+  if (!config.apiKey && !localEndpoint) {
     throw new AIConfigError('API key is required. Please configure it in Settings.');
   }
+  const effectiveKey = config.apiKey || 'local-no-key';
   const modelId = modelOverride || config.model;
 
   switch (config.provider) {
     case 'anthropic': {
-      const p = createAnthropic({ apiKey: config.apiKey, baseURL: config.baseURL || undefined });
+      const p = createAnthropic({ apiKey: effectiveKey, baseURL: config.baseURL || undefined });
       return p(modelId);
     }
     case 'gemini': {
-      const p = createGoogleGenerativeAI({ apiKey: config.apiKey, baseURL: config.baseURL || undefined });
+      const p = createGoogleGenerativeAI({ apiKey: effectiveKey, baseURL: config.baseURL || undefined });
       return p(modelId);
     }
     case 'deepseek': {
-      const p = createOpenAI({ apiKey: config.apiKey, baseURL: config.baseURL || 'https://api.deepseek.com/v1' });
+      const p = createOpenAI({ apiKey: effectiveKey, baseURL: config.baseURL || 'https://api.deepseek.com/v1' });
       return p.chat(modelId);
     }
     default: {
-      const p = createOpenAI({ apiKey: config.apiKey, baseURL: config.baseURL });
+      const p = createOpenAI({ apiKey: effectiveKey, baseURL: config.baseURL });
       return p.chat(modelId);
     }
   }
