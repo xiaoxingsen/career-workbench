@@ -354,25 +354,32 @@ function assertRuntimeModules(resourcesDir, context) {
   const standaloneDir = join(resourcesDir, 'standalone');
   const productName = context.packager.appInfo.productFilename;
   const exeName = context.electronPlatformName === 'darwin' ? productName : `${productName}.exe`;
-  const exe = context.electronPlatformName === 'darwin'
-    ? join(context.appOutDir, `${productName}.app`, 'Contents', 'MacOS', productName)
-    : join(context.appOutDir, exeName);
+  const useNode = process.env.CAREER_PROBE_WITH_NODE === '1';
+  const exe = useNode
+    ? process.execPath
+    : context.electronPlatformName === 'darwin'
+      ? join(context.appOutDir, `${productName}.app`, 'Contents', 'MacOS', productName)
+      : join(context.appOutDir, exeName);
   const script = `${RUNTIME_PROBES.join('; ')}\nconsole.log('runtime probes ok')`;
   try {
     execFileSync(exe, ['--input-type=module', '-e', script], {
       cwd: standaloneDir,
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      env: useNode ? process.env : { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
       encoding: 'utf8',
       stdio: 'pipe',
     });
   } catch (error) {
     const detail = [error?.stderr, error?.stdout, error?.message].filter(Boolean).join('\n').trim();
     throw new Error(
-      `Packaged runtime cannot import its own dependencies (${exeName} as Node):\n${detail}\n` +
+      `Packaged runtime cannot import its own dependencies (${useNode ? 'Node' : `${exeName} as Node`}):\n${detail}\n` +
         'A file list cannot prove this — fix the traced copy (see COMPLETE_PACKAGES) and rebuild.',
     );
   }
-  console.log(`  • runtime imports verified (${RUNTIME_PROBES.length} entry points)`);
+  console.log(
+    useNode
+      ? `  • runtime imports verified via Node (${RUNTIME_PROBES.length} entry points, CAREER_PROBE_WITH_NODE=1 — verify packaged executable on host before release)`
+      : `  • runtime imports verified (${RUNTIME_PROBES.length} entry points)`,
+  );
 }
 
 /** @type {import('electron-builder').Configuration} */
