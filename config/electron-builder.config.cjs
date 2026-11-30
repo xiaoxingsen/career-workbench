@@ -507,12 +507,9 @@ module.exports = {
     //
     // The cost is a UAC prompt: the installer is unsigned, so the prompt is
     // expected and is the price of writing into Program Files.
-    oneClick: false,
+    oneClick: true,
     perMachine: true,
-    allowElevation: true,
-    // A fixed destination keeps the upgrade path predictable; letting people
-    // pick a folder is what lets two copies accumulate in different places.
-    allowToChangeInstallationDirectory: false,
+    runAfterFinish: true,
     // User data (the master résumé and drafts) lives in %APPDATA% and must
     // survive both upgrades and uninstalls.
     deleteAppDataOnUninstall: false,

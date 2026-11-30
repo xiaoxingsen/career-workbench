@@ -32,8 +32,13 @@ export function Header() {
     <header className="sticky top-0 z-50 w-full border-b bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/60 dark:bg-background/95 dark:supports-[backdrop-filter]:bg-background/60">
       <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4">
         <div className="flex items-center gap-6">
-          <Link href="/career/master" className="flex items-center gap-1 text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
-            {t('common.appName')}
+          <Link href="/career/master" className="flex items-center gap-1.5 text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+            <span>{t('common.appName')}</span>
+            {process.env.NEXT_PUBLIC_APP_VERSION && (
+              <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                v{process.env.NEXT_PUBLIC_APP_VERSION}
+              </span>
+            )}
           </Link>
           <nav className="hidden md:flex items-center gap-1">
             {visibleItems.map((item) => {

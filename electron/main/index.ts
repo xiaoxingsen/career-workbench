@@ -43,6 +43,8 @@ let errorShownForGeneration = -1;
 
 function createWindow(): BrowserWindow {
   const { window: bounds } = settings.get();
+  const appVersion = app.getVersion();
+  const windowTitle = appVersion ? `${APP_DISPLAY_NAME} v${appVersion}` : APP_DISPLAY_NAME;
   const created = new BrowserWindow({
     width: bounds.width,
     height: bounds.height,
@@ -51,7 +53,7 @@ function createWindow(): BrowserWindow {
     minWidth: 940,
     minHeight: 600,
     show: false,
-    title: APP_DISPLAY_NAME,
+    title: windowTitle,
     // Window/taskbar icon. On macOS the dock icon comes from the bundle instead,
     // which in development is Electron's own — app.dock.setIcon() below fixes that.
     icon: resolveResourceFile('build', 'icon.png'),
@@ -66,6 +68,12 @@ function createWindow(): BrowserWindow {
 
   if (bounds.maximized) created.maximize();
   created.once('ready-to-show', () => created.show());
+  created.on('page-title-updated', (event, nextTitle) => {
+    if (appVersion && !nextTitle.includes(`v${appVersion}`)) {
+      event.preventDefault();
+      created.setTitle(windowTitle);
+    }
+  });
 
   // Keep external links out of the app window.
   created.webContents.setWindowOpenHandler(({ url }) => {
