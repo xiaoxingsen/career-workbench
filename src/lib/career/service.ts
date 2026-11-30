@@ -1848,3 +1848,154 @@ export async function startDraftInterview(
   }
   return { sessionId };
 }
+
+// ───────────── master résumé direct export (whole or multi-select) ─────────────
+
+/** Selects master facts for whole-resume or section/bullet subset export, preserving section headers for picked bullets. */
+export function filterFactsForExport(
+  facts: Fact[],
+  options: { sections?: string[]; factIds?: string[] } = {},
+): Fact[] {
+  const active = facts.filter((f) => !f.archived);
+  const pickedIds = new Set((options.factIds ?? []).map((s) => s.trim()).filter(Boolean));
+  const pickedSections = new Set((options.sections ?? []).map((s) => s.trim()).filter(Boolean));
+
+  if (pickedIds.size > 0) {
+    const selectedGroups = new Set<string>();
+    for (const f of active) {
+      if (pickedIds.has(f.id)) {
+        selectedGroups.add(`${f.section}\u0000${f.group}`);
+      }
+    }
+    return active.filter((f) => {
+      if (pickedIds.has(f.id)) return true;
+      if (f.kind === 'header' && selectedGroups.has(`${f.section}\u0000${f.group}`)) return true;
+      return false;
+    });
+  }
+
+  if (pickedSections.size > 0) {
+    return active.filter((f) => pickedSections.has(f.section));
+  }
+
+  return active;
+}
+
+function formatMasterMarkdown(selectedFacts: Fact[]): string {
+  const lines: string[] = [];
+  let lastSection = '';
+  let lastGroup = '';
+  for (const fact of selectedFacts) {
+    if (fact.section !== lastSection) {
+      if (lines.length > 0) lines.push('');
+      lines.push(`## ${fact.section}`);
+      lastSection = fact.section;
+      lastGroup = '';
+    }
+    if (fact.kind === 'header') {
+      lines.push('');
+      lines.push(`### ${fact.text}`);
+      lastGroup = fact.group;
+      continue;
+    }
+    if (fact.section !== '基本信息' && fact.group && fact.group !== lastGroup && fact.group !== fact.section) {
+      lines.push(`### ${fact.group}`);
+      lastGroup = fact.group;
+    }
+    lines.push(fact.kind === 'field' ? `- ${fact.text}` : `- ${fact.text}`);
+  }
+  return `${lines.join('\n').trim()}\n`;
+}
+
+/** Exports either the full master résumé or user-checked sections/items as PDF, Word, or Markdown. */
+export async function exportMasterResume(
+  userId: string,
+  options: {
+    format: 'pdf' | 'docx' | 'md';
+    sections?: string[];
+    factIds?: string[];
+    template?: string;
+  },
+): Promise<{ bytes: Buffer; fileName: string; contentType: string }> {
+  await dbReady;
+  const latest = await getMaster(userId);
+  if (!latest) throw new Error('母简历为空，请先导入或添加内容后再导出');
+
+  const allFacts = (latest.facts as Fact[]) ?? [];
+  const selected = filterFactsForExport(allFacts, {
+    sections: options.sections,
+    factIds: options.factIds,
+  });
+  if (selected.length === 0) {
+    throw new Error('请至少勾选一条要导出的内容');
+  }
+
+  const isSubset =
+    ((options.factIds?.length ?? 0) > 0 || (options.sections?.length ?? 0) > 0) &&
+    selected.length < allFacts.filter((f) => !f.archived).length;
+  const suffix = isSubset ? '_节选' : '';
+  const nameFact = allFacts.find((f) => f.kind === 'field' && f.group === '姓名');
+  const fullName = nameFact ? nameFact.text.replace(/^姓名[：:]\s*/, '').trim() : '';
+  const baseName = `${fullName ? `${fullName}_` : ''}母简历${suffix}`;
+
+  if (options.format === 'md') {
+    const md = formatMasterMarkdown(selected);
+    return {
+      bytes: Buffer.from(md, 'utf8'),
+      fileName: `${baseName}.md`,
+      contentType: 'text/markdown; charset=utf-8',
+    };
+  }
+
+  const picks: Pick[] = selected
+    .filter((f) => f.kind !== 'header')
+    .map((f) => ({
+      factId: f.id,
+      text: f.text,
+      original: f.text,
+      reason: '母简历导出',
+      requirementIds: [],
+    }));
+  const targetRole =
+    allFacts.find((f) => f.kind === 'field' && f.group === '求职意向')?.text.replace(/^求职意向[：:]\s*/, '').trim() ||
+    '个人简历';
+  const sections = buildSections(selected, picks, targetRole);
+  const template = options.template || DEFAULT_TEMPLATE;
+  const resumeObj = {
+    id: crypto.randomUUID(),
+    userId,
+    title: baseName,
+    template,
+    themeConfig: THEME_CONFIG,
+    isDefault: false,
+    language: 'zh',
+    shareToken: null,
+    isPublic: false,
+    sharePassword: null,
+    viewCount: 0,
+    createdAt: now(),
+    updatedAt: now(),
+    sections,
+  } as unknown as ResumeRow;
+
+  if (options.format === 'docx') {
+    const { generateDocxBuffer } = await import('@/app/api/resume/[id]/export/docx');
+    const bytes = await generateDocxBuffer(resumeObj);
+    return {
+      bytes,
+      fileName: `${baseName}.docx`,
+      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    };
+  }
+
+  const [{ generateHtml }, { generatePdf }] = await Promise.all([
+    import('@/app/api/resume/[id]/export/builders'),
+    import('@/lib/pdf/generate-pdf'),
+  ]);
+  const bytes = await generatePdf(await generateHtml(resumeObj, true));
+  return {
+    bytes,
+    fileName: `${baseName}.pdf`,
+    contentType: 'application/pdf',
+  };
+}

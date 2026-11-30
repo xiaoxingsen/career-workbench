@@ -98,6 +98,64 @@ export async function downloadMasterBackup(scope: 'bundle' | 'master' = 'bundle'
   return name;
 }
 
+/** Downloads whole or section/item-selected master résumé as PDF, Word, or Markdown. */
+export async function downloadMasterResume(options: {
+  format: 'pdf' | 'docx' | 'md';
+  sections?: string[];
+  factIds?: string[];
+  template?: string;
+}): Promise<string> {
+  const res = await fetch('/api/career/master/export-resume', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...localHeaders() },
+    body: JSON.stringify(options),
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || '导出简历失败');
+  }
+  const disposition = res.headers.get('content-disposition') ?? '';
+  const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1] ?? /filename="?([^";]+)"?/.exec(disposition)?.[1];
+  const fallback = `母简历.${options.format}`;
+  const name = encoded ? decodeURIComponent(encoded) : fallback;
+  const url = URL.createObjectURL(await res.blob());
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = name;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  return name;
+}
+
+/** Downloads a live draft directly (whole or section-filtered) before/without finalizing. */
+export async function downloadDraftResume(
+  resumeId: string,
+  format: 'pdf' | 'docx',
+  sectionIds?: string[],
+): Promise<string> {
+  const query = new URLSearchParams({ format });
+  if (sectionIds && sectionIds.length > 0) query.set('sections', sectionIds.join(','));
+  const res = await fetch(`/api/resume/${resumeId}/export?${query.toString()}`, { headers: localHeaders() });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || '导出草稿失败');
+  }
+  const disposition = res.headers.get('content-disposition') ?? '';
+  const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1] ?? /filename="?([^";]+)"?/.exec(disposition)?.[1];
+  const name = encoded ? decodeURIComponent(encoded) : `岗位简历草稿.${format}`;
+  const url = URL.createObjectURL(await res.blob());
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = name;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  return name;
+}
+
 export const formatTime = (value: string | Date) => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { hour12: false });

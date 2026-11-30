@@ -42,6 +42,23 @@ export async function GET(request: NextRequest) {
         break;
       }
 
+      case 'deepseek': {
+        const effectiveBaseURL = (baseURL || 'https://api.deepseek.com/v1').replace(/\/$/, '');
+        const fallback = [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }];
+        try {
+          const res = await fetch(`${effectiveBaseURL}/models`, {
+            headers: { Authorization: `Bearer ${apiKey}` },
+          });
+          if (!res.ok) return Response.json({ models: fallback });
+          const data = await res.json();
+          const list = (data.data ?? data ?? []).map((m: { id: string }) => ({ id: m.id }));
+          models = list.length > 0 ? list : fallback;
+        } catch {
+          models = fallback;
+        }
+        break;
+      }
+
       default: {
         // openai
         const effectiveBaseURL = baseURL || 'https://api.openai.com/v1';

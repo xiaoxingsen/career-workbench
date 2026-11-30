@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 
-export type AIProvider = 'openai' | 'anthropic' | 'gemini';
+export type AIProvider = 'openai' | 'deepseek' | 'anthropic' | 'gemini';
 
 interface SettingsStore {
   // AI settings
@@ -40,6 +40,7 @@ interface ProviderConfig {
 
 const PROVIDER_DEFAULTS: Record<AIProvider, ProviderConfig> = {
   openai: { baseURL: 'https://api.openai.com/v1', model: 'gpt-4o', apiKey: '' },
+  deepseek: { baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-chat', apiKey: '' },
   anthropic: { baseURL: 'https://api.anthropic.com', model: 'claude-sonnet-4-20250514', apiKey: '' },
   gemini: { baseURL: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.0-flash', apiKey: '' },
 };

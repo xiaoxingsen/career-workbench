@@ -5,7 +5,7 @@ import {
   APP_PRODUCT_NAME,
   RELEASE_REPOSITORY,
 } from './app-identity';
-import { app, BrowserWindow, ipcMain, nativeImage, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, shell } from 'electron';
 import {
   getAppRoot,
   getAssetRoot,
@@ -53,6 +53,7 @@ function createWindow(): BrowserWindow {
     minWidth: 940,
     minHeight: 600,
     show: false,
+    autoHideMenuBar: true,
     title: windowTitle,
     // Window/taskbar icon. On macOS the dock icon comes from the bundle instead,
     // which in development is Electron's own — app.dock.setIcon() below fixes that.
@@ -67,6 +68,9 @@ function createWindow(): BrowserWindow {
   });
 
   if (bounds.maximized) created.maximize();
+  if (process.platform !== 'darwin') {
+    created.removeMenu();
+  }
   created.once('ready-to-show', () => created.show());
   created.on('page-title-updated', (event, nextTitle) => {
     if (appVersion && !nextTitle.includes(`v${appVersion}`)) {
@@ -259,6 +263,10 @@ app.on('second-instance', () => {
 app.whenReady().then(async () => {
   // whenReady still resolves in the losing instance; quitting is asynchronous.
   if (!hasSingleInstanceLock) return;
+
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null);
+  }
 
   initDataPath(isDevelopment);
 

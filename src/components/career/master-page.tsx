@@ -7,8 +7,10 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Notice } from './notice';
 import { CONFLICT_TYPE, Sources, StatusBadge } from './sources';
+import { ExperienceOptimizer } from './experience-optimizer';
+import { MasterExportModal } from './master-export-modal';
 import { EDITED_NOTE } from '@/lib/career/types';
-import { downloadMasterBackup, formatTime, post, put, request } from '@/lib/career/client';
+import { downloadMasterBackup, post, put, request } from '@/lib/career/client';
 import type { Conflict, Fact } from '@/lib/career/types';
 
 /**
@@ -56,6 +58,7 @@ export function MasterPage() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [edit, setEdit] = useState<{ id: string; text: string } | null>(null);
   const [showHidden, setShowHidden] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   /** The backup file picker: same page, separate input, because the two imports mean different things. */
   const restoreInput = useRef<HTMLInputElement>(null);
@@ -240,14 +243,56 @@ export function MasterPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-zinc-900 dark:text-foreground">母简历</h1>
-        {master && (
-          <p className="mt-1 text-sm text-zinc-500">
-            第 {master.revision} 次修订 · {formatTime(master.createdAt)} · {master.note || '初始版本'} · 共 {visible.length} 段（已确认 {visible.filter((fact) => fact.confirmed).length}，暂用待核准{' '}
-            {visible.filter((fact) => fact.provisional).length}，待核实 {visible.filter((fact) => !fact.confirmed && !fact.provisional).length}）
-          </p>
-        )}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="text-2xl font-bold text-zinc-900 dark:text-foreground">母简历</h1>
+          {master && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="rounded-full bg-zinc-100 px-2.5 py-0.5 font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                共 {visible.length} 条
+              </span>
+              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                已确认 {visible.filter((fact) => fact.confirmed).length}
+              </span>
+              {visible.some((fact) => !fact.confirmed || fact.provisional) && (
+                <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                  待核准 {visible.filter((fact) => !fact.confirmed || fact.provisional).length}
+                </span>
+              )}
+              <span
+                title={master.note || `修订 v${master.revision}`}
+                className="rounded-full border border-zinc-200 px-2 py-0.5 text-zinc-400 dark:border-zinc-800"
+              >
+                v{master.revision}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" onClick={() => setExportOpen(true)} disabled={busy || !master}>
+            导出简历
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void exportBackup('bundle')} disabled={busy || !master}>
+            全量备份
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void exportBackup('master')} disabled={busy || !master}>
+            备份母简历
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => restoreInput.current?.click()} disabled={busy}>
+            导入恢复
+          </Button>
+          <input
+            ref={restoreInput}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) void restoreBackup(file);
+            }}
+          />
+        </div>
       </div>
 
       {error && (
@@ -264,42 +309,13 @@ export function MasterPage() {
 
       {loaded && !master && (
         <div className="rounded-xl border-2 border-dashed border-zinc-200 px-6 py-10 text-center dark:border-zinc-700">
-          <p className="text-zinc-700 dark:text-zinc-300">还没有母简历。先把旧简历导进来，应用会把同一段经历合并，并列出互相矛盾的写法。</p>
-          <p className="mt-1 text-sm text-zinc-500">支持 .docx、文字版 .pdf、.md/.txt；也可以直接粘贴文字。</p>
+          <p className="text-zinc-700 dark:text-zinc-300">还没有母简历，请先导入旧简历或直接粘贴内容。</p>
+          <p className="mt-1 text-sm text-zinc-500">支持 .docx、文字版 .pdf、.md/.txt。</p>
         </div>
       )}
 
       <section className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
-        <h2 className="mb-1 text-sm font-semibold text-zinc-800 dark:text-zinc-200">备份与恢复</h2>
-        <p className="mb-3 text-sm text-zinc-500">
-          支持导出「全量工作台备份」（含母简历、目标岗位、草稿、定稿内容、投递台账与技能成长）或「仅母简历备份」，重装／换机后可按需选择「恢复全部工作台」或「仅恢复母简历」（不包含模型密钥和本机绝对路径）。
-        </p>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => void exportBackup('bundle')} disabled={busy || !master}>
-            导出全量工作台备份
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => void exportBackup('master')} disabled={busy || !master}>
-            仅导出母简历
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => restoreInput.current?.click()} disabled={busy}>
-            从备份恢复…
-          </Button>
-          <input
-            ref={restoreInput}
-            type="file"
-            accept="application/json,.json"
-            className="hidden"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (file) void restoreBackup(file);
-            }}
-          />
-          <span className="text-xs text-zinc-500">兼容 v1 母简历备份与 v2 全量工作台备份 (.json)</span>
-        </div>
-      </section>
-
-      <section className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
-        <h2 className="mb-3 text-sm font-semibold text-zinc-800 dark:text-zinc-200">导入旧材料或补充内容</h2>
+        <h2 className="mb-3 text-sm font-semibold text-zinc-800 dark:text-zinc-200">导入材料或补充内容</h2>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" disabled={busy} onClick={() => fileInput.current?.click()}>
             选择文件（可多选）
@@ -312,13 +328,8 @@ export function MasterPage() {
             onChange={(event) => setContext(event.target.value === 'project' ? 'project' : 'resume')}
           >
             <option value="resume">简历材料</option>
-            <option value="project">项目说明（只取功能清单与验证状态）</option>
+            <option value="project">项目说明（提取功能与验证）</option>
           </select>
-          <span className="text-xs text-zinc-500">
-            {context === 'resume'
-              ? '同一简历的 Word 和 PDF 可以一起导入，会自动合并出处。'
-              : '只读「功能清单」和「验证状态」两节，内容先记为待确认，核实后才进岗位稿。'}
-          </span>
         </div>
         <details className="mt-3">
           <summary className="cursor-pointer text-sm text-zinc-600 dark:text-zinc-400">直接粘贴文字</summary>
@@ -437,6 +448,13 @@ export function MasterPage() {
           )}
         </>
       )}
+
+      <MasterExportModal
+        open={exportOpen}
+        facts={master?.facts ?? []}
+        onClose={() => setExportOpen(false)}
+        onDone={(msg) => setMessage(msg)}
+      />
     </div>
   );
 }
@@ -526,6 +544,7 @@ function FactList(props: {
 
 function FactRow({ fact, expanded, edit, onExpand, onEdit, onSave, onToggleConfirm, onHide }: { fact: Fact } & Omit<Parameters<typeof FactList>[0], 'facts' | 'flat' | 'onCancel'>) {
   const [saving, setSaving] = useState(false);
+  const [optimizing, setOptimizing] = useState(false);
   const open = expanded === fact.id;
   const editing = edit?.id === fact.id;
   return (
@@ -533,7 +552,7 @@ function FactRow({ fact, expanded, edit, onExpand, onEdit, onSave, onToggleConfi
       {editing ? (
         <div className="space-y-2">
           <Textarea autoFocus value={edit!.text} rows={3} onChange={(event) => onEdit({ id: fact.id, text: event.target.value })} />
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button
               size="xs"
               disabled={saving || !edit!.text.trim()}
@@ -545,39 +564,85 @@ function FactRow({ fact, expanded, edit, onExpand, onEdit, onSave, onToggleConfi
             >
               保存修改
             </Button>
-            <Button size="xs" variant="ghost" onClick={() => onEdit(null)}>
+            {fact.kind === 'bullet' && (
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => setOptimizing((v) => !v)}
+              >
+                AI 去味优化
+              </Button>
+            )}
+            <Button size="xs" variant="ghost" onClick={() => { setOptimizing(false); onEdit(null); }}>
               取消
             </Button>
           </div>
+          {optimizing && (
+            <ExperienceOptimizer
+              text={edit!.text}
+              section={fact.section}
+              group={fact.group}
+              onApply={(optimized) => {
+                onEdit({ id: fact.id, text: optimized });
+                setOptimizing(false);
+              }}
+              onClose={() => setOptimizing(false)}
+            />
+          )}
         </div>
       ) : (
-        <div className="flex items-start gap-3">
-          <div className="min-w-0 flex-1">
-            <span className={fact.kind === 'field' ? 'text-sm' : fact.kind === 'bullet' ? 'text-sm leading-6' : 'text-sm'}>{fact.text}</span>
-            {(fact.provisional || (fact.note && fact.note !== '既有简历原文')) && <span className="ml-2 text-xs text-zinc-400">{fact.note}</span>}
-            {open && (
-              <div className="mt-1">
-                <Sources sources={fact.sources} delivery={fact.kind === 'bullet' ? fact.delivery : undefined} />
-              </div>
-            )}
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <StatusBadge fact={fact} />
-            <Button variant="ghost" size="icon-xs" title={open ? '收起来源' : '查看来源'} onClick={() => onExpand(open ? null : fact.id)}>
-              {open ? '▲' : '▼'}
-            </Button>
-            <Button variant="ghost" size="icon-xs" title="修改这段文字" onClick={() => onEdit({ id: fact.id, text: fact.text })}>
-              ✎
-            </Button>
-            {!fact.provisional && (
-              <Button variant="ghost" size="icon-xs" title={fact.confirmed ? '标为待核实：岗位稿不再使用' : '确认：岗位稿可以使用'} onClick={() => onToggleConfirm(fact)}>
-                {fact.confirmed ? '✓' : '○'}
+        <div>
+          <div className="flex items-start gap-3">
+            <div className="min-w-0 flex-1">
+              <span className={fact.kind === 'field' ? 'text-sm' : fact.kind === 'bullet' ? 'text-sm leading-6' : 'text-sm'}>{fact.text}</span>
+              {(fact.provisional || (fact.note && fact.note !== '既有简历原文')) && <span className="ml-2 text-xs text-zinc-400">{fact.note}</span>}
+              {open && (
+                <div className="mt-1">
+                  <Sources sources={fact.sources} delivery={fact.kind === 'bullet' ? fact.delivery : undefined} />
+                </div>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <StatusBadge fact={fact} />
+              {fact.kind === 'bullet' && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="h-6 px-1.5 text-[11px] text-sky-700 hover:bg-sky-50 dark:text-sky-300"
+                  title="多风格 AI 去味优化"
+                  onClick={() => setOptimizing((v) => !v)}
+                >
+                  AI 优化
+                </Button>
+              )}
+              <Button variant="ghost" size="icon-xs" title={open ? '收起来源' : '查看来源'} onClick={() => onExpand(open ? null : fact.id)}>
+                {open ? '▲' : '▼'}
               </Button>
-            )}
-            <Button variant="ghost" size="icon-xs" title="从母简历隐藏（可恢复）" onClick={() => onHide(fact)}>
-              ×
-            </Button>
+              <Button variant="ghost" size="icon-xs" title="修改这段文字" onClick={() => onEdit({ id: fact.id, text: fact.text })}>
+                ✎
+              </Button>
+              {!fact.provisional && (
+                <Button variant="ghost" size="icon-xs" title={fact.confirmed ? '标为待核实：岗位稿不再使用' : '确认：岗位稿可以使用'} onClick={() => onToggleConfirm(fact)}>
+                  {fact.confirmed ? '✓' : '○'}
+                </Button>
+              )}
+              <Button variant="ghost" size="icon-xs" title="从母简历隐藏（可恢复）" onClick={() => onHide(fact)}>
+                ×
+              </Button>
+            </div>
           </div>
+          {optimizing && (
+            <ExperienceOptimizer
+              text={fact.text}
+              section={fact.section}
+              group={fact.group}
+              onApply={async (optimized) => {
+                await onSave(fact.id, optimized);
+                setOptimizing(false);
+              }}
+              onClose={() => setOptimizing(false)}
+            />
+          )}
         </div>
       )}
     </div>
@@ -591,6 +656,7 @@ function AddParagraph({ groups, revision, disabled, onAdded }: { groups: string[
   const [text, setText] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [optimizing, setOptimizing] = useState(false);
 
   const submit = async () => {
     setBusy(true);
@@ -599,6 +665,7 @@ function AddParagraph({ groups, revision, disabled, onAdded }: { groups: string[
       await post('/api/career/master/append', { baseRevision: revision, section, group, kind, text });
       setText('');
       setGroup('');
+      setOptimizing(false);
       await onAdded();
     } catch (err) {
       setError(err instanceof Error ? err.message : '添加失败');
@@ -609,7 +676,7 @@ function AddParagraph({ groups, revision, disabled, onAdded }: { groups: string[
 
   return (
     <section className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
-      <h2 className="mb-3 text-sm font-semibold text-zinc-800 dark:text-zinc-200">补写一段新经历</h2>
+      <h2 className="mb-3 text-sm font-semibold text-zinc-800 dark:text-zinc-200">新增工作经历 / 段落</h2>
       <div className="grid gap-3 sm:grid-cols-3">
         <div>
           <Label>章节</Label>
@@ -622,7 +689,7 @@ function AddParagraph({ groups, revision, disabled, onAdded }: { groups: string[
         </div>
         <div>
           <Label>所属经历</Label>
-          <Input list="career-groups" value={group} onChange={(event) => setGroup(event.target.value)} placeholder="新经历直接写标题，如：产品经理｜某某公司　2026.01—至今" />
+          <Input list="career-groups" value={group} onChange={(event) => setGroup(event.target.value)} placeholder="如：产品经理｜某某公司　2026.01—至今" />
           <datalist id="career-groups">
             {groups.map((name) => (
               <option key={name} value={name} />
@@ -641,15 +708,40 @@ function AddParagraph({ groups, revision, disabled, onAdded }: { groups: string[
           </div>
         </div>
       </div>
-      <Textarea className="mt-3" rows={3} value={text} onChange={(event) => setText(event.target.value)} placeholder="像写工作记录一样写。有数字就带上单位和时间；是方案、试点还是已上线，照实写。" />
+      <Textarea className="mt-3" rows={3} value={text} onChange={(event) => setText(event.target.value)} placeholder="写下真实做过的事、指标或结果，可先点下方「AI 去味优化」调整风格后再存入。" />
+      {optimizing && kind === 'bullet' && (
+        <ExperienceOptimizer
+          text={text}
+          section={section}
+          group={group}
+          onApply={(optimized) => {
+            setText(optimized);
+            setOptimizing(false);
+          }}
+          onClose={() => setOptimizing(false)}
+        />
+      )}
       {error && (
         <div className="mt-2">
           <Notice tone="error">{error}</Notice>
         </div>
       )}
-      <Button className="mt-3" size="sm" disabled={disabled || busy || !text.trim()} onClick={() => void submit()}>
-        加入母简历
-      </Button>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button size="sm" disabled={disabled || busy || !text.trim()} onClick={() => void submit()}>
+          加入母简历
+        </Button>
+        {kind === 'bullet' && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={disabled || busy || !text.trim()}
+            onClick={() => setOptimizing((v) => !v)}
+          >
+            AI 去味优化
+          </Button>
+        )}
+      </div>
     </section>
   );
 }

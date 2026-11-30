@@ -187,16 +187,24 @@ function parseRawProposalArray(raw: string): Array<{ factId?: string; requiremen
   }
 }
 
+export const DE_AI_WRITING_RULES = [
+  '去 AI 味强制约束（必须严格遵守）：',
+  '1. 禁用以下高频 AI 套话与大词：赋能、抓手、闭环、沉淀、矩阵、生态、维度、深度、全面、显著提升、有效推动、充分展现、旨在、致力、全链路、高屋建瓴、卓越、进一步、夯实、助力、不仅…而且…、通过…实现了…。',
+  '2. 改用真人实干口吻的常用具体动词：如「梳理、搭了、改了、跑通、压到、对齐、上线、推进、核对、排查、把…从 X 降到 Y」，直接写清楚“干了什么具体活、解决了什么具体卡点、结果是什么”。',
+  '3. 句子要短、实、干脆，像有经验的从业者自己写的简历条目，不要堆砌抽象形容词和排比四字格。',
+  '4. 严禁虚构数字，严禁把参与/协助夸大为主导/独立，严禁把方案/试点夸大为已上线。',
+].join('\n');
+
 function buildPrompt(facts: Fact[], requirements: Requirement[]): string {
   const paragraphs = facts.map((fact) => ({ id: fact.id, experience: fact.group, text: fact.text, delivery: fact.delivery }));
   const sentences = requirements.map((requirement) => ({ id: requirement.id, kind: requirement.kind, text: requirement.text }));
   return [
     '你在帮一位求职者把已确认的简历段落对应到招聘要求，并改写句子。',
-    '规则：',
+    DE_AI_WRITING_RULES,
+    '额外规则：',
     '1. 只能使用给定段落里的信息，不得新增事实、数字、客户名或成果。',
-    '2. 数字与单位、否定词、范围词（全部/任何/零）必须与原句完全一致；参与不能写成主导，试点/方案不能写成已上线，团队成绩不能写成个人独立达成。',
-    '3. 每个段落最多输出一次；只输出你有把握的对应。',
-    '4. 只输出 JSON 数组，不要解释。每个元素形如',
+    '2. 数字与单位、否定词、范围词（全部/任何/零）必须与原句完全一致；每个段落最多输出一次。',
+    '3. 只输出 JSON 数组，不要解释。每个元素形如',
     '   {"factId":"段落 id","requirementId":"要求 id","text":"改写后的句子","reason":"一句话说明为何对应与修改点"}',
     '',
     '招聘要求：',
@@ -317,7 +325,7 @@ export async function suggestSingleProposal(
   const prompt = [
     `你在协助求职者改写一条简历句子，目标岗位是「${jobContext.company} · ${jobContext.title}」。`,
     `改写风格要求：${STYLE_INSTRUCTIONS[style]}`,
-    '严格约束：不得虚构数字、不得把参与写成主导、不得把试点/方案写成已上线、不得把团队成绩写成个人独立达成。',
+    DE_AI_WRITING_RULES,
     '只输出一个 JSON 对象：{"text":"改写后的句子","reason":"一句话说明修改理由"}',
     '',
     `原句：${fact.text}`,
@@ -464,4 +472,100 @@ export async function suggestSkillFusionProposals(
   } catch {
     return [];
   }
+}
+
+export type ExperienceOptimizeStyle = 'natural' | 'result' | 'star' | 'senior' | 'concise';
+
+export const EXPERIENCE_OPTIMIZE_STYLES: Array<{
+  value: ExperienceOptimizeStyle;
+  label: string;
+  hint: string;
+}> = [
+  { value: 'natural', label: '大白话干练', hint: '去掉官话和 AI 腔，像干练真人自己写的' },
+  { value: 'result', label: '结果优先', hint: '先讲做成的事或指标变化，再讲怎么做的' },
+  { value: 'star', label: 'STAR 复盘', hint: '写清起因/动作/结果，因果明确不生硬' },
+  { value: 'senior', label: '资深视角', hint: '突出取舍依据与跨方推进，不夸大职权' },
+  { value: 'concise', label: '精简一句', hint: '只留主谓宾和核心事实，一针见血' },
+];
+
+const EXPERIENCE_STYLE_PROMPTS: Record<ExperienceOptimizeStyle, string> = {
+  natural:
+    '用有工作经验的人自己写简历的口吻来改：口语化但干脆利落，动作和结果直接说清楚，绝不端着，绝不用 AI 八股文。',
+  result:
+    '把这句话改成结果优先结构：开头直接点出交付物、业务改善或量化变化（只准用原句已有数字，禁止编造新数字），后面紧跟关键动作。',
+  star:
+    '按「当时的实际问题/目标 → 自己动手做了什么 → 最后带来什么结果」的自然叙事顺序重组，读起来顺畅真实，不生搬硬套标签词。',
+  senior:
+    '把重点放到“为什么这么做、做了什么取舍或协同”，体现判断力和负责感；严禁把参与/配合拔高成主导/独立。',
+  concise:
+    '大刀阔斧删掉修饰语、铺垫和虚词，尽量压缩成一句话直给核心动作、范围和事实结果。',
+};
+
+export interface OptimizeExperienceOutcome {
+  original: string;
+  suggested: string;
+  style: ExperienceOptimizeStyle;
+  reason: string;
+  riskFlags: ProposalRiskFlag[];
+}
+
+/** Optimizes a new or existing resume bullet in a chosen de-AI-ified style. */
+export async function optimizeExperienceText(
+  model: LanguageModel,
+  input: {
+    text: string;
+    section?: string;
+    group?: string;
+    style: ExperienceOptimizeStyle;
+  },
+): Promise<OptimizeExperienceOutcome> {
+  const original = input.text.trim();
+  if (!original) {
+    throw new Error('请先填写需要优化的工作经历内容');
+  }
+  const style = input.style;
+  const prompt = [
+    '你在帮一位求职者打磨母简历里的一条个人经历描述（不针对某个具体岗位，重在真实、人味、有说服力）。',
+    `当前要求风格：${EXPERIENCE_STYLE_PROMPTS[style]}`,
+    DE_AI_WRITING_RULES,
+    '请仅输出一个 JSON 对象，不要任何多余解释：',
+    '{"text":"优化后的完整句子","reason":"用十几个字说明改得更好的地方"}',
+    '',
+    input.section ? `所属板块：${input.section}` : '',
+    input.group ? `所属经历：${input.group}` : '',
+    `原句：${original}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const result = await generateText({
+    model,
+    prompt,
+    abortSignal: AbortSignal.timeout(30000),
+  });
+
+  const start = result.text.indexOf('{');
+  const end = result.text.lastIndexOf('}');
+  let suggested = '';
+  let reason = EXPERIENCE_OPTIMIZE_STYLES.find((s) => s.value === style)?.hint ?? '已完成去 AI 味优化';
+  if (start >= 0 && end > start) {
+    try {
+      const parsed = JSON.parse(result.text.slice(start, end + 1)) as { text?: string; reason?: string };
+      if (typeof parsed.text === 'string') suggested = parsed.text.trim();
+      if (typeof parsed.reason === 'string' && parsed.reason.trim()) reason = parsed.reason.trim().slice(0, 200);
+    } catch {
+      // fallback below
+    }
+  }
+  if (!suggested) {
+    suggested = original;
+  }
+
+  return {
+    original,
+    suggested,
+    style,
+    reason,
+    riskFlags: inspectRewriteRisks(original, suggested),
+  };
 }

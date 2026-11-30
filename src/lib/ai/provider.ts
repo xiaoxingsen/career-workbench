@@ -13,8 +13,10 @@ export interface AIConfig {
 export function extractAIConfig(request: NextRequest): AIConfig {
   const provider = request.headers.get('x-provider') || 'openai';
   const apiKey = request.headers.get('x-api-key') || '';
-  const baseURL = request.headers.get('x-base-url') || 'https://api.openai.com/v1';
-  const model = request.headers.get('x-model') || 'gpt-4o';
+  const defaultBaseURL = provider === 'deepseek' ? 'https://api.deepseek.com/v1' : 'https://api.openai.com/v1';
+  const defaultModel = provider === 'deepseek' ? 'deepseek-chat' : 'gpt-4o';
+  const baseURL = request.headers.get('x-base-url') || defaultBaseURL;
+  const model = request.headers.get('x-model') || defaultModel;
   return { provider, apiKey, baseURL, model };
 }
 
@@ -33,6 +35,10 @@ export function getModel(config: AIConfig, modelOverride?: string) {
       const p = createGoogleGenerativeAI({ apiKey: config.apiKey, baseURL: config.baseURL || undefined });
       return p(modelId);
     }
+    case 'deepseek': {
+      const p = createOpenAI({ apiKey: config.apiKey, baseURL: config.baseURL || 'https://api.deepseek.com/v1' });
+      return p.chat(modelId);
+    }
     default: {
       const p = createOpenAI({ apiKey: config.apiKey, baseURL: config.baseURL });
       return p.chat(modelId);
@@ -44,7 +50,7 @@ export function getModel(config: AIConfig, modelOverride?: string) {
  * Returns providerOptions for JSON mode — only applicable to OpenAI-compatible providers.
  */
 export function getJsonProviderOptions(config: AIConfig) {
-  if (config.provider === 'openai') {
+  if (config.provider === 'openai' || config.provider === 'deepseek') {
     return { openai: { response_format: { type: 'json_object' as const } } };
   }
   return {} as Record<string, never>;

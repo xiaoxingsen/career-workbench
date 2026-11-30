@@ -37,7 +37,7 @@ import { FileCheckPanel } from './file-check-panel';
 import { ProposalCard } from './proposal-card';
 import { ProvisionalModal, type UnconfirmedItem } from './provisional-modal';
 import { ALL_TEMPLATES, TEMPLATE_GROUPS, templateLabel } from '@/lib/career/templates';
-import { downloadFinal, formatTime, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
+import { downloadDraftResume, downloadFinal, formatTime, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
 import type { Draft, Evidence, Fact, Overrides, Pick, ProposalStyle, Requirement, RewriteProposal } from '@/lib/career/types';
 
 export interface DraftView extends Draft {
@@ -403,7 +403,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
       )}
       {draft.editedInEditor && (
         <Notice tone="info">
-          你在完整编辑器中调整过这版简历。两个入口已共享同一修订号（rev {draft.revision}），标题与正文修改均可同步保留。
+          你在完整编辑器中的修改已同步保存，可随时直接导出或定稿。
         </Notice>
       )}
 
@@ -720,7 +720,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           <div className="flex max-h-[44%] flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
             <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-2 dark:border-zinc-800">
               <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">AI 改写提案（Ticket 08）</h3>
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">AI 改写提案</h3>
                 {pendingProposals.length > 0 && (
                   <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800 dark:bg-sky-950 dark:text-sky-300">
                     {pendingProposals.length} 条待审
@@ -806,17 +806,49 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           <div className="space-y-2 border-t border-zinc-200 p-3 text-xs dark:border-zinc-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                定稿与导出（{finals.length} 个定稿版本）
+                导出与定稿{finals.length > 0 ? `（${finals.length} 个定稿）` : ''}
               </span>
-              {resume && (
-                <button
-                  type="button"
-                  className="text-sky-700 underline-offset-2 hover:underline dark:text-sky-300"
-                  onClick={() => setSelectiveOpen((v) => !v)}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() =>
+                    void downloadDraftResume(
+                      draft.resumeId,
+                      'pdf',
+                      selectiveOpen ? selectedExportSections : undefined,
+                    ).catch((err) => setError(err.message))
+                  }
                 >
-                  {selectiveOpen ? '收起小节筛选' : '按勾选小节导出'}
-                </button>
-              )}
+                  <Download className="mr-1 h-3 w-3" />
+                  导出 PDF
+                </Button>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() =>
+                    void downloadDraftResume(
+                      draft.resumeId,
+                      'docx',
+                      selectiveOpen ? selectedExportSections : undefined,
+                    ).catch((err) => setError(err.message))
+                  }
+                >
+                  <Download className="mr-1 h-3 w-3" />
+                  导出 Word
+                </Button>
+                {resume && (
+                  <button
+                    type="button"
+                    className="ml-1 text-sky-700 underline-offset-2 hover:underline dark:text-sky-300"
+                    onClick={() => setSelectiveOpen((v) => !v)}
+                  >
+                    {selectiveOpen ? '收起分段勾选' : '多选分段导出'}
+                  </button>
+                )}
+              </div>
             </div>
 
             {selectiveOpen && resume && (

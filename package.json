@@ -1,6 +1,6 @@
 {
   "name": "jadeai",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "main": "./out/main/index.js",
   "packageManager": "pnpm@10.29.2",
@@ -23,7 +23,8 @@
     "db:seed": "tsx src/lib/db/seed.ts",
     "build:electron": "node scripts/build-electron.mjs",
     "dist:mac": "pnpm build:desktop && electron-builder --config config/electron-builder.config.cjs --mac",
-    "dist:win": "pnpm build:desktop && electron-builder --config config/electron-builder.config.cjs --win"
+    "dist:win": "pnpm build:desktop && electron-builder --config config/electron-builder.config.cjs --win",
+    "dist:win:local": "powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

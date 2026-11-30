@@ -35,6 +35,7 @@ import { cn } from '@/lib/utils';
 
 const AI_PROVIDERS: { value: AIProvider; label: string }[] = [
   { value: 'openai', label: 'OpenAI' },
+  { value: 'deepseek', label: 'DeepSeek' },
   { value: 'anthropic', label: 'Anthropic' },
   { value: 'gemini', label: 'Google Gemini' },
 ];
@@ -128,7 +129,13 @@ export function SettingsDialog() {
     }
   }, [modelOpen]);
 
-  const filteredModels = fetchedModels.filter((m) =>
+  const candidateModels =
+    fetchedModels.length > 0
+      ? fetchedModels
+      : aiProvider === 'deepseek'
+        ? ['deepseek-chat', 'deepseek-reasoner']
+        : [];
+  const filteredModels = candidateModels.filter((m) =>
     m.toLowerCase().includes(modelSearch.toLowerCase())
   );
 
@@ -217,7 +224,7 @@ export function SettingsDialog() {
               <Input
                 value={aiBaseURL}
                 onChange={(e) => setAIBaseURL(e.target.value)}
-                placeholder="https://api.openai.com/v1"
+                placeholder={aiProvider === 'deepseek' ? 'https://api.deepseek.com/v1' : 'https://api.openai.com/v1'}
               />
             </div>
 
