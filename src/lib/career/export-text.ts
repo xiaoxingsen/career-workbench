@@ -1,4 +1,4 @@
-import { inflateRawSync } from 'node:zlib';
+import { inflateRawSync, inflateSync } from 'node:zlib';
 
 /** Minimal ZIP reader: enough for word/document.xml and the PDF text layer. */
 function readZip(buffer: Buffer): Map<string, Buffer> {
@@ -79,4 +79,42 @@ export async function pdfPages(buffer: Buffer): Promise<string[]> {
 
 export async function pdfText(buffer: Buffer): Promise<string> {
   return (await pdfPages(buffer)).join('\n');
+}
+
+/**
+ * Scans the PDF's raw ToUnicode CMap streams for Kangxi Radicals (`\u2E80-\u2FDF`).
+ *
+ * MuPDF's `toStructuredText()` silently normalizes Kangxi Radicals into unified
+ * Han characters, masking encoding defects that `pypdf`, `pdfplumber` and ATS
+ * parsers see verbatim. Checking the raw CMap stream aligns our check with them.
+ */
+export function pdfRawToUnicodeRadicals(buffer: Buffer): number {
+  const str = buffer.toString('latin1');
+  let count = 0;
+  for (const match of str.matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)) {
+    const body = match[1] ?? '';
+    const start = (match.index ?? 0) + match[0].indexOf(body);
+    const slice = buffer.subarray(start, start + body.length);
+    let txt = '';
+    try {
+      txt = inflateSync(slice).toString('utf8');
+    } catch {
+      txt = slice.toString('utf8');
+    }
+    if (!txt.includes('begincmap') && !txt.includes('beginbfchar') && !txt.includes('beginbfrange')) continue;
+    for (const line of txt.split(/\r?\n/)) {
+      const bf = /^<[0-9A-Fa-f]+>\s+<([0-9A-Fa-f]{4})>/.exec(line.trim());
+      if (bf) {
+        const code = parseInt(bf[1], 16);
+        if (code >= 0x2e80 && code <= 0x2fdf) count += 1;
+        continue;
+      }
+      const bfr = /^<[0-9A-Fa-f]+>\s+<[0-9A-Fa-f]+>\s+<([0-9A-Fa-f]{4})>/.exec(line.trim());
+      if (bfr) {
+        const code = parseInt(bfr[1], 16);
+        if (code >= 0x2e80 && code <= 0x2fdf) count += 1;
+      }
+    }
+  }
+  return count;
 }

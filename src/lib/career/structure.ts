@@ -183,6 +183,16 @@ function isHeaderLine(line: DocLine, text: string, section: string): boolean {
   return han / Math.max(text.replace(/\s/g, '').length, 1) < 0.3;
 }
 
+const NON_NAME_WORDS = /说明|文档|清单|功能|验证|手册|指南|目录|附录|规范|系统|平台|项目|简历|报告|第\d+|[一二三四五六七八九十]+、/;
+
+function looksLikePersonName(value: string): boolean {
+  const clean = squash(value);
+  if (!clean || clean.length > 10) return false;
+  if (/[：:｜|\d/\\()（）\[\]【】《》.,。；;!?！？]/.test(clean)) return false;
+  if (NON_NAME_WORDS.test(clean)) return false;
+  return true;
+}
+
 export function structureLines(lines: DocLine[], file: string): StructureResult {
   const facts: DraftFact[] = [];
   const warnings: string[] = [];
@@ -252,13 +262,13 @@ export function structureLines(lines: DocLine[], file: string): StructureResult 
           titleCandidate = titleCandidate ?? text;
           continue;
         }
-        if (!nameAssigned && text.length <= 12 && !/[：:｜|\d]/.test(text)) {
+        if (!nameAssigned && looksLikePersonName(text)) {
           nameAssigned = true;
           facts.push({ section, group: '姓名', kind: 'field', text: `姓名：${text}`, sources: source(line) });
           continue;
         }
         // A short, digit-free line under the name is the position sought, never a past title.
-        if (!/\d/.test(text) && text.length <= 40) {
+        if (!/\d/.test(text) && text.length <= 40 && !NON_NAME_WORDS.test(text)) {
           facts.push({ section, group: '求职意向', kind: 'field', text: `求职意向：${text}`, sources: source(line) });
           continue;
         }
@@ -320,7 +330,7 @@ export function structureLines(lines: DocLine[], file: string): StructureResult 
 
   if (facts.length === 0) warnings.push('没有识别出任何段落');
   if (!facts.some((fact) => fact.section === '基本信息' && fact.group === '姓名')) {
-    if (titleCandidate) {
+    if (titleCandidate && looksLikePersonName(titleCandidate)) {
       // Nothing was labelled 姓名; a bare title such as `# 肖凯` is the only hint.
       facts.unshift({ section: '基本信息', group: '姓名', kind: 'field', text: `姓名：${titleCandidate}`, sources: [{ file, location: '文档标题' }] });
     } else {

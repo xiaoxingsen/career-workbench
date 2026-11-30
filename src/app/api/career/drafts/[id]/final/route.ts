@@ -8,7 +8,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const userId = await requireUser(request);
     if (!userId) return unauthorized();
     const { id } = await params;
-    return NextResponse.json(await service.finalizeDraft(userId, id), { status: 201 });
+    const body = (await request.json().catch(() => ({}))) as { confirmProvisional?: boolean };
+    return NextResponse.json(
+      await service.finalizeDraft(userId, id, { confirmProvisional: body?.confirmProvisional === true }),
+      { status: 201 },
+    );
   } catch (error) {
     return failure(error);
   }

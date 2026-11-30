@@ -9,7 +9,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     if (!userId) return unauthorized();
     const { id } = await params;
     const format = request.nextUrl.searchParams.get('format') === 'docx' ? 'docx' : 'pdf';
-    const file = await service.getFinalFile(userId, id, format);
+    const rawSections = request.nextUrl.searchParams.get('sections') ?? '';
+    const sectionIds = rawSections ? rawSections.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+    const file = await service.getFinalFile(userId, id, format, sectionIds);
     return new NextResponse(new Uint8Array(file.bytes), {
       headers: {
         'Content-Type': format === 'docx'

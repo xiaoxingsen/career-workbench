@@ -30,20 +30,32 @@ export async function GET(
     }
 
     const format = request.nextUrl.searchParams.get('format') || 'json';
-    const title = resume.title || 'resume';
+    const rawSections = request.nextUrl.searchParams.get('sections') || '';
+    const wantedSections = rawSections
+      ? new Set(rawSections.split(',').map((s) => s.trim()).filter(Boolean))
+      : null;
+    const activeResume = wantedSections && wantedSections.size > 0
+      ? {
+          ...resume,
+          sections: (resume.sections || []).filter(
+            (s: any) => wantedSections.has(s.id) || wantedSections.has(s.type),
+          ),
+        }
+      : resume;
+    const title = activeResume.title || 'resume';
     const now = new Date();
     const ts = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
     const filename = `${title}-${ts}`;
 
     switch (format) {
       case 'json': {
-        return NextResponse.json(resume);
+        return NextResponse.json(activeResume);
       }
       case 'html': {
         // forPrint=true returns the print-optimized layout (used by the client-side
         // "print to PDF" fallback when server Chromium is unavailable, issue #85).
         const forPrint = request.nextUrl.searchParams.get('forPrint') === 'true';
-        const html = await generateHtml(resume, forPrint);
+        const html = await generateHtml(activeResume, forPrint);
         return new NextResponse(html, {
           status: 200,
           headers: {
@@ -53,7 +65,7 @@ export async function GET(
         });
       }
       case 'txt': {
-        const text = generatePlainText(resume);
+        const text = generatePlainText(activeResume);
         return new NextResponse(text, {
           status: 200,
           headers: {
@@ -63,7 +75,7 @@ export async function GET(
         });
       }
       case 'docx': {
-        const docxBuffer = await generateDocxBuffer(resume);
+        const docxBuffer = await generateDocxBuffer(activeResume);
         return new NextResponse(new Uint8Array(docxBuffer), {
           status: 200,
           headers: {
@@ -74,7 +86,7 @@ export async function GET(
       }
       case 'pdf': {
         const fitOnePage = request.nextUrl.searchParams.get('fitOnePage') === 'true';
-        const pdfHtml = await generateHtml(resume, true);
+        const pdfHtml = await generateHtml(activeResume, true);
         const pdfBuffer = await generatePdf(pdfHtml, { fitOnePage });
         return new NextResponse(new Uint8Array(pdfBuffer), {
           status: 200,

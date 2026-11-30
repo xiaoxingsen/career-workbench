@@ -28,7 +28,7 @@ const { join, relative, sep } = require('node:path');
  *     changed Next output layout, a hand-run `cp`).
  */
 const FORBIDDEN_DIRS = ['data', 'release', 'release-next', 'release-old', 'win-unpacked', '交付', '.git'];
-const FORBIDDEN_EXTENSIONS = ['.db', '.db-wal', '.db-shm', '.docx', '.doc', '.pdf'];
+const FORBIDDEN_EXTENSIONS = ['.db', '.db-wal', '.db-shm', '.sqlite', '.sqlite3', '.sqlite-wal', '.sqlite-shm', '.docx', '.doc', '.pdf'];
 
 /**
  * What the packaged server actually reads at runtime:
@@ -301,6 +301,31 @@ function assertNoPrivatePayload(resourcesDir) {
     }
   };
   walk(resourcesDir);
+
+  const asarPath = join(resourcesDir, 'app.asar');
+  if (existsSync(asarPath)) {
+    try {
+      const asarCli = join(__dirname, '..', 'node_modules', '@electron', 'asar', 'bin', 'asar.js');
+      const listing = execFileSync(process.execPath, [asarCli, 'list', asarPath], {
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      for (const raw of listing.split(/\r?\n/)) {
+        const rel = raw.replace(/^\/+/, '').trim();
+        if (!rel) continue;
+        const parts = rel.split('/');
+        const inNm = parts.includes('node_modules');
+        const lower = rel.toLowerCase();
+        if (!inNm && parts.some((p) => FORBIDDEN_DIRS.includes(p))) {
+          hits.push(`app.asar:${rel} (forbidden dir)`);
+        } else if (FORBIDDEN_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+          hits.push(`app.asar:${rel} (forbidden extension)`);
+        }
+      }
+    } catch (error) {
+      hits.push(`app.asar (unreadable: ${error?.message ?? error})`);
+    }
+  }
 
   if (hits.length > 0) {
     throw new Error(

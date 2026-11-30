@@ -1,4 +1,5 @@
-import type { Fact, Pick } from './types';
+import { parseEntryMeta } from './structure';
+import type { Fact, HeadingEdit, Overrides, Pick } from './types';
 
 /**
  * Turns a draft's picks into the sections JadeAI already knows how to edit,
@@ -91,9 +92,47 @@ export function describeEntry(title: Fact | undefined, subtitles: Fact[]): Entry
 
 const squash = (text: string) => text.replace(/\s+/g, ' ').trim();
 
-export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): ResumeSection[] {
+/**
+ * Applies the draft's edited wording to a header fact so `buildSections`
+ * never falls back to stale master wording after a full-editor rename.
+ */
+function effectiveHeaderFact(
+  pick: Pick | undefined,
+  raw: Fact | undefined,
+  headingEdit?: HeadingEdit,
+): Fact | undefined {
+  if (!raw) return undefined;
+  if (!pick) return raw;
+  const edited = pick.text.trim();
+  const changed = edited && edited !== pick.original.trim();
+  if (!changed && !headingEdit) return raw;
+  const reparsed = changed ? parseEntryMeta(edited) : null;
+  const baseEntry = raw.entry ?? { org: '', title: '', start: '', end: '', current: false };
+  const entry = headingEdit
+    ? {
+        ...baseEntry,
+        org: headingEdit.company ?? headingEdit.institution ?? baseEntry.org,
+        title:
+          headingEdit.position ??
+          (headingEdit.degree || headingEdit.field
+            ? [headingEdit.degree, headingEdit.field].filter(Boolean).join(' ')
+            : baseEntry.title),
+        start: headingEdit.startDate ?? baseEntry.start,
+        end: headingEdit.endDate ?? baseEntry.end,
+        current: headingEdit.current ?? baseEntry.current,
+      }
+    : reparsed ?? (changed ? { ...baseEntry, org: '', title: edited } : raw.entry);
+  return {
+    ...raw,
+    text: changed ? edited : raw.text,
+    ...(entry ? { entry } : {}),
+  };
+}
+
+export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string, overrides?: Overrides): ResumeSection[] {
   const picked = picks.filter((pick) => facts.some((fact) => fact.id === pick.factId));
   const factOf = new Map(facts.map((fact) => [fact.id, fact]));
+  const headingEdits = overrides?.headingEdits ?? {};
   const sections: ResumeSection[] = [];
 
   sections.push({
@@ -171,16 +210,24 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
     for (const group of groups) {
       const members = facts.filter((fact) => fact.group === group);
       const titlePicks = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'header');
-      const title = titlePicks.map((pick) => factOf.get(pick.factId)).find((fact) => fact?.entry?.org || fact?.entry?.start) ?? factOf.get(titlePicks[0]?.factId ?? '');
+      const titlePick = titlePicks.find((pick) => {
+        const fact = factOf.get(pick.factId);
+        return Boolean(fact?.entry?.org || fact?.entry?.start);
+      }) ?? titlePicks[0];
+      const rawTitle = titlePick ? factOf.get(titlePick.factId) : undefined;
+      const hEdit = titlePick ? headingEdits[titlePick.factId] : undefined;
+      const title = effectiveHeaderFact(titlePick, rawTitle, hEdit);
       if (!title && type !== 'projects') continue;
       const bullets = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'bullet');
       if (type === 'projects' && bullets.length === 0 && !title) continue;
       if (type === 'projects' && bullets.length === 0) continue;
       // Only the subtitles printed with the chosen heading belong to it.
-      const titleFile = title?.sources[0]?.file;
-      const titleBlock = title ? normalizeKey(title.block) : '';
-      const subtitles = title
-        ? picked.map((pick) => factOf.get(pick.factId)).filter((fact): fact is Fact => Boolean(fact && fact.kind === 'header' && fact !== title && fact.sources[0]?.file === titleFile && normalizeKey(fact.block) === titleBlock))
+      const titleFile = rawTitle?.sources[0]?.file;
+      const titleBlock = rawTitle ? normalizeKey(rawTitle.block) : '';
+      const subtitles = rawTitle
+        ? picked
+            .map((pick) => effectiveHeaderFact(pick, factOf.get(pick.factId), headingEdits[pick.factId]))
+            .filter((fact): fact is Fact => Boolean(fact && fact.kind === 'header' && fact.id !== title?.id && fact.sources[0]?.file === titleFile && normalizeKey(fact.block) === titleBlock))
         : [];
       const parts = describeEntry(title, subtitles);
       // The heading's fact id, not a positional string: two entries whose
@@ -188,19 +235,21 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
       // rebuild renumbered everything.
       const common = {
         id: title?.id ?? `item-${group}`,
-        startDate: parts.start,
-        endDate: parts.end || null,
-        current: parts.current,
+        startDate: hEdit?.startDate ?? parts.start,
+        endDate: hEdit?.endDate !== undefined ? hEdit.endDate : (parts.end || null),
+        current: hEdit?.current ?? parts.current,
         description: parts.subtitle,
         technologies: [] as string[],
         highlights: bullets.map((pick) => pick.text),
       };
       if (type === 'work_experience') {
-        const position = parts.role || parts.name;
+        const position = hEdit?.position ?? (parts.role || parts.name);
         // Some source files glue "role + company" into one heading with no
         // separator and no parseable org; printing the same line as both would
         // repeat it. The heading is kept once, as the position.
-        const company = parts.org && parts.org !== position ? parts.org : '';
+        const company = hEdit?.company !== undefined
+          ? hEdit.company
+          : (parts.org && parts.org !== position ? parts.org : '');
         // Files often list an internship under the "工作经历" heading. Printing
         // it as a full-time job overstates it, so it moves to 实习经历 and says
         // so on the line (the review asked for exactly this). Only 工作经历 is
@@ -221,7 +270,12 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
         // Entries already filed under 实习经历 belong there too.
         (intern || section === '实习经历' ? internItems : items).push(entry);
       } else {
-        items.push({ ...common, name: parts.name, url: '' });
+        const projectName =
+          hEdit?.name ??
+          (titlePick && titlePick.text.trim() !== titlePick.original.trim()
+            ? titlePick.text.trim()
+            : parts.name);
+        items.push({ ...common, name: projectName, url: '' });
       }
     }
     if (items.length > 0) {
@@ -237,19 +291,21 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
   const educationGroups = [...new Set(facts.filter((fact) => fact.section === '教育背景').map((fact) => fact.group))];
   const education = educationGroups.flatMap((group) => {
     const titlePicks = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'header');
-    const title = titlePicks.map((pick) => factOf.get(pick.factId)).find((fact) => fact?.entry?.org) ?? factOf.get(titlePicks[0]?.factId ?? '');
+    const titlePick = titlePicks.find((pick) => factOf.get(pick.factId)?.entry?.org) ?? titlePicks[0];
+    const hEdit = titlePick ? headingEdits[titlePick.factId] : undefined;
+    const title = effectiveHeaderFact(titlePick, titlePick ? factOf.get(titlePick.factId) : undefined, hEdit);
     if (!title) return [];
     const parts = describeEntry(title, []);
-    const degree = ['博士', '硕士', '本科'].find((level) => parts.role.includes(level)) ?? '';
-    const field = squash(parts.role.replace(degree, ''));
+    const degree = hEdit?.degree ?? (['博士', '硕士', '本科'].find((level) => parts.role.includes(level)) ?? '');
+    const field = hEdit?.field ?? squash(parts.role.replace(degree, ''));
     const highlights = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'bullet').map((pick) => pick.text);
     return [{
       id: title?.id ?? `edu-${parts.org}`,
-      institution: parts.org,
+      institution: hEdit?.institution ?? parts.org,
       degree: degree || parts.role,
       field,
-      startDate: parts.start,
-      endDate: parts.end,
+      startDate: hEdit?.startDate ?? parts.start,
+      endDate: hEdit?.endDate ?? parts.end,
       highlights,
     }];
   });
@@ -263,8 +319,14 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string): R
     const items: Record<string, unknown>[] = groups.flatMap((group, index) => {
       const bullets = picked.filter((pick) => factOf.get(pick.factId)?.group === group && factOf.get(pick.factId)?.kind === 'bullet');
       if (bullets.length === 0) return [];
-      const title = picked.map((pick) => factOf.get(pick.factId)).find((fact) => fact?.group === group && fact.kind === 'header');
-      return [{ id: title?.id ?? `custom-${index}`, title: title?.text ?? group, description: bullets.map((pick) => pick.text).join('\n') }];
+      const titlePick = picked.find((pick) => {
+        const fact = factOf.get(pick.factId);
+        return fact?.group === group && fact.kind === 'header';
+      });
+      const title = titlePick ? factOf.get(titlePick.factId) : undefined;
+      const hEdit = titlePick ? headingEdits[titlePick.factId] : undefined;
+      const customTitle = hEdit?.title ?? (titlePick && titlePick.text.trim() !== titlePick.original.trim() ? titlePick.text.trim() : title?.text) ?? group;
+      return [{ id: title?.id ?? `custom-${index}`, title: customTitle, description: bullets.map((pick) => pick.text).join('\n') }];
     });
     if (items.length > 0) sections.push({ type: 'custom', title: section, visible: true, content: { items } });
   }

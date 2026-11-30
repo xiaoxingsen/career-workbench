@@ -27,7 +27,39 @@ if (!existsSync(root)) {
   process.exit(2);
 }
 
-const PERSONAL = /\.(docx|pdf|db|db-wal|db-shm)$/i;
+const PERSONAL = /\.(docx|pdf|db|db-wal|db-shm|sqlite|sqlite3)$/i;
+const SENSITIVE_TEXT = /\.(mjs|cjs|ts|js|json|log|md|txt)$/i;
+const SAFE_EMAIL_SUFFIXES = [
+  '@example.com',
+  '@example.org',
+  '@example.invalid',
+  '@test.com',
+  '@localhost',
+  '@users.noreply.github.com',
+];
+const MOBILE_RE = /(?<!\d)1[3-9]\d{9}(?!\d)/g;
+const SYNTHETIC_MOBILE_RE = /^1[3-9]\d0{4}\d{4}$|^13800138000$/;
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi;
+const API_KEY_RE = /\bsk-[A-Za-z0-9_-]{20,}\b/;
+
+const extraPatternsFile = arg('--extra-patterns', '');
+const extraPatterns = extraPatternsFile && existsSync(extraPatternsFile)
+  ? readFileSync(extraPatternsFile, 'utf8')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('#'))
+  : [];
+
+function hasSensitiveText(text) {
+  if (API_KEY_RE.test(text)) return true;
+  const phones = text.match(MOBILE_RE) ?? [];
+  if (phones.some((phone) => !SYNTHETIC_MOBILE_RE.test(phone))) return true;
+  const emails = text.match(EMAIL_RE) ?? [];
+  if (emails.some((email) => !SAFE_EMAIL_SUFFIXES.some((suffix) => email.toLowerCase().endsWith(suffix)))) {
+    return true;
+  }
+  return extraPatterns.some((pattern) => text.includes(pattern));
+}
 const sha = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
 
 const personal = new Map();
@@ -49,15 +81,28 @@ const walk = (dir) => {
       walk(path);
       continue;
     }
-    if (!PERSONAL.test(entry.name)) continue;
-    const size = statSync(path).size;
-    const digest = sha(path);
-    hits.push({
-      path: relative(root, path),
-      bytes: size,
-      sha256: digest,
-      alsoIn: personal.get(digest) ?? null,
-    });
+    if (PERSONAL.test(entry.name)) {
+      const size = statSync(path).size;
+      const digest = sha(path);
+      hits.push({
+        path: relative(root, path),
+        bytes: size,
+        sha256: digest,
+        alsoIn: personal.get(digest) ?? null,
+      });
+      continue;
+    }
+    if (SENSITIVE_TEXT.test(entry.name)) {
+      const text = readFileSync(path, 'utf8');
+      if (hasSensitiveText(text)) {
+        hits.push({
+          path: relative(root, path),
+          bytes: statSync(path).size,
+          sha256: sha(path),
+          alsoIn: 'sensitive-text-match',
+        });
+      }
+    }
   }
 };
 walk(root);

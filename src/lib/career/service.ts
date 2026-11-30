@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { and, desc, eq } from 'drizzle-orm';
 import { type LanguageModel } from 'ai';
 import { db, dbReady } from '@/lib/db';
@@ -25,9 +25,9 @@ import { buildSections, plainText, type ResumeSection } from './render';
 import { researchCompany } from './research';
 import { suggestRewrites } from './model';
 import { canonicalSection, parseEntryMeta } from './structure';
-import { parseProjectDoc } from './project-doc';
+import { parseProjectDoc, looksLikeProjectDoc } from './project-doc';
 import { detectDelivery, extractNumbers, similarity, stableFactId } from './text';
-import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type Job, type ManualItem, type Overrides, type Pick, type Requirement } from './types';
+import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type Job, type ManualItem, type Overrides, type Pick, type Requirement } from './types';
 import type { InterviewerConfig } from '@/types/interview';
 
 /**
@@ -112,7 +112,10 @@ export async function readSource(input: ImportInput): Promise<ImportPreview> {
     return { facts: finalizeFacts(structureLines(linesFromJson(input.json, name), input.json.title || name).facts), warnings: [] };
   }
   if (input.text !== undefined) {
-    return { facts: finalizeFacts(structureLines(linesFromText(input.text, name), name).facts), warnings: [] };
+    const warnings = looksLikeProjectDoc(input.text)
+      ? ['这段文字包含「功能清单 / 验证状态」，更像项目说明而非个人履历；如只取系统功能与验证结论，请把材料类型改为「项目说明」。']
+      : [];
+    return { facts: finalizeFacts(structureLines(linesFromText(input.text, name), name).facts), warnings };
   }
   const lower = name.toLowerCase();
   const finish = (parsed: { facts: Fact[]; warnings: string[] }): ImportPreview => {
@@ -131,8 +134,12 @@ export async function readSource(input: ImportInput): Promise<ImportPreview> {
     return finish({ facts: finalizeFacts(structureLines(parsed.lines, name).facts), warnings: parsed.warnings });
   }
   if (/\.(md|markdown|txt)$/i.test(lower)) {
-    const lines = linesFromText((input.bytes ?? Buffer.alloc(0)).toString('utf8'), name);
-    return finish({ facts: finalizeFacts(structureLines(lines, name).facts), warnings: [] });
+    const raw = (input.bytes ?? Buffer.alloc(0)).toString('utf8');
+    const lines = linesFromText(raw, name);
+    const warnings = looksLikeProjectDoc(raw)
+      ? ['这份文档包含「功能清单 / 验证状态」，更像项目说明而非个人履历；建议将材料类型切换为「项目说明」。']
+      : [];
+    return finish({ facts: finalizeFacts(structureLines(lines, name).facts), warnings });
   }
   throw new Error('不支持的文件格式。可导入 .docx、文字版 .pdf、.md/.txt，或直接粘贴文本；旧版 .doc 请先另存为 .docx');
 }
@@ -442,6 +449,7 @@ async function fitPages(
   picks: Pick[],
   jobTitle: string,
   pages: number,
+  overrides?: Overrides,
 ): Promise<{ picks: Pick[]; pageCount: number; dropped: string[] }> {
   const resume = await resumeRepository.findById(resumeId);
   let pageCount = await measurePages(resume);
@@ -458,7 +466,7 @@ async function fitPages(
     const remaining = picks.filter((pick) => !dropped.includes(pick.factId));
     // Measure the candidate layout without touching the stored sections: the
     // save that follows is the only write, and it is one transaction.
-    pageCount = await measurePages({ ...(resume as object), sections: buildSections(facts, remaining, jobTitle) });
+    pageCount = await measurePages({ ...(resume as object), sections: buildSections(facts, remaining, jobTitle, overrides) });
   }
   return { picks: picks.filter((pick) => !dropped.includes(pick.factId)), pageCount, dropped };
 }
@@ -708,10 +716,39 @@ export async function draftRevisionOf(userId: string, resumeId: string): Promise
   return rows[0]?.revision ?? null;
 }
 
+export interface UnconfirmedDraftItem {
+  factId: string;
+  section: string;
+  group: string;
+  text: string;
+  status: 'provisional' | 'unconfirmed';
+  note: string;
+}
+
+export function collectUnconfirmedItems(draft: { facts: Fact[]; picks: Pick[] }): UnconfirmedDraftItem[] {
+  const factOf = new Map(draft.facts.map((fact) => [fact.id, fact]));
+  const out: UnconfirmedDraftItem[] = [];
+  for (const pick of draft.picks) {
+    const fact = factOf.get(pick.factId);
+    if (!fact) continue;
+    if (fact.provisional || !fact.confirmed) {
+      out.push({
+        factId: fact.id,
+        section: fact.section,
+        group: fact.group,
+        text: pick.text || fact.text,
+        status: fact.provisional ? 'provisional' : 'unconfirmed',
+        note: fact.note || (fact.provisional ? '暂用待核准' : '尚未确认'),
+      });
+    }
+  }
+  return out;
+}
+
 export async function getDraft(
   userId: string,
   draftId: string,
-): Promise<(Draft & { provisional: boolean; editedInEditor: boolean; previewText: string; requirements: Requirement[] }) | null> {
+): Promise<(Draft & { provisional: boolean; editedInEditor: boolean; previewText: string; requirements: Requirement[]; unconfirmedItems: UnconfirmedDraftItem[] }) | null> {
   await dbReady;
   const rows = await db
     .select({ draft: careerDrafts, job: careerJobs })
@@ -723,13 +760,16 @@ export async function getDraft(
   if (!row) return null;
   const draft = toDraft(row.draft, row.job.company, row.job.title);
   const resume = await resumeRepository.findById(draft.resumeId);
-  const fromPicks = plainText(buildSections(draft.facts, draft.picks, row.job.title)).replace(/\s/g, '');
+  const fromPicks = plainText(buildSections(draft.facts, draft.picks, row.job.title, draft.overrides)).replace(/\s/g, '');
   const fromResume = resume ? plainText((resume.sections as ResumeSection[]).filter((section) => section.visible !== false)).replace(/\s/g, '') : '';
+  const unconfirmedItems = collectUnconfirmedItems(draft);
   return {
     ...draft,
+    provisional: draft.provisional || unconfirmedItems.length > 0,
     requirements: (row.job.requirements as Requirement[]) ?? [],
     editedInEditor: fromPicks !== fromResume,
     previewText: resume ? plainText((resume.sections as ResumeSection[]).filter((section) => section.visible !== false)) : fromPicks,
+    unconfirmedItems,
   };
 }
 
@@ -760,11 +800,15 @@ export async function reviseDraft(
     removed: [...new Set([...(current.overrides.removed ?? []), ...(overrides.removed ?? [])])],
     edits: { ...reworded, ...current.overrides.edits, ...(overrides.edits ?? {}) },
     order: overrides.order ?? current.overrides.order,
+    headingEdits: { ...(current.overrides.headingEdits ?? {}), ...(overrides.headingEdits ?? {}) },
+    proposals: overrides.proposals ?? current.overrides.proposals,
+    exportSections: overrides.exportSections ?? current.overrides.exportSections,
   };
   // Taking a paragraph back in cancels taking it out; restoring its wording cancels the edit.
   merged.pinned = merged.pinned?.filter((id) => !merged.removed?.includes(id));
   if (overrides.restore?.length) {
     merged.edits = Object.fromEntries(Object.entries(merged.edits ?? {}).filter(([id]) => !overrides.restore?.includes(id)));
+    merged.headingEdits = Object.fromEntries(Object.entries(merged.headingEdits ?? {}).filter(([id]) => !overrides.restore?.includes(id)));
   }
   if (overrides.unremoved?.length) {
     merged.removed = merged.removed?.filter((id) => !overrides.unremoved?.includes(id));
@@ -786,12 +830,12 @@ export async function reviseDraft(
   const allFacts = [...facts, ...manualFacts(merged)];
   // Fitting measures the rendered page; it writes nothing, so the only write is
   // the transaction below. A save is all-or-nothing.
-  const fitted = await fitPages(current.resumeId, allFacts, applied.picks, job.title, current.pages);
+  const fitted = await fitPages(current.resumeId, allFacts, applied.picks, job.title, current.pages, merged);
   await writeDraftState({
     userId,
     draft: current,
     resumeId: current.resumeId,
-    sections: buildSections(allFacts, fitted.picks, job.title),
+    sections: buildSections(allFacts, fitted.picks, job.title, merged),
     overrides: merged,
     patch: { picks: fitted.picks, gaps: applied.gaps, evidence: applied.evidence, pageCount: fitted.pageCount },
     expectedRevision,
@@ -1065,10 +1109,40 @@ function alignLines(previous: string[], next: string[]): LineAlignment {
 
 interface SectionSync {
   edits: Record<string, string>;
+  headingEdits: Record<string, HeadingEdit>;
   added: ManualItem[];
   removed: Set<string>;
   synced: number;
   skipped: number;
+}
+
+function headingSignature(type: string, item: Record<string, unknown>): { display: string; structured: HeadingEdit } {
+  if (type === 'work_experience') {
+    const company = String(item.company ?? item.org ?? '').trim();
+    const position = String(item.position ?? item.role ?? '').trim();
+    const startDate = String(item.startDate ?? '').trim();
+    const endDate = item.endDate === null ? null : String(item.endDate ?? '').trim() || null;
+    const current = Boolean(item.current);
+    const display = [position, company].filter(Boolean).join('｜');
+    return { display, structured: { company, position, startDate, endDate, current } };
+  }
+  if (type === 'education') {
+    const institution = String(item.institution ?? item.school ?? '').trim();
+    const degree = String(item.degree ?? '').trim();
+    const field = String(item.field ?? item.major ?? '').trim();
+    const startDate = String(item.startDate ?? '').trim();
+    const endDate = item.endDate ? String(item.endDate).trim() : null;
+    const display = [institution, degree, field].filter(Boolean).join('｜');
+    return { display, structured: { institution, degree, field, startDate, endDate } };
+  }
+  if (type === 'custom') {
+    const title = String(item.title ?? item.name ?? '').trim();
+    return { display: title, structured: { title } };
+  }
+  const name = String(item.name ?? item.title ?? '').trim();
+  const startDate = String(item.startDate ?? '').trim();
+  const endDate = item.endDate ? String(item.endDate).trim() : null;
+  return { display: name, structured: { name, startDate, endDate } };
 }
 
 /** Reads the shape the renderer emitted for one section (fields, prose, skills or entries). */
@@ -1159,17 +1233,17 @@ function syncOneSection(
       result.skipped += 1;
       continue;
     }
-    const postedHeading = [raw.name, raw.role, raw.org].map((value) => String(value ?? '').trim()).filter(Boolean).join(' · ');
-    // The heading renders from name/role/org, not from the scraped line (which
-    // also carries the dates), so compare it with what this page posted last
-    // time. Comparing against the facts' text rewrote every heading on every
-    // save and made an untouched draft look edited.
     const beforeItem = previousItems.find((item) => String(item.id ?? '') === String(raw.id ?? ''));
-    const beforeHeading = beforeItem
-      ? [beforeItem.name, beforeItem.role, beforeItem.org].map((value) => String(value ?? '').trim()).filter(Boolean).join(' · ')
-      : '';
-    if (postedHeading && postedHeading !== beforeHeading && previousIds.has(headingId)) {
-      result.edits[headingId] = postedHeading;
+    const nextHeading = headingSignature(section.type, raw);
+    const beforeHeading = beforeItem ? headingSignature(section.type, beforeItem) : null;
+    if (
+      beforeItem &&
+      beforeHeading &&
+      previousIds.has(headingId) &&
+      JSON.stringify(nextHeading.structured) !== JSON.stringify(beforeHeading.structured)
+    ) {
+      if (nextHeading.display) result.edits[headingId] = nextHeading.display;
+      result.headingEdits[headingId] = nextHeading.structured;
       result.synced += 1;
     }
     const bullets = picks.filter((pick) => {
@@ -1212,7 +1286,7 @@ function syncFromSections(
   facts: Map<string, Fact>,
   overrides: Overrides,
 ): SectionSync {
-  const result: SectionSync = { edits: {}, added: [], removed: new Set(overrides.removed ?? []), synced: 0, skipped: 0 };
+  const result: SectionSync = { edits: {}, headingEdits: {}, added: [], removed: new Set(overrides.removed ?? []), synced: 0, skipped: 0 };
   const matched = new Set<string>();
   // Match on the title first: 工作经历 and 实习经历 share one type, and pairing
   // the wrong one marks every duty of the other as deleted.
@@ -1271,13 +1345,27 @@ export async function syncDraftEditsFromSections(
   const addedById = new Map<string, ManualItem>();
   for (const item of overrides.added ?? []) if (visible.has(item.text.trim()) || result.added.some((next) => next.id === item.id)) addedById.set(item.id, item);
   for (const item of result.added) addedById.set(item.id, item);
+  const updatedPicks = picks.map((pick) => {
+    const edited = result.edits[pick.factId];
+    return edited !== undefined ? { ...pick, text: edited } : pick;
+  });
   const merged: Overrides = {
     ...overrides,
     edits: { ...overrides.edits, ...result.edits },
+    headingEdits: { ...(overrides.headingEdits ?? {}), ...result.headingEdits },
     added: [...addedById.values()],
     removed: [...result.removed],
   };
-  const stamp = await writeDraftState({ userId, draft, resumeId, sections, overrides: merged, expectedRevision, resumePatch });
+  const stamp = await writeDraftState({
+    userId,
+    draft,
+    resumeId,
+    sections,
+    overrides: merged,
+    patch: { picks: updatedPicks },
+    expectedRevision,
+    resumePatch,
+  });
   return { synced: result.synced, skipped: result.skipped, updatedAt: new Date().toISOString(), revision: stamp };
 }
 
@@ -1330,23 +1418,39 @@ function finalResume(final: { id: string; content: FinalContent; createdAt: Date
  * content returns the final already made, so a double click cannot create two
  * versions; a deliberate re-finalise after an edit makes the next version.
  */
-export async function finalizeDraft(userId: string, draftId: string): Promise<FinalRecord & { fileName: string }> {
+export class ProvisionalConfirmationError extends Error {
+  status = 400;
+  code = 'PROVISIONAL_CONFIRM_REQUIRED';
+  unconfirmedItems: UnconfirmedDraftItem[];
+  constructor(items: UnconfirmedDraftItem[]) {
+    super(`这份稿件还有 ${items.length} 条未核准或暂用的内容，请逐条核对或二次确认后再定稿。`);
+    this.name = 'ProvisionalConfirmationError';
+    this.unconfirmedItems = items;
+  }
+}
+
+export async function finalizeDraft(
+  userId: string,
+  draftId: string,
+  options: { confirmProvisional?: boolean } = {},
+): Promise<FinalRecord & { fileName: string }> {
   await dbReady;
   const draft = await getDraft(userId, draftId);
   if (!draft) throw new Error('稿件不存在');
   const resume = await resumeRepository.findById(draft.resumeId);
   if (!resume) throw new Error('稿件对应的简历不存在');
-  const sections = (resume.sections as ResumeSection[]).filter((section) => section.visible !== false);
+  const initialSections = (resume.sections as ResumeSection[]).filter((section) => section.visible !== false);
   const job = await getJob(userId, draft.jobId);
   // The full editor writes sections; the sentence editor writes picks. Freeze
   // both onto the same revision before anything is rendered or hashed, so
   // "source list" and "file" cannot describe two different drafts.
-  try {
-    await syncDraftEditsFromSections(userId, draft.resumeId, sections);
-  } catch (error) {
-    console.error('[career] sync before finalize failed:', error);
-  }
+  await syncDraftEditsFromSections(userId, draft.resumeId, initialSections);
+  const syncedResume = (await resumeRepository.findById(draft.resumeId)) ?? resume;
+  const sections = (syncedResume.sections as ResumeSection[]).filter((section) => section.visible !== false);
   const frozen = (await getDraft(userId, draftId)) ?? draft;
+  if (frozen.unconfirmedItems.length > 0 && options.confirmProvisional !== true) {
+    throw new ProvisionalConfirmationError(frozen.unconfirmedItems);
+  }
   const sources = frozen.picks.map((pick) => ({
     factId: pick.factId,
     text: pick.text,
@@ -1354,7 +1458,7 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
     sources: frozen.facts.find((fact) => fact.id === pick.factId)?.sources ?? [],
     requirementIds: pick.requirementIds,
   }));
-  const theme = (resume.themeConfig ?? {}) as Record<string, unknown>;
+  const theme = (syncedResume.themeConfig ?? {}) as Record<string, unknown>;
   // What was sent is the text, where it came from, the job it was written for,
   // the template and the theme the files were made with. Hashing all of it
   // makes "the same content" mean the same files, not just the same lines.
@@ -1369,7 +1473,7 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   // Why the background is empty is part of the record: "no research" and
   // "research said nothing" lead to different reading of the draft.
   const backgroundStatus = snapshot.backgroundStatus ?? job?.research?.status ?? 'skipped';
-  const fingerprint = finalizeFingerprint({ title: resume.title, template: resume.template, sections, jd, background, backgroundStatus, jobLink, backgroundReadAt, sources, theme });
+  const fingerprint = finalizeFingerprint({ title: syncedResume.title, template: syncedResume.template, sections, jd, background, backgroundStatus, jobLink, backgroundReadAt, sources, theme });
   const previous = (await listFinals(userId) as FinalRow[]).find((row) => row.draftId === draftId);
   if (previous && (previous.content as FinalContent).fingerprint === fingerprint) {
     const base = finalFileName(previous, (previous.content as FinalContent).fullName, '');
@@ -1379,9 +1483,9 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   const siblings = (await listFinals(userId) as FinalRow[]).filter((row) => row.jobId === draft.jobId);
   const version = Math.max(0, ...siblings.map((row) => row.version)) + 1;
   const id = crypto.randomUUID();
-  const fullName = fullNameOf(draft.picks, draft.facts);
-  const content: FinalContent = { title: resume.title, template: resume.template, sections, fingerprint, fullName, theme, jd, background, backgroundStatus, jobLink, backgroundReadAt };
-  const { docx, pdf, pageCount } = await renderFinal({ ...resume, themeConfig: theme } as typeof resume);
+  const fullName = fullNameOf(frozen.picks, frozen.facts);
+  const content: FinalContent = { title: syncedResume.title, template: syncedResume.template, sections, fingerprint, fullName, theme, jd, background, backgroundStatus, jobLink, backgroundReadAt };
+  const { docx, pdf, pageCount } = await renderFinal({ ...syncedResume, sections, themeConfig: theme } as typeof syncedResume);
   const dir = exportsDir();
   const docxPath = join(dir, `${id}.docx`);
   const pdfPath = join(dir, `${id}.pdf`);
@@ -1460,21 +1564,44 @@ export async function finalizeDraft(userId: string, draftId: string): Promise<Fi
   return { ...(row as unknown as FinalRecord), fileName: finalFileName(row, fullName, '') };
 }
 
-export async function getFinalFile(userId: string, finalId: string, format: 'docx' | 'pdf'): Promise<{ bytes: Buffer; fileName: string }> {
+export async function getFinalFile(
+  userId: string,
+  finalId: string,
+  format: 'docx' | 'pdf',
+  sectionIds?: string[],
+): Promise<{ bytes: Buffer; fileName: string }> {
   const final = await getFinal(userId, finalId);
   if (!final) throw new Error('定稿不存在');
-  const path = format === 'docx' ? final.docxPath : final.pdfPath;
+  const content = final.content as FinalContent;
+  const cleanSections = (sectionIds ?? []).map((s) => s.trim()).filter(Boolean);
+  if (cleanSections.length > 0) {
+    const wanted = new Set(cleanSections);
+    const filtered = (content.sections as Array<{ id?: string; type?: string }>).filter(
+      (section) => (section.id && wanted.has(section.id)) || (section.type && wanted.has(section.type)),
+    );
+    const subsetResume = finalResume(
+      { ...final, content: { ...content, sections: filtered.length > 0 ? filtered : content.sections } },
+      final.draftId,
+      userId,
+    );
+    const rendered = await renderFinal(subsetResume);
+    const bytes = format === 'docx' ? rendered.docx : rendered.pdf;
+    return { bytes, fileName: finalFileName(final, content.fullName, `_节选.${format}`) };
+  }
+  const storedPath = format === 'docx' ? final.docxPath : final.pdfPath;
+  const currentDirPath = join(exportsDir(), basename(storedPath || `${final.id}.${format}`));
   let bytes: Buffer;
-  if (existsSync(path)) {
-    bytes = readFileSync(path);
+  if (existsSync(currentDirPath)) {
+    bytes = readFileSync(currentDirPath);
+  } else if (storedPath && existsSync(storedPath)) {
+    bytes = readFileSync(storedPath);
   } else {
-    // The file was moved or deleted: render it again from the frozen content.
-    // The version is not consumed again and nothing about the final changes.
+    // The file was moved or deleted (e.g. opened from another folder/machine):
+    // render it again from the frozen content into the active exports dir.
     const rendered = await renderFinal(finalResume(final, final.draftId, userId));
     bytes = format === 'docx' ? rendered.docx : rendered.pdf;
-    writeFileSync(path, bytes);
+    writeFileSync(currentDirPath, bytes);
   }
-  const content = final.content as FinalContent;
   return { bytes, fileName: finalFileName(final, content.fullName, format === 'docx' ? '.docx' : '.pdf') };
 }
 

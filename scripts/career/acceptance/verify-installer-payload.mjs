@@ -31,8 +31,8 @@ import { fileURLToPath } from 'node:url';
 /** Repository root: this script lives in <repo>/scripts/career/acceptance/. */
 const projectRoot = fileURLToPath(new URL('../../../', import.meta.url));
 
-const FORBIDDEN_DIRS = ['data', 'release', 'release-next', 'release-old', 'win-unpacked', '交付'];
-const FORBIDDEN_EXTENSIONS = ['.db', '.db-wal', '.db-shm', '.docx', '.doc', '.pdf'];
+const FORBIDDEN_DIRS = ['data', 'release', 'release-next', 'release-old', 'win-unpacked', '交付', '.git'];
+const FORBIDDEN_EXTENSIONS = ['.db', '.db-wal', '.db-shm', '.sqlite', '.sqlite3', '.sqlite-wal', '.sqlite-shm', '.docx', '.doc', '.pdf'];
 
 function parseArgs(argv) {
   const args = { exe: null, dir: null, keepTemp: false };
@@ -112,15 +112,14 @@ function forbiddenReason(relPath) {
   const inNodeModules = parts.includes('node_modules');
   const lower = normalized.toLowerCase();
 
+  // Forbidden files (.docx/.pdf/.db/.sqlite*) are disallowed anywhere, including inside node_modules.
+  for (const ext of FORBIDDEN_EXTENSIONS) {
+    if (lower.endsWith(ext)) return `${ext} file`;
+  }
   if (!inNodeModules) {
-    const standaloneAt = parts.indexOf('standalone');
-    const projectLevel = standaloneAt >= 0 ? parts.slice(0, standaloneAt + 2) : parts;
+    // Forbidden directories anywhere outside node_modules (catches nested win-unpacked/release at any depth).
     for (const dir of FORBIDDEN_DIRS) {
-      if (projectLevel.includes(dir) && parts[parts.length - 1] !== dir) return `${dir}/ directory`;
-      if (projectLevel.includes(dir)) return `${dir}/ directory`;
-    }
-    for (const ext of FORBIDDEN_EXTENSIONS) {
-      if (lower.endsWith(ext)) return `${ext} file`;
+      if (parts.includes(dir)) return `${dir}/ directory`;
     }
   }
   return null;
@@ -228,7 +227,32 @@ function report(label, violations) {
  * @electron/asar. Returns true when listed and clean, false when it carries
  * violations, null when it could not be inspected at all.
  */
-function auditAsarBundle(sevenZip, target, keepTemp) {
+function auditExtractedAsar(asarPath) {
+  if (!existsSync(asarPath)) {
+    cannotInspect('resources/app.asar not found — cannot inspect the app bundle');
+    return null;
+  }
+  const asarCli = join(projectRoot, 'node_modules/@electron/asar/bin/asar.js');
+  if (!existsSync(asarCli)) {
+    cannotInspect(`asar CLI missing at ${asarCli} — run \`pnpm install\``);
+    return null;
+  }
+  let listing;
+  try {
+    listing = execFileSync(process.execPath, [asarCli, 'list', asarPath], {
+      encoding: 'utf8',
+      shell: false,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+  } catch (error) {
+    cannotInspect(`could not list app.asar: ${error?.message ?? error}`);
+    return null;
+  }
+  const asarPaths = listing.split(/\r?\n/).filter(Boolean);
+  return report('app.asar', collectViolations(asarPaths));
+}
+
+function auditAsarBundle(sevenZip, target, keepTemp, entries = []) {
   const tempDir = mkdtempSync(join(tmpdir(), 'career-payload-'));
   try {
     try {
@@ -236,40 +260,34 @@ function auditAsarBundle(sevenZip, target, keepTemp) {
         stdio: 'ignore',
       });
     } catch {
-      // Fall through to the existence check: a truncated archive lands here.
+      // Fall through to nested NSIS archive check or existence check.
     }
 
     const asarPath = join(tempDir, 'app.asar');
-    if (!existsSync(asarPath)) {
-      // A shipped Windows build always carries app.asar; if it is missing we are
-      // looking at the wrong file (or a truncated one). Not a pass.
-      cannotInspect('resources/app.asar not found inside the archive — cannot inspect the app bundle');
-      return null;
+    if (existsSync(asarPath)) {
+      return auditExtractedAsar(asarPath);
     }
 
-    // Run the CLI through this Node with an argument array and no shell: the first
-    // audit died because a .cmd shim was spawned without one, and a Node path
-    // containing spaces breaks any shell-quoted form.
-    const asarCli = join(projectRoot, 'node_modules/@electron/asar/bin/asar.js');
-    if (!existsSync(asarCli)) {
-      cannotInspect(`asar CLI missing at ${asarCli} — run \`pnpm install\``);
-      return null;
+    // System 7z.exe inspecting an NSIS installer exposes `$PLUGINSDIR/app-64.7z` instead of `resources/app.asar`.
+    const nestedArc = entries.find((entry) => /(^|[\\/])app-(?:64|32)\.7z$/i.test(entry));
+    if (nestedArc) {
+      try {
+        execFileSync(sevenZip, ['e', target, '-o' + tempDir, nestedArc, '-y'], { stdio: 'ignore' });
+      } catch {
+        // handled below
+      }
+      const nestedFile = join(tempDir, basename(nestedArc));
+      if (existsSync(nestedFile)) {
+        const innerEntries = listArchive(sevenZip, nestedFile);
+        const innerClean = report('nested payload', collectViolations(innerEntries));
+        const innerAsarClean = auditAsarBundle(sevenZip, nestedFile, keepTemp, innerEntries);
+        if (innerAsarClean === null) return null;
+        return innerClean && innerAsarClean;
+      }
     }
 
-    let listing;
-    try {
-      listing = execFileSync(process.execPath, [asarCli, 'list', asarPath], {
-        encoding: 'utf8',
-        shell: false,
-        maxBuffer: 64 * 1024 * 1024,
-      });
-    } catch (error) {
-      cannotInspect(`could not list app.asar: ${error?.message ?? error}`);
-      return null;
-    }
-
-    const asarPaths = listing.split(/\r?\n/).filter(Boolean);
-    return report('app.asar', collectViolations(asarPaths));
+    cannotInspect('resources/app.asar not found inside the archive — cannot inspect the app bundle');
+    return null;
   } finally {
     if (!keepTemp) rmSync(tempDir, { recursive: true, force: true });
   }
@@ -319,7 +337,7 @@ function main() {
 
     // null = could not inspect (already recorded); do not turn that into a
     // "carries private data" claim, and never into a pass either.
-    const asarClean = auditAsarBundle(sevenZip, target, args.keepTemp);
+    const asarClean = auditAsarBundle(sevenZip, target, args.keepTemp, entries);
     if (asarClean === false) clean = false;
 
     console.log(`  sha256: ${sha256(target)}`);
@@ -332,6 +350,10 @@ function main() {
       entry.startsWith('resources/') ? entry : `resources/${entry}`,
     );
     clean = report(basename(target), collectViolations(entries)) && clean;
+    if (listing.length > 0) {
+      const dirAsarClean = auditExtractedAsar(join(target, 'resources', 'app.asar'));
+      if (dirAsarClean === false) clean = false;
+    }
   }
 
   if (!clean) {

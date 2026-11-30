@@ -159,11 +159,69 @@ export interface Pick {
   pinned?: boolean;
 }
 
+export interface EvidenceCandidate {
+  factId: string;
+  matchType: 'direct' | 'transferable';
+  score: number;
+  matchedConcepts: string[];
+  backgroundHits: string[];
+  reason: string;
+}
+
 export interface Evidence {
   requirementId: string;
   type: EvidenceType;
   factIds: string[];
   note: string;
+  candidates?: EvidenceCandidate[];
+  backgroundInfluenced?: boolean;
+}
+
+export type ProposalRiskCode =
+  | 'number_changed'
+  | 'negation_changed'
+  | 'scope_changed'
+  | 'delivery_upgraded'
+  | 'role_upgraded'
+  | 'ownership_upgraded'
+  | 'topic_drift'
+  | 'cross_time_skill_fusion';
+
+export interface ProposalRiskFlag {
+  code: ProposalRiskCode;
+  label: string;
+  detail: string;
+}
+
+export type ProposalStyle = 'batch' | 'clear' | 'quantify' | 'star' | 'jd' | 'skill_fusion';
+
+export interface RewriteProposal {
+  id: string;
+  factId: string;
+  requirementId?: string;
+  style: ProposalStyle;
+  section: string;
+  group: string;
+  original: string;
+  suggested: string;
+  reason: string;
+  riskFlags: ProposalRiskFlag[];
+  status: 'pending' | 'accepted' | 'rejected' | 'edited';
+  finalText?: string;
+  decidedAt?: string;
+}
+
+export interface HeadingEdit {
+  name?: string;
+  company?: string;
+  position?: string;
+  institution?: string;
+  degree?: string;
+  field?: string;
+  title?: string;
+  startDate?: string;
+  endDate?: string | null;
+  current?: boolean;
 }
 
 /** Which engine produced the draft. Shown to the user, never hidden. */
@@ -232,6 +290,12 @@ export interface Overrides {
    * from its position.
    */
   added?: ManualItem[];
+  /** Structured heading edits made in the full editor, keyed by header factId. */
+  headingEdits?: Record<string, HeadingEdit>;
+  /** Human-reviewed AI rewrite proposals attached to this draft. */
+  proposals?: RewriteProposal[];
+  /** Selected section IDs for selective export (empty/undefined means all). */
+  exportSections?: string[];
 }
 
 /** One sentence that exists only in this draft. */

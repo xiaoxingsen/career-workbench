@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { esc, buildExportThemeCSS, DEFAULT_THEME, type ResumeWithSections } from './utils';
 import { EXPORT_TAILWIND_CSS } from '@/lib/pdf/export-tailwind-css';
 import { BACKGROUND_TEMPLATES } from '@/lib/constants';
@@ -161,6 +163,35 @@ async function preGenerateQrSvgs(resume: ResumeWithSections): Promise<void> {
   (qrSection.content as any)._qrSvgs = svgs;
 }
 
+let cachedFontCss: string | null = null;
+
+function localNotoFontCSS(): string {
+  if (cachedFontCss !== null) return cachedFontCss;
+  const rules: string[] = [];
+  const fonts: Array<[string, number]> = [
+    ['NotoSansSC-Regular.otf', 400],
+    ['NotoSansSC-Bold.otf', 700],
+  ];
+  for (const [file, weight] of fonts) {
+    const candidates = [
+      join(process.cwd(), 'public', 'fonts', file),
+      join(process.cwd(), '..', 'public', 'fonts', file),
+    ];
+    const hit = candidates.find((p) => existsSync(p));
+    if (!hit) continue;
+    try {
+      const b64 = readFileSync(hit).toString('base64');
+      rules.push(
+        `@font-face { font-family: 'Noto Sans SC'; font-style: normal; font-weight: ${weight}; font-display: block; src: url(data:font/otf;base64,${b64}) format('opentype'); }`,
+      );
+    } catch {
+      // ignore unreadable font file
+    }
+  }
+  cachedFontCss = rules.join('\n');
+  return cachedFontCss;
+}
+
 export async function generateHtml(resume: ResumeWithSections, forPdf = false): Promise<string> {
   // Pre-generate QR SVGs so sync template builders can use them
   await preGenerateQrSvgs(resume);
@@ -236,6 +267,14 @@ export async function generateHtml(resume: ResumeWithSections, forPdf = false): 
        }` : ''}`
     : '';
 
+  const embeddedFonts = localNotoFontCSS();
+  const googleFontsLink =
+    forPdf && embeddedFonts
+      ? ''
+      : `<link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Noto+Sans+SC:wght@300;400;500;600;700&display=swap" rel="stylesheet">`;
+
   return `<!DOCTYPE html>
 <html lang="${esc(resume.language || 'en')}">
 <head>
@@ -243,9 +282,8 @@ export async function generateHtml(resume: ResumeWithSections, forPdf = false): 
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${esc(resume.title)}</title>
   <style>${EXPORT_TAILWIND_CSS}</style>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Noto+Sans+SC:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  ${embeddedFonts ? `<style>${embeddedFonts}</style>` : ''}
+  ${googleFontsLink}
   <style>
     body { margin: 0; display: flex; justify-content: center; padding: 40px 20px; background: #f4f4f5; min-height: 100vh; }
     @media print { body { padding: 0 !important; background: white !important; } .resume-export > div { box-shadow: none !important; } }

@@ -195,12 +195,23 @@ function extraParagraphs(source: string, universe: Set<string>): string[] {
   return extras;
 }
 
-export function inspectText(source: string, sections: ResumeSection[], format: FileCheck['format']): FileCheck {
+export function inspectText(
+  source: string,
+  sections: ResumeSection[],
+  format: FileCheck['format'],
+  extraRadicals = 0,
+): FileCheck {
   const findings: FileFinding[] = [];
-  const radicals = (source.match(RADICAL) ?? []).length;
+  const radicals = (source.match(RADICAL) ?? []).length + extraRadicals;
   const replacementChars = (source.match(/\ufffd/g) ?? []).length;
   if (format === 'unreadable') {
     return { format, ok: false, findings: [{ field: '整份文件', problem: '未能读取：文件损坏或不是有效的 PDF/DOCX。' }], radicals, replacementChars };
+  }
+  if (radicals > 0 || replacementChars > 0) {
+    findings.push({
+      field: '文字编码层',
+      problem: `检测到 ${radicals} 个部首异常字形、${replacementChars} 个替换乱码字符（可能影响检索与复制）`,
+    });
   }
 
   const squashed = squash(source);
@@ -290,9 +301,10 @@ export function inspectText(source: string, sections: ResumeSection[], format: F
 
 export async function checkFile(buffer: Buffer, sections: ResumeSection[], kind: 'docx' | 'pdf'): Promise<FileCheck> {
   try {
-    const { docxText, pdfText } = await import('./export-text');
+    const { docxText, pdfText, pdfRawToUnicodeRadicals } = await import('./export-text');
     const content = kind === 'docx' ? docxText(buffer) : await pdfText(buffer);
-    return inspectText(content, sections, kind);
+    const rawRadicals = kind === 'pdf' ? pdfRawToUnicodeRadicals(buffer) : 0;
+    return inspectText(content, sections, kind, rawRadicals);
   } catch (error) {
     console.error('[career] file check could not read the file:', error);
     return inspectText('', sections, 'unreadable');

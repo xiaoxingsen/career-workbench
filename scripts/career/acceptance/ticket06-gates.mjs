@@ -20,9 +20,15 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { dirname } from 'node:path';
 
-const projectRoot = fileURLToPath(new URL('../../../', import.meta.url));
-const verify = join(projectRoot, 'scripts/career/acceptance/verify-installer-payload.mjs');
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const repoCandidate = resolve(scriptDir, '../../..');
+const projectRoot = existsSync(join(repoCandidate, 'package.json')) ? repoCandidate : scriptDir;
+const sameDirVerify = join(scriptDir, 'verify-installer-payload.mjs');
+const verify = existsSync(sameDirVerify)
+  ? sameDirVerify
+  : join(projectRoot, 'scripts/career/acceptance/verify-installer-payload.mjs');
 const sevenZip = findSevenZip();
 const work = mkdtempSync(join(tmpdir(), 'cw-gates-'));
 
@@ -80,7 +86,11 @@ function tree(name, { withAsar = true, withRésumé = false } = {}) {
   mkdirSync(join(root, 'resources/standalone'), { recursive: true });
   writeFileSync(join(root, 'CareerWorkbench.exe'), 'x');
   writeFileSync(join(root, 'resources/standalone/server.js'), 'x');
-  if (withAsar) writeFileSync(join(root, 'resources/app.asar'), 'x');
+  if (withAsar) {
+    const asarSrc = join(dirname(cleanInstaller), 'win-unpacked/resources/app.asar');
+    if (existsSync(asarSrc)) cpSync(asarSrc, join(root, 'resources/app.asar'));
+    else writeFileSync(join(root, 'resources/app.asar'), 'x');
+  }
   if (withRésumé) {
     mkdirSync(join(root, 'resources/standalone/data/career-exports'), { recursive: true });
     writeFileSync(join(root, 'resources/standalone/data/career-exports/私稿.docx'), 'x');
@@ -88,14 +98,17 @@ function tree(name, { withAsar = true, withRésumé = false } = {}) {
   return root;
 }
 
-const cleanInstaller = process.argv[2]
-  ? resolve(process.argv[2])
-  : (() => {
-      const dir = join(projectRoot, 'release-next');
-      const found = existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.exe')).sort() : [];
-      if (!found.length) throw new Error('no installer under release-next/');
-      return join(dir, found[found.length - 1]);
-    })();
+const flagVal = (flag) => {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 && process.argv[idx + 1] ? resolve(process.argv[idx + 1]) : null;
+};
+const positionalExe = process.argv[2] && !process.argv[2].startsWith('--') ? resolve(process.argv[2]) : null;
+const cleanInstaller = flagVal('--exe') ?? positionalExe ?? (() => {
+  const dir = join(projectRoot, 'release-next');
+  const found = existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.exe')).sort() : [];
+  if (!found.length) throw new Error('no installer under release-next/ (pass --exe <path>)');
+  return join(dir, found[found.length - 1]);
+})();
 
 if (!sevenZip) {
   console.error('no 7za.exe found — the gate cannot be replayed here');
@@ -108,8 +121,13 @@ if (!sevenZip) {
   record('最终 EXE 干净', code === 0, `退出码 ${code}；${verdict}`);
 }
 {
-  const dir = join(projectRoot, 'release-next/win-unpacked');
-  const { code, verdict } = gate(['--dir', dir]);
+  const unpackedArgIdx = process.argv.indexOf('--dir');
+  const dir = unpackedArgIdx >= 0
+    ? resolve(process.argv[unpackedArgIdx + 1])
+    : join(dirname(cleanInstaller), 'win-unpacked');
+  const { code, verdict } = existsSync(dir)
+    ? gate(['--dir', dir])
+    : { code: 2, verdict: `✗ missing win-unpacked at ${dir}` };
   record('unpacked 目录干净', code === 0, `退出码 ${code}；${verdict}`);
 }
 
@@ -280,7 +298,7 @@ const report = {
   results,
 };
 writeFileSync(join(work, 'report.json'), JSON.stringify(report, null, 2));
-const outDir = process.argv[3] ? resolve(process.argv[3]) : join(projectRoot, '交付/工单01-06_第四轮返工/03_逐单复验证据/06_包体门禁与回归');
+const outDir = flagVal('--out') ?? (process.argv[3] && !process.argv[3].startsWith('--') ? resolve(process.argv[3]) : join(work, 'out-report'));
 mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, 'report.json'), JSON.stringify(report, null, 2));
 console.log(`\n${results.length - failures}/${results.length} 通过 → ${join(outDir, 'report.json')}`);
