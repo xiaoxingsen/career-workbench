@@ -1,28 +1,50 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
+import {
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FileCheck2,
+  GripVertical,
+  MessageSquareText,
+  Pencil,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Wand2,
+} from 'lucide-react';
 import { useRouter } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { InterviewerPicker } from '@/components/interview/interviewer-picker';
+import { ResumePreview } from '@/components/preview/resume-preview';
+import { getPresetInterviewer } from '@/lib/interview/interviewers';
 import type { InterviewerConfig } from '@/types/interview';
+import type { Resume } from '@/types/resume';
 import { Notice } from './notice';
 import { Sources } from './sources';
 import { FileCheckPanel } from './file-check-panel';
-import { downloadFinal, formatTime, post, put, request } from '@/lib/career/client';
-import type { Draft, Evidence, Fact, Overrides, Pick, Requirement } from '@/lib/career/types';
-
-/**
- * One version of a résumé made for a job. The full résumé is shown first;
- * why each paragraph was chosen, where it came from and what is missing are
- * there when asked for, and none of it is ever exported.
- */
+import { ProposalCard } from './proposal-card';
+import { ProvisionalModal, type UnconfirmedItem } from './provisional-modal';
+import { ALL_TEMPLATES, TEMPLATE_GROUPS, templateLabel } from '@/lib/career/templates';
+import { downloadFinal, formatTime, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
+import type { Draft, Evidence, Fact, Overrides, Pick, ProposalStyle, Requirement, RewriteProposal } from '@/lib/career/types';
 
 export interface DraftView extends Draft {
   editedInEditor: boolean;
   previewText: string;
   requirements: Requirement[];
+  unconfirmedItems?: UnconfirmedItem[];
 }
 
 export interface FinalView {
@@ -38,30 +60,124 @@ export interface FinalView {
 const EVIDENCE: Record<Evidence['type'], { label: string; className: string }> = {
   direct: { label: '直接经验', className: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' },
   transferable: { label: '部分对应／可迁移', className: 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300' },
-  gap: { label: '缺证据', className: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' },
+  gap: { label: '缺证据 · 待补经历', className: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' },
 };
+
+const SECTION_BADGE_TONE: Record<string, string> = {
+  工作经历: 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300',
+  实习经历: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-950 dark:text-cyan-300',
+  项目经历: 'bg-violet-100 text-violet-800 dark:bg-violet-950 dark:text-violet-300',
+  教育背景: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
+  专业技能: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
+  个人简介: 'bg-zinc-200 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200',
+};
+
+const REWRITE_STYLES: Array<{ style: Exclude<ProposalStyle, 'batch' | 'skill_fusion'>; label: string; hint: string }> = [
+  { style: 'clear', label: '更精炼', hint: '压缩冗余，保留关键数字与动词' },
+  { style: 'quantify', label: '补量化', hint: '突出已有规模、频次与效果（不编造）' },
+  { style: 'star', label: 'STAR 法则', hint: '按情境-行动-结果梳理逻辑' },
+  { style: 'jd', label: '贴合本岗位 JD', hint: '贴合目标岗位用词与考察点' },
+];
 
 export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRegenerate?: () => void }) {
   const params = useParams<{ locale?: string }>();
   const locale = typeof params?.locale === 'string' && params.locale ? params.locale : 'zh';
+  const router = useRouter();
+
   const [draft, setDraft] = useState<DraftView | null>(null);
+  const [resume, setResume] = useState<Resume | null>(null);
   const [finals, setFinals] = useState<FinalView[]>([]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+
+  // Left column state
+  const [search, setSearch] = useState('');
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
-  const [replacing, setReplacing] = useState<string | null>(null);
   const [openSources, setOpenSources] = useState<string | null>(null);
-  const [showWhy, setShowWhy] = useState(false);
-  const [showUnused, setShowUnused] = useState(false);
-  const [showProof, setShowProof] = useState(false);
+
+  // Middle column state
+  const [expandedReq, setExpandedReq] = useState<string | null>(null);
+  const [showAllProposals, setShowAllProposals] = useState(false);
+
+  // Right column state
+  const [selectiveOpen, setSelectiveOpen] = useState(false);
+  const [selectedExportSections, setSelectedExportSections] = useState<string[]>([]);
+  const [provisionalModalOpen, setProvisionalModalOpen] = useState(false);
+  const [provisionalItems, setProvisionalItems] = useState<UnconfirmedItem[]>([]);
+
+  // Resizable 3-column widths (%)
+  const [leftPct, setLeftPct] = useState(28);
+  const [midPct, setMidPct] = useState(36);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('cw_3col_widths');
+      if (saved) {
+        const parsed = JSON.parse(saved) as { left?: number; mid?: number };
+        if (typeof parsed.left === 'number' && typeof parsed.mid === 'number') {
+          setLeftPct(Math.min(40, Math.max(20, parsed.left)));
+          setMidPct(Math.min(48, Math.max(24, parsed.mid)));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const startDrag = (which: 'left' | 'mid') => (e: React.MouseEvent) => {
+    e.preventDefault();
+    const box = containerRef.current;
+    if (!box) return;
+    const rect = box.getBoundingClientRect();
+    const onMove = (ev: MouseEvent) => {
+      const pct = ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * 100;
+      if (which === 'left') {
+        const nextLeft = Math.min(40, Math.max(20, pct));
+        setLeftPct(nextLeft);
+        try {
+          localStorage.setItem('cw_3col_widths', JSON.stringify({ left: nextLeft, mid: midPct }));
+        } catch {
+          // ignore
+        }
+      } else {
+        const nextMid = Math.min(50, Math.max(22, pct - leftPct));
+        setMidPct(nextMid);
+        try {
+          localStorage.setItem('cw_3col_widths', JSON.stringify({ left: leftPct, mid: nextMid }));
+        } catch {
+          // ignore
+        }
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
 
   const load = useCallback(async () => {
     try {
-      setDraft(await request<DraftView>(`/api/career/drafts/${draftId}`));
-      const all = await request<FinalView[]>('/api/career/finals');
-      setFinals(all.filter((item) => item.draftId === draftId));
+      const loadedDraft = await request<DraftView>(`/api/career/drafts/${draftId}`);
+      setDraft(loadedDraft);
+      const [loadedResume, allFinals] = await Promise.all([
+        request<Resume>(`/api/resume/${loadedDraft.resumeId}`).catch(() => null),
+        request<FinalView[]>('/api/career/finals'),
+      ]);
+      setResume(loadedResume);
+      if (loadedResume) {
+        setSelectedExportSections((prev) =>
+          prev.length === 0
+            ? loadedResume.sections.filter((s) => s.visible !== false).map((s) => s.id)
+            : prev,
+        );
+      }
+      setFinals(allFinals.filter((item) => item.draftId === draftId));
       setError('');
     } catch (err) {
       setError(err instanceof Error ? err.message : '读取稿件失败');
@@ -72,40 +188,74 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     void load();
   }, [load]);
 
-  const revise = async (patch: Overrides, done?: string) => {
+  const revise = async (patchBody: Overrides, done?: string) => {
+    if (!draft) return;
     setBusy(true);
     setError('');
     setNotice('');
     try {
-      // Send the revision this page was built from: the server refuses the save
-      // if another window wrote in between, instead of silently overwriting it.
-      setDraft(await put<DraftView>(`/api/career/drafts/${draftId}`, {
-        ...patch,
-        expectedRevision: draft?.revision,
-      }));
+      const updated = await put<DraftView>(`/api/career/drafts/${draftId}`, {
+        ...patchBody,
+        expectedRevision: draft.revision,
+      });
+      setDraft(updated);
+      const updatedResume = await request<Resume>(`/api/resume/${updated.resumeId}`).catch(() => null);
+      if (updatedResume) setResume(updatedResume);
       setEditing(null);
-      setReplacing(null);
       if (done) setNotice(done);
     } catch (err) {
-      const message = err instanceof Error ? err.message : '保存失败';
-      // The text stays in the editor: reloading would throw away what was typed.
-      setError(message);
+      setError(err instanceof Error ? err.message : '保存失败');
     } finally {
       setBusy(false);
     }
   };
 
-  const finalize = async () => {
+  const switchTemplate = async (template: string) => {
     if (!draft) return;
-    const warning = draft.provisional
-      ? '这份稿里有暂用、尚未核准的职称、时间或联系方式。仍要定稿吗？核准后可以重新生成并再定一版。'
-      : '定稿后这一版的内容和导出文件会固定下来，之后的修改会生成新的一版。';
-    if (!window.confirm(warning)) return;
     setBusy(true);
     setError('');
     try {
-      const made = await post<FinalView>(`/api/career/drafts/${draftId}/final`);
-      setNotice(`已定稿为第 ${made.version} 版，PDF 共 ${made.pageCount} 页。`);
+      const updated = await put<DraftView>(`/api/career/drafts/${draftId}`, {
+        template,
+        expectedRevision: draft.revision,
+      });
+      setDraft(updated);
+      const updatedResume = await request<Resume>(`/api/resume/${updated.resumeId}`).catch(() => null);
+      if (updatedResume) setResume(updatedResume);
+      setNotice(`已切换模板为「${templateLabel(template)}」`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换模板失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runFinalize = async (confirmProvisional = false) => {
+    if (!draft) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await fetch(`/api/career/drafts/${draftId}/final`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(typeof window !== 'undefined' && localStorage.getItem('jade_fingerprint')
+            ? { 'x-fingerprint': localStorage.getItem('jade_fingerprint')! }
+            : {}),
+        },
+        body: JSON.stringify({ confirmProvisional }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        if (body?.code === 'PROVISIONAL_CONFIRM_REQUIRED' && Array.isArray(body?.unconfirmedItems)) {
+          setProvisionalItems(body.unconfirmedItems);
+          setProvisionalModalOpen(true);
+          return;
+        }
+        throw new Error(body?.error || '定稿失败');
+      }
+      setProvisionalModalOpen(false);
+      setNotice(`已定稿为第 ${body.version} 版，PDF 共 ${body.pageCount} 页。`);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : '定稿失败');
@@ -114,274 +264,648 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     }
   };
 
+  const generateProposals = async (mode: 'batch' | 'single', factId?: string, style?: Exclude<ProposalStyle, 'batch' | 'skill_fusion'>) => {
+    if (!draft) return;
+    if (!hasModel()) {
+      setError('请先点击右上角设置图标配置 AI 模型密钥，再生成改写提案。');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await post<{ draft: DraftView; note: string }>(
+        `/api/career/drafts/${draftId}/proposals`,
+        { mode, factId, style },
+        modelHeaders(),
+      );
+      if (res.draft) setDraft(res.draft);
+      setNotice(res.note || '已生成改写提案，请逐条审阅');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '生成改写提案失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const decideProposal = async (params: {
+    proposalId: string;
+    action: 'accept' | 'edit' | 'reject';
+    editedText?: string;
+    confirmRisk?: boolean;
+  }) => {
+    if (!draft) return;
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await patch<DraftView>(`/api/career/drafts/${draftId}/proposals`, {
+        ...params,
+        expectedRevision: draft.revision,
+      });
+      setDraft(updated);
+      const updatedResume = await request<Resume>(`/api/resume/${updated.resumeId}`).catch(() => null);
+      if (updatedResume) setResume(updatedResume);
+      setNotice(params.action === 'reject' ? '已拒绝该改写建议，原文保持不变' : '已采纳并同步更新预览');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '处理提案失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const practiceSentence = async (text: string, group: string, section: string) => {
+    if (!draft) return;
+    setBusy(true);
+    setError('');
+    try {
+      const preset = getPresetInterviewer('project_deep_dive', locale === 'en' ? 'en' : 'zh') ?? getPresetInterviewer('hr', 'zh');
+      const { sessionId } = await post<{ sessionId: string }>(`/api/career/drafts/${draft.id}/interview`, {
+        interviewers: preset ? [preset] : [],
+        focusBullet: { section, group, text },
+        locale,
+      });
+      router.push(`/interview/${sessionId}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '发起单句模拟面试失败');
+      setBusy(false);
+    }
+  };
+
+  const pickedMap = useMemo(() => {
+    const m = new Map<string, Pick>();
+    for (const p of draft?.picks ?? []) m.set(p.factId, p);
+    return m;
+  }, [draft?.picks]);
+
+  const factSections = useMemo(() => {
+    if (!draft) return [];
+    const q = search.trim().toLowerCase();
+    const bullets = draft.facts.filter(
+      (f) => f.kind === 'bullet' && f.section !== '求职意向' && (!q || f.text.toLowerCase().includes(q) || f.group.toLowerCase().includes(q)),
+    );
+    const bySection = new Map<string, Fact[]>();
+    for (const f of bullets) {
+      bySection.set(f.section, [...(bySection.get(f.section) ?? []), f]);
+    }
+    return [...bySection.entries()];
+  }, [draft, search]);
+
   if (error && !draft) return <Notice tone="error">{error}</Notice>;
-  if (!draft) return <p className="py-6 text-sm text-zinc-500">正在读取稿件…</p>;
+  if (!draft) return <p className="py-6 text-sm text-zinc-500">正在读取工作台…</p>;
 
   const factOf = (id: string) => draft.facts.find((fact) => fact.id === id);
-  const removed = (draft.overrides.removed ?? []).filter((id) => factOf(id));
-  const picked = new Set(draft.picks.map((pick) => pick.factId));
-  const unused = draft.facts.filter((fact) => fact.kind === 'bullet' && fact.section !== '求职意向' && !picked.has(fact.id) && !removed.includes(fact.id));
-
-  /** The paragraphs the user may put in place of one: the same experience first. */
-  const alternatives = (pick: Pick): Fact[] => {
-    const group = factOf(pick.factId)?.group;
-    const same = unused.filter((fact) => fact.group === group);
-    const others = unused.filter((fact) => fact.group !== group && !sameClaim(fact, factOf(pick.factId))).slice(0, 6);
-    return [...same.slice(0, 6), ...others];
-  };
-
-  const move = (pick: Pick, step: -1 | 1) => {
-    const fact = factOf(pick.factId);
-    const siblings = draft.picks.filter((other) => factOf(other.factId)?.group === fact?.group && factOf(other.factId)?.kind === fact?.kind);
-    const index = siblings.findIndex((other) => other.factId === pick.factId);
-    const target = siblings[index + step];
-    if (!target) return;
-    const order = draft.picks.map((other) => other.factId);
-    order[draft.picks.indexOf(pick)] = target.factId;
-    order[draft.picks.indexOf(target)] = pick.factId;
-    void revise({ order }, '已调整顺序');
-  };
-
-  let lastGroup = '';
+  const proposals: RewriteProposal[] = draft.overrides?.proposals ?? [];
+  const pendingProposals = proposals.filter((p) => p.status === 'pending');
+  const shownProposals = showAllProposals ? proposals : pendingProposals;
+  const orderIndex = { direct: 0, transferable: 1, gap: 2 };
+  const sortedEvidence = [...draft.evidence].sort((a, b) => orderIndex[a.type] - orderIndex[b.type]);
+  const rightPct = Math.max(24, 100 - leftPct - midPct);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {error && <Notice tone="error">{error}</Notice>}
       {notice && <Notice tone="ok">{notice}</Notice>}
 
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      {/* Top sub-header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-950">
         <div>
           <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
             {draft.company} · {draft.jobTitle}
             <span className="ml-2 text-sm font-normal text-zinc-500">第 {draft.version} 版 · {formatTime(draft.updatedAt)}</span>
           </h2>
-          <p className="mt-1 text-sm text-zinc-500">
-            {draft.pages === 0 ? '不限（内容优先）' : `${draft.pages} 页版式`} · PDF 实际 {draft.pageCount > 0 ? `${draft.pageCount} 页` : '页数待排版确认'} · {draft.mode === 'model' ? '模型建议改写（已逐句核对）' : '本地选材，句子保持原文'} · 基于母稿第 {draft.masterRevision} 次修订
+          <p className="mt-0.5 text-xs text-zinc-500">
+            模板：{templateLabel(draft.template)} · {draft.mode === 'model' ? '含 AI 建议审阅' : '本地选材，句子保持原文'} · 基于母稿第 {draft.masterRevision} 次修订
           </p>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {onRegenerate && (
-            <Button variant="outline" onClick={onRegenerate}>
+            <Button variant="outline" size="sm" onClick={onRegenerate}>
               重新生成
             </Button>
           )}
-          <Button variant="outline" onClick={() => window.open(`/${locale}/editor/${draft.resumeId}`, '_blank')}>
+          <Button variant="outline" size="sm" onClick={() => void generateProposals('batch')} disabled={busy}>
+            <Sparkles className="mr-1.5 h-3.5 w-3.5" />
+            批量生成改写提案
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => window.open(`/${locale}/editor/${draft.resumeId}`, '_blank')}>
             在完整编辑器中排版
           </Button>
-          <Button disabled={busy} onClick={() => void finalize()}>
+          <Button size="sm" disabled={busy} onClick={() => void runFinalize(false)}>
             定稿
           </Button>
         </div>
       </div>
 
-      {draft.provisional && <Notice tone="info">这份稿用到了暂用、待你核准的职称、时间或联系方式。定稿前请到「母简历」核准。</Notice>}
-      {draft.editedInEditor && <Notice tone="info">你在完整编辑器里改过这一版。定稿和导出以编辑器里的内容为准；在这里增删段落会按下面的取舍重新组稿。</Notice>}
+      {draft.provisional && (
+        <Notice tone="info">
+          这份稿里包含{(draft.unconfirmedItems?.length ?? 0) > 0 ? ` ${draft.unconfirmedItems?.length} 条` : ''}暂用或未确认的内容。点击「定稿」时会弹出清单供你逐条确认或放行。
+        </Notice>
+      )}
+      {draft.editedInEditor && (
+        <Notice tone="info">
+          你在完整编辑器中调整过这版简历。两个入口已共享同一修订号（rev {draft.revision}），标题与正文修改均可同步保留。
+        </Notice>
+      )}
 
-      <section className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-        <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
-          <h3 className="mb-2 text-sm font-semibold text-zinc-700 dark:text-zinc-300">简历正文</h3>
-          <pre className="whitespace-pre-wrap font-sans text-[13px] leading-6 text-zinc-900 dark:text-zinc-100">{draft.previewText}</pre>
-        </div>
-
-        <div className="space-y-3">
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={() => setShowWhy((value) => !value)}>
-              {showWhy ? '收起' : '展开'}入选原因与来源
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => setShowUnused((value) => !value)}>
-              {showUnused ? '收起' : '查看'}未选用的段落
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => setShowProof((value) => !value)}>
-              {showProof ? '收起' : '查看'}这份材料能证明什么
-            </Button>
+      {/* 3-Column Flat Workbench (Layout B) */}
+      <div
+        ref={containerRef}
+        className="flex flex-col gap-3 lg:flex-row lg:items-stretch lg:gap-0"
+      >
+        {/* LEFT COLUMN: 母简历素材库抽屉 */}
+        <section
+          style={{ flexBasis: `${leftPct}%` }}
+          className="flex min-w-0 flex-col rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950 lg:max-h-[78vh]"
+        >
+          <div className="border-b border-zinc-200 p-3 dark:border-zinc-800">
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">母简历素材库</h3>
+              <span className="text-xs text-zinc-500">
+                已选 {draft.picks.filter((p) => factOf(p.factId)?.kind === 'bullet').length} 句
+              </span>
+            </div>
+            <div className="relative">
+              <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-400" />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索经历或关键词…"
+                className="h-8 pl-8 text-xs"
+              />
+            </div>
           </div>
 
-          {showProof && <ProofPanel draft={draft} />}
-
-          <div className="max-h-[60vh] space-y-1 overflow-y-auto rounded-xl border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-950">
-            {draft.picks
-              .filter((pick) => factOf(pick.factId)?.kind === 'bullet' && factOf(pick.factId)?.section !== '专业技能' && factOf(pick.factId)?.section !== '个人简介')
-              .map((pick) => {
-                const fact = factOf(pick.factId);
-                if (!fact) return null;
-                const heading = fact.group !== lastGroup ? fact.group : '';
-                lastGroup = fact.group;
-                return (
-                  <div key={pick.factId} className="rounded-md px-2 py-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-900">
-                    {heading && <div className="pt-1 text-xs font-medium text-zinc-400">{heading}</div>}
-                    {editing === pick.factId ? (
-                      <div className="space-y-2">
-                        <Textarea autoFocus value={editText} rows={3} onChange={(event) => setEditText(event.target.value)} />
-                        <div className="flex gap-2">
-                          <Button size="xs" disabled={busy || !editText.trim()} onClick={() => void revise({ edits: { [pick.factId]: editText } }, '已保存你的修改')}>
-                            保存
-                          </Button>
-                          <Button size="xs" variant="ghost" onClick={() => setEditing(null)}>
-                            取消
-                          </Button>
-                        </div>
-                      </div>
-                    ) : (
-                      <>
-                        <p className="text-sm leading-6 text-zinc-800 dark:text-zinc-200">
-                          {pick.text}
-                          {pick.text !== pick.original && <span className="ml-1 text-xs text-sky-700 dark:text-sky-300">已改</span>}
-                        </p>
-                        {(showWhy || pick.reason === '你手动选入') && (
-                          <p className="text-xs text-zinc-500">
-                            {pick.reason}
-                            {showWhy && openSources === pick.factId && (
-                              <span className="block">
-                                <Sources sources={fact.sources} delivery={fact.delivery} />
-                              </span>
+          <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
+            {factSections.map(([sectionName, sectionFacts]) => {
+              const selectedCount = sectionFacts.filter((f) => pickedMap.has(f.id)).length;
+              const collapsed = collapsedGroups[sectionName] === true;
+              const badgeTone = SECTION_BADGE_TONE[sectionName] ?? 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300';
+              return (
+                <div key={sectionName} className="rounded-lg border border-zinc-200/80 dark:border-zinc-800">
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-between px-2.5 py-2 text-left text-xs font-medium hover:bg-zinc-50 dark:hover:bg-zinc-900"
+                    onClick={() => setCollapsedGroups((prev) => ({ ...prev, [sectionName]: !collapsed }))}
+                  >
+                    <div className="flex items-center gap-2">
+                      {collapsed ? <ChevronRight className="h-3.5 w-3.5 text-zinc-400" /> : <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />}
+                      <span className={`rounded px-1.5 py-0.5 text-[11px] ${badgeTone}`}>{sectionName}</span>
+                    </div>
+                    <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] tabular-nums text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                      {selectedCount}/{sectionFacts.length}
+                    </span>
+                  </button>
+                  {!collapsed && (
+                    <div className="divide-y divide-zinc-100 border-t border-zinc-100 dark:divide-zinc-800/80 dark:border-zinc-800">
+                      {sectionFacts.map((fact) => {
+                        const pick = pickedMap.get(fact.id);
+                        const checked = Boolean(pick);
+                        const displayText = pick?.text ?? fact.text;
+                        const isEdited = Boolean(pick && pick.text !== pick.original);
+                        return (
+                          <div key={fact.id} className="space-y-1 p-2 text-xs hover:bg-zinc-50/70 dark:hover:bg-zinc-900/50">
+                            <div className="flex items-start gap-2">
+                              <input
+                                type="checkbox"
+                                className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-600"
+                                checked={checked}
+                                disabled={busy}
+                                onChange={() => {
+                                  if (checked) void revise({ removed: [fact.id] }, '已从本稿移出');
+                                  else void revise({ unremoved: [fact.id], pinned: [fact.id] }, '已选入本稿');
+                                }}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1 text-[11px] text-zinc-400">
+                                  <span className="truncate">{fact.group}</span>
+                                  {(!fact.confirmed || fact.provisional) && (
+                                    <span className="rounded bg-red-100 px-1 text-[10px] text-red-700 dark:bg-red-950 dark:text-red-300">
+                                      待核准
+                                    </span>
+                                  )}
+                                  {isEdited && (
+                                    <span className="rounded bg-sky-100 px-1 text-[10px] text-sky-700 dark:bg-sky-950 dark:text-sky-300">
+                                      已改写
+                                    </span>
+                                  )}
+                                </div>
+                                {editing === fact.id ? (
+                                  <div className="mt-1 space-y-1.5">
+                                    <Textarea rows={3} value={editText} onChange={(e) => setEditText(e.target.value)} className="text-xs" />
+                                    <div className="flex gap-1.5">
+                                      <Button
+                                        size="xs"
+                                        disabled={busy || !editText.trim()}
+                                        onClick={() => void revise({ pinned: [fact.id], unremoved: [fact.id], edits: { [fact.id]: editText } }, '已保存修改')}
+                                      >
+                                        保存
+                                      </Button>
+                                      <Button size="xs" variant="ghost" onClick={() => setEditing(null)}>
+                                        取消
+                                      </Button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <p className={`mt-0.5 leading-5 ${checked ? 'text-zinc-900 dark:text-zinc-100' : 'text-zinc-500'}`}>
+                                    {displayText}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                            {editing !== fact.id && (
+                              <div className="flex flex-wrap items-center gap-1 pl-5">
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  className="h-6 px-1.5 text-[11px] text-zinc-500"
+                                  onClick={() => {
+                                    setEditText(displayText);
+                                    setEditing(fact.id);
+                                  }}
+                                >
+                                  <Pencil className="mr-1 h-3 w-3" />
+                                  手改
+                                </Button>
+                                {isEdited && (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    className="h-6 px-1.5 text-[11px] text-zinc-500"
+                                    onClick={() => void revise({ restore: [fact.id] }, '已恢复母稿原句')}
+                                  >
+                                    <RotateCcw className="mr-1 h-3 w-3" />
+                                    还原
+                                  </Button>
+                                )}
+                                <DropdownMenu>
+                                  <DropdownMenuTrigger asChild>
+                                    <Button size="xs" variant="ghost" className="h-6 px-1.5 text-[11px] text-sky-700 dark:text-sky-300" disabled={busy}>
+                                      <Wand2 className="mr-1 h-3 w-3" />
+                                      AI改写
+                                    </Button>
+                                  </DropdownMenuTrigger>
+                                  <DropdownMenuContent align="start" className="w-52">
+                                    <DropdownMenuLabel className="text-[11px]">生成改写提案卡（先审后用）</DropdownMenuLabel>
+                                    {REWRITE_STYLES.map((item) => (
+                                      <DropdownMenuItem
+                                        key={item.style}
+                                        className="cursor-pointer"
+                                        onClick={() => void generateProposals('single', fact.id, item.style)}
+                                      >
+                                        <div>
+                                          <div className="text-xs font-medium">{item.label}</div>
+                                          <div className="text-[10px] text-zinc-500">{item.hint}</div>
+                                        </div>
+                                      </DropdownMenuItem>
+                                    ))}
+                                  </DropdownMenuContent>
+                                </DropdownMenu>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  className="h-6 px-1.5 text-[11px] text-zinc-500"
+                                  onClick={() => void practiceSentence(displayText, fact.group, fact.section)}
+                                >
+                                  <MessageSquareText className="mr-1 h-3 w-3" />
+                                  练面试
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  className="h-6 px-1.5 text-[11px] text-zinc-400"
+                                  onClick={() => setOpenSources(openSources === fact.id ? null : fact.id)}
+                                >
+                                  出处
+                                </Button>
+                              </div>
                             )}
-                          </p>
-                        )}
-                        <div className="flex flex-wrap gap-1">
-                          {showWhy && (
-                            <Button variant="ghost" size="icon-xs" title="来源" onClick={() => setOpenSources(openSources === pick.factId ? null : pick.factId)}>
-                              来源
+                            {openSources === fact.id && (
+                              <div className="pl-5 text-[11px] text-zinc-500">
+                                <Sources sources={fact.sources} delivery={fact.delivery} />
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Splitter 1 */}
+        <div
+          onMouseDown={startDrag('left')}
+          title="拖拽调整栏宽"
+          className="hidden w-2.5 shrink-0 cursor-col-resize items-center justify-center lg:flex"
+        >
+          <GripVertical className="h-4 w-4 text-zinc-300 hover:text-zinc-500" />
+        </div>
+
+        {/* MIDDLE COLUMN: JD 要求选材 + AI 改写提案 */}
+        <section
+          style={{ flexBasis: `${midPct}%` }}
+          className="flex min-w-0 flex-col gap-3 lg:max-h-[78vh]"
+        >
+          {/* JD 逐条选材卡片 */}
+          <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
+            <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-2.5 dark:border-zinc-800">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">按岗位要求选材（Ticket 07）</h3>
+                <p className="text-[11px] text-zinc-500">
+                  {draft.snapshot?.backgroundStatus === 'official'
+                    ? '已结合公司官网背景对匹配度加权（蓝色标记表示受背景影响）'
+                    : '按岗位原文逐条对照候选经历与缺口'}
+                </p>
+              </div>
+              <span className="text-xs text-zinc-500">{sortedEvidence.length} 项</span>
+            </div>
+            <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
+              {sortedEvidence.map((item) => {
+                const req = draft.requirements.find((r) => r.id === item.requirementId);
+                if (!req) return null;
+                const badge = EVIDENCE[item.type];
+                const candidates = item.candidates ?? [];
+                const isExpanded = expandedReq === req.id;
+                const activePick = candidates.find((c) => pickedMap.has(c.factId)) ?? candidates[0];
+                const activeFact = activePick ? factOf(activePick.factId) : undefined;
+                return (
+                  <div key={req.id} className="rounded-lg border border-zinc-200 p-2.5 text-xs dark:border-zinc-800">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${badge.className}`}>
+                        {badge.label}
+                      </span>
+                      <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                        {req.kind}
+                      </span>
+                      {item.backgroundInfluenced && (
+                        <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[11px] text-sky-800 dark:bg-sky-950 dark:text-sky-300">
+                          公司背景加权
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1.5 font-medium text-zinc-900 dark:text-zinc-100">{req.text}</p>
+                    {item.type === 'gap' ? (
+                      <p className="mt-1 rounded bg-amber-50 px-2 py-1 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+                        {item.note}
+                      </p>
+                    ) : activeFact ? (
+                      <div className="mt-1.5 rounded bg-zinc-50 p-2 dark:bg-zinc-900">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="space-y-0.5">
+                            <p className="text-zinc-800 dark:text-zinc-200">{pickedMap.get(activeFact.id)?.text ?? activeFact.text}</p>
+                            <p className="text-[11px] text-zinc-500">
+                              {activePick?.reason} · 来源：{activeFact.sources.map((s) => `${s.file} ${s.location}`).join('；')}
+                            </p>
+                          </div>
+                          {candidates.length > 1 && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              onClick={() => setExpandedReq(isExpanded ? null : req.id)}
+                            >
+                              {isExpanded ? '收起' : `换一条(${candidates.length})`}
                             </Button>
                           )}
-                          <Button variant="ghost" size="xs" onClick={() => void move(pick, -1)}>
-                            上移
-                          </Button>
-                          <Button variant="ghost" size="xs" onClick={() => void move(pick, 1)}>
-                            下移
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => {
-                              setReplacing(replacing === pick.factId ? null : pick.factId);
-                            }}
-                          >
-                            替换
-                          </Button>
-                          <Button variant="ghost" size="xs" disabled={pick.text === pick.original} onClick={() => void revise({ restore: [pick.factId] }, '已换回原文')}>
-                            换回原文
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => {
-                              setEditText(pick.text);
-                              setEditing(pick.factId);
-                            }}
-                          >
-                            修改这句
-                          </Button>
-                          <Button variant="ghost" size="xs" onClick={() => void revise({ removed: [pick.factId] }, '已删除这一段')}>
-                            删除
-                          </Button>
                         </div>
-                      </>
-                    )}
-                    {replacing === pick.factId && (
-                      <div className="mt-1 space-y-1 rounded-md bg-zinc-50 p-2 dark:bg-zinc-900">
-                        <p className="text-xs text-zinc-500">换用母稿里的另一段（先列同一段经历的）：</p>
-                        {alternatives(pick).length === 0 && <p className="text-xs text-zinc-400">没有可替换的段落。</p>}
-                        {alternatives(pick).map((fact) => (
-                          <button
-                            key={fact.id}
-                            type="button"
-                            className="block w-full rounded px-2 py-1 text-left text-xs text-zinc-700 hover:bg-zinc-200 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                            onClick={() => void revise({ pinned: [fact.id], removed: [pick.factId] }, '已替换')}
-                          >
-                            {fact.text}
-                          </button>
-                        ))}
+                        {isExpanded && (
+                          <div className="mt-2 space-y-1 border-t border-zinc-200 pt-2 dark:border-zinc-800">
+                            {candidates.map((cand) => {
+                              const candFact = factOf(cand.factId);
+                              if (!candFact) return null;
+                              const isPicked = pickedMap.has(cand.factId);
+                              return (
+                                <div key={cand.factId} className="flex items-start justify-between gap-2 rounded bg-white p-1.5 dark:bg-zinc-950">
+                                  <div className="text-[11px]">
+                                    <p className="text-zinc-800 dark:text-zinc-200">{candFact.text}</p>
+                                    <p className="text-zinc-400">
+                                      {cand.reason} · {candFact.sources[0]?.file} {candFact.sources[0]?.location}
+                                    </p>
+                                  </div>
+                                  <Button
+                                    size="xs"
+                                    variant={isPicked ? 'secondary' : 'outline'}
+                                    disabled={busy || isPicked}
+                                    onClick={() =>
+                                      void revise(
+                                        {
+                                          pinned: [cand.factId],
+                                          unremoved: [cand.factId],
+                                          ...(activePick && activePick.factId !== cand.factId ? { removed: [activePick.factId] } : {}),
+                                        },
+                                        '已按岗位要求替换经历',
+                                      )
+                                    }
+                                  >
+                                    {isPicked ? '当前已选' : '换用这条'}
+                                  </Button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
+                    ) : (
+                      <p className="mt-1 text-zinc-500">{item.note}</p>
                     )}
                   </div>
                 );
               })}
-            {removed.length > 0 && (
-              <div className="mt-2 border-t border-dashed border-zinc-200 pt-2 dark:border-zinc-800">
-                <p className="px-2 text-xs text-zinc-400">已删除</p>
-                {removed.map((id) => (
-                  <div key={id} className="flex items-center gap-2 px-2 py-1 text-xs text-zinc-500 line-through decoration-zinc-300">
-                    <span className="flex-1">{factOf(id)?.text}</span>
-                    <Button variant="ghost" size="xs" onClick={() => void revise({ unremoved: [id] }, '已恢复这一段')}>
-                      恢复
+            </div>
+          </div>
+
+          {/* AI 改写提案区 */}
+          <div className="flex max-h-[44%] flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
+            <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-2 dark:border-zinc-800">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">AI 改写提案（Ticket 08）</h3>
+                {pendingProposals.length > 0 && (
+                  <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800 dark:bg-sky-950 dark:text-sky-300">
+                    {pendingProposals.length} 条待审
+                  </span>
+                )}
+              </div>
+              {proposals.length > pendingProposals.length && (
+                <button
+                  type="button"
+                  className="text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                  onClick={() => setShowAllProposals((v) => !v)}
+                >
+                  {showAllProposals ? '只看未审' : `查看全部 (${proposals.length})`}
+                </button>
+              )}
+            </div>
+            <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
+              {shownProposals.length === 0 ? (
+                <p className="py-4 text-center text-xs text-zinc-400">
+                  暂无待审改写提案。可在上方点「批量生成改写提案」，或在左侧任意句子旁点「AI改写」生成。
+                </p>
+              ) : (
+                shownProposals.map((proposal) => (
+                  <ProposalCard
+                    key={proposal.id}
+                    proposal={proposal}
+                    busy={busy}
+                    onDecide={decideProposal}
+                    onPracticeSentence={(text, group, section) => void practiceSentence(text, group, section)}
+                  />
+                ))
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Splitter 2 */}
+        <div
+          onMouseDown={startDrag('mid')}
+          title="拖拽调整栏宽"
+          className="hidden w-2.5 shrink-0 cursor-col-resize items-center justify-center lg:flex"
+        >
+          <GripVertical className="h-4 w-4 text-zinc-300 hover:text-zinc-500" />
+        </div>
+
+        {/* RIGHT COLUMN: 实时简历预览 + 50 模板切换 + 定稿导出 */}
+        <section
+          style={{ flexBasis: `${rightPct}%` }}
+          className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950 lg:max-h-[78vh]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-3 py-2.5 dark:border-zinc-800">
+            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">实时简历预览</h3>
+            <select
+              aria-label="选择简历模板"
+              disabled={busy}
+              value={draft.template}
+              onChange={(e) => void switchTemplate(e.target.value)}
+              className="h-7 max-w-[200px] rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+            >
+              {TEMPLATE_GROUPS.map((group) => (
+                <optgroup key={group} label={group}>
+                  {ALL_TEMPLATES.filter((t) => t.group === group).map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}（{t.id}）
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex-1 overflow-auto bg-zinc-100/80 p-3 dark:bg-zinc-900/60">
+            {resume ? (
+              <div className="mx-auto w-full max-w-[794px] origin-top rounded bg-white shadow-sm">
+                <ResumePreview resume={resume} />
+              </div>
+            ) : (
+              <pre className="whitespace-pre-wrap rounded bg-white p-4 font-sans text-xs leading-6 text-zinc-900">{draft.previewText}</pre>
+            )}
+          </div>
+
+          {/* 导出、检查与整稿面试 */}
+          <div className="space-y-2 border-t border-zinc-200 p-3 text-xs dark:border-zinc-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                定稿与导出（{finals.length} 个定稿版本）
+              </span>
+              {resume && (
+                <button
+                  type="button"
+                  className="text-sky-700 underline-offset-2 hover:underline dark:text-sky-300"
+                  onClick={() => setSelectiveOpen((v) => !v)}
+                >
+                  {selectiveOpen ? '收起小节筛选' : '按勾选小节导出'}
+                </button>
+              )}
+            </div>
+
+            {selectiveOpen && resume && (
+              <div className="flex flex-wrap gap-2 rounded-md bg-zinc-50 p-2 dark:bg-zinc-900">
+                {resume.sections
+                  .filter((s) => s.visible !== false)
+                  .map((section) => {
+                    const checked = selectedExportSections.includes(section.id);
+                    return (
+                      <label key={section.id} className="flex items-center gap-1 text-[11px]">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            setSelectedExportSections((prev) =>
+                              e.target.checked ? [...prev, section.id] : prev.filter((id) => id !== section.id),
+                            );
+                          }}
+                        />
+                        {section.title}
+                      </label>
+                    );
+                  })}
+              </div>
+            )}
+
+            {finals.length === 0 ? (
+              <div className="flex items-center justify-between rounded-md bg-zinc-50 px-2.5 py-2 text-zinc-500 dark:bg-zinc-900">
+                <span>还未定稿。点击右上角「定稿」生成可投递 Word / PDF。</span>
+                <Button size="xs" variant="outline" onClick={() => void runFinalize(false)} disabled={busy}>
+                  立即定稿
+                </Button>
+              </div>
+            ) : (
+              <div className="max-h-36 space-y-1.5 overflow-y-auto">
+                {finals.map((item) => (
+                  <div key={item.id} className="flex flex-wrap items-center gap-1.5 rounded-md bg-zinc-50 px-2.5 py-1.5 dark:bg-zinc-900">
+                    <span className="font-medium text-zinc-900 dark:text-zinc-100">v{item.version}</span>
+                    <span className="text-zinc-500">{formatTime(item.createdAt)}</span>
+                    <span className="flex-1" />
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() =>
+                        void downloadFinal(
+                          item.id,
+                          'docx',
+                          selectiveOpen ? selectedExportSections : undefined,
+                        ).catch((err) => setError(err.message))
+                      }
+                    >
+                      <Download className="mr-1 h-3 w-3" />
+                      Word
                     </Button>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() =>
+                        void downloadFinal(
+                          item.id,
+                          'pdf',
+                          selectiveOpen ? selectedExportSections : undefined,
+                        ).catch((err) => setError(err.message))
+                      }
+                    >
+                      <Download className="mr-1 h-3 w-3" />
+                      PDF
+                    </Button>
+                    <FileCheckPanel finalId={item.id} resumeId={draft.resumeId} />
+                    <InterviewStarter finalId={item.id} />
                   </div>
                 ))}
               </div>
             )}
           </div>
+        </section>
+      </div>
 
-          {showUnused && (
-            <div className="max-h-[40vh] space-y-1 overflow-y-auto rounded-xl border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-950">
-              <p className="px-2 pb-1 text-xs text-zinc-500">母稿里这次没用上的段落（共 {unused.length}）。选入后会固定保留，直到你删除。</p>
-              {unused.map((fact) => (
-                <div key={fact.id} className="flex items-start gap-2 rounded-md px-2 py-1.5">
-                  <span className="flex-1 text-xs leading-5 text-zinc-600 dark:text-zinc-400">
-                    <span className="mr-1 text-zinc-400">{fact.group.slice(0, 18)}</span>
-                    {fact.text}
-                  </span>
-                  <Button variant="outline" size="xs" onClick={() => void revise({ pinned: [fact.id] }, '已选入这一段')}>
-                    选入
-                  </Button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </section>
-
-      <section className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
-        <h3 className="mb-2 text-sm font-semibold text-zinc-700 dark:text-zinc-300">导出与模拟面试</h3>
-        <p className="mb-3 text-xs text-zinc-500">定稿会同时生成 Word 和 PDF，内容完全一致。定稿后改动母简历或这一版稿件，都不会改变已定稿的内容、文件和面试所读的简历。</p>
-        <p className="mb-3 text-xs text-zinc-500">页数按 PDF 版计算。Word 版由 Word 重新排版，留白更大，内容接近一页时通常会多出半页到一页；需要严格控制在指定页数时以 PDF 投递。</p>
-        {finals.length === 0 ? (
-          <p className="text-sm text-zinc-500">这一版还没有定稿。</p>
-        ) : (
-          <div className="space-y-2">
-            {finals.map((item) => (
-              <div key={item.id} className="flex flex-wrap items-center gap-2 rounded-md bg-zinc-50 px-3 py-2 text-sm dark:bg-zinc-900">
-                <span className="font-medium text-zinc-900 dark:text-zinc-100">第 {item.version} 版</span>
-                <span className="text-xs text-zinc-500">{formatTime(item.createdAt)} · PDF {item.pageCount} 页</span>
-                <span className="flex-1" />
-                <Button variant="outline" size="xs" onClick={() => void downloadFinal(item.id, 'docx').catch((err) => setError(err.message))}>
-                  下载 Word
-                </Button>
-                <Button variant="outline" size="xs" onClick={() => void downloadFinal(item.id, 'pdf').catch((err) => setError(err.message))}>
-                  下载 PDF
-                </Button>
-                <FileCheckPanel finalId={item.id} resumeId={draft.resumeId} />
-                <InterviewStarter finalId={item.id} />
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-    </div>
-  );
-}
-
-/** What the material proves for this job, sentence by sentence of the JD, and what is missing. */
-function ProofPanel({ draft }: { draft: DraftView }) {
-  const order = ['direct', 'transferable', 'gap'];
-  const list = [...draft.evidence].sort((a, b) => order.indexOf(a.type) - order.indexOf(b.type));
-  return (
-    <div className="max-h-[45vh] space-y-2 overflow-y-auto rounded-xl border border-zinc-200 bg-white p-3 text-sm dark:border-zinc-800 dark:bg-zinc-950">
-      <p className="text-xs text-zinc-500">按招聘原文逐句对照。只在这里看，不会出现在导出的简历里。</p>
-      {list.map((item) => {
-        const requirement = draft.requirements.find((entry) => entry.id === item.requirementId);
-        if (!requirement) return null;
-        const style = EVIDENCE[item.type];
-        return (
-          <div key={item.requirementId} className="rounded-md px-2 py-1.5">
-            <div className="flex items-start gap-2">
-              <span className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${style.className}`}>{style.label}</span>
-              <span className="text-xs text-zinc-500">{requirement.kind}</span>
-            </div>
-            <p className="mt-0.5 text-zinc-800 dark:text-zinc-200">{requirement.text}</p>
-            <p className="text-xs text-zinc-500">{item.note}</p>
-          </div>
-        );
-      })}
+      <ProvisionalModal
+        open={provisionalModalOpen}
+        items={provisionalItems}
+        busy={busy}
+        onClose={() => setProvisionalModalOpen(false)}
+        onRemoveItem={async (factId) => {
+          await revise({ removed: [factId] }, '已移出该未核准段落');
+          setProvisionalItems((prev) => prev.filter((i) => i.factId !== factId));
+        }}
+        onConfirmAllAndFinalize={() => runFinalize(true)}
+      />
     </div>
   );
 }
@@ -398,9 +922,6 @@ export function InterviewStarter({ finalId }: { finalId: string }) {
     setBusy(true);
     setError('');
     try {
-      // Send the configs as the presets define them. Dropping title/style/focusAreas
-      // here is what made the first chat call fail on 714b19e: the round was stored
-      // half-empty and the prompt builder threw before any model call.
       const interviewers: InterviewerConfig[] = selected;
       const { sessionId } = await post<{ sessionId: string }>(`/api/career/finals/${finalId}/interview`, { interviewers });
       router.push(`/interview/${sessionId}`);
@@ -413,7 +934,8 @@ export function InterviewStarter({ finalId }: { finalId: string }) {
   if (!open) {
     return (
       <Button variant="outline" size="xs" onClick={() => setOpen(true)}>
-        从这版开始模拟面试
+        <FileCheck2 className="mr-1 h-3 w-3" />
+        模拟面试
       </Button>
     );
   }
@@ -436,10 +958,4 @@ export function InterviewStarter({ finalId }: { finalId: string }) {
       </div>
     </div>
   );
-}
-
-/** Two wordings of one claim: offering one in place of the other changes nothing. */
-function sameClaim(a: Fact, b?: Fact): boolean {
-  if (!b) return false;
-  return a.group === b.group && a.text.replace(/[\s\p{P}]/gu, '').slice(0, 12) === b.text.replace(/[\s\p{P}]/gu, '').slice(0, 12);
 }

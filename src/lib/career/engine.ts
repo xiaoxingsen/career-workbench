@@ -166,8 +166,12 @@ export function tailor(input: TailorInput): TailorOutput {
   const backgroundShingles = shingles(input.background);
 
   // Temperament ("抗压能力强") cannot be shown by any paragraph, so it neither
-  // selects material nor shows up as a gap.
-  const substantive = requirements.filter((requirement) => requirement.concepts.some((concept) => concept !== SOFT_SKILLS));
+  // selects material nor shows up as a gap. A sentence naming a concrete tool
+  // ("精通 Kubernetes") IS testable even when the concept lexicon lacks it.
+  const substantive = requirements.filter(
+    (requirement) =>
+      requirement.concepts.some((concept) => concept !== SOFT_SKILLS) || namedTools(requirement.text).length > 0,
+  );
 
   /** Concepts a paragraph shares with a sentence, and their total weight. */
   const shared = (concepts: Set<string>, requirement: Requirement) =>
@@ -244,6 +248,31 @@ export function tailor(input: TailorInput): TailorOutput {
     const namedMissing = named.filter(
       (tool) => !matching.some((item) => factText(item.fact).toLowerCase().includes(tool.toLowerCase())),
     );
+    const candidates = [...matching]
+      .sort((a, b) => {
+        const scoreA = (a.perRequirement.get(requirement.id) ?? 0) + (a.background.length > 0 ? BACKGROUND_BOOST : 0);
+        const scoreB = (b.perRequirement.get(requirement.id) ?? 0) + (b.background.length > 0 ? BACKGROUND_BOOST : 0);
+        return scoreB - scoreA;
+      })
+      .slice(0, 6)
+      .map((item) => {
+        const itemConcepts = conceptsOfFact.get(item.fact.id) ?? new Set<string>();
+        const matchedConcepts = requirement.concepts.filter((concept) => itemConcepts.has(concept));
+        const directMatch = coveredBy(item).length > 0;
+        const reasons: string[] = [];
+        if (matchedConcepts.length > 0) reasons.push(`命中概念：${matchedConcepts.slice(0, 3).join('、')}`);
+        else reasons.push('语义/关键词相近');
+        if (item.background.length > 0) reasons.push(`公司背景加权：${item.background.slice(0, 3).join('、')}`);
+        return {
+          factId: item.fact.id,
+          matchType: (directMatch ? 'direct' : 'transferable') as 'direct' | 'transferable',
+          score: Number(((item.perRequirement.get(requirement.id) ?? 0) + (item.background.length > 0 ? BACKGROUND_BOOST : 0)).toFixed(3)),
+          matchedConcepts,
+          backgroundHits: item.background,
+          reason: reasons.join('；'),
+        };
+      });
+    const backgroundInfluenced = candidates.some((candidate) => candidate.backgroundHits.length > 0);
     // Nothing in the material covers anything specific this sentence asks for:
     // wording overlap with a generic paragraph is not evidence, and calling it
     // "transferable" would keep the gap out of sight.
@@ -257,12 +286,21 @@ export function tailor(input: TailorInput): TailorOutput {
         requirementId: requirement.id,
         type: 'gap',
         factIds: [],
-        note: lacking.length > 0 ? `材料中未找到对应经历（缺：${lacking.join('、')}）` : '材料中未找到对应经历',
+        note: lacking.length > 0 ? `待补经历：材料中未找到对应依据（缺：${lacking.join('、')}）` : '待补经历：材料中未找到对应依据',
+        candidates: [],
+        backgroundInfluenced: false,
       };
     }
     const best = [...specific].sort((a, b) => coveredBy(b).length - coveredBy(a).length)[0];
     if (best && coveredBy(best).length === needed.length) {
-      return { requirementId: requirement.id, type: 'direct', factIds: factIds(matching), note: `直接经验：${best.fact.text.slice(0, 40)}` };
+      return {
+        requirementId: requirement.id,
+        type: 'direct',
+        factIds: factIds(matching),
+        note: `直接经验：${best.fact.text.slice(0, 40)}`,
+        candidates,
+        backgroundInfluenced,
+      };
     }
     return {
       requirementId: requirement.id,
@@ -271,6 +309,8 @@ export function tailor(input: TailorInput): TailorOutput {
       note: [missing, namedMissing].flat().length === 0
         ? '可迁移经验：只有通用的产品工作与之相关'
         : `部分对应：尚无依据——${[...namedMissing, ...missing].join('、')}`,
+      candidates,
+      backgroundInfluenced,
     };
   });
   // A sentence the lexicon cannot read ("了解 Kubernetes 集群运维") produced no

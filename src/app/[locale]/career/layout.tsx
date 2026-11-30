@@ -7,7 +7,7 @@ export default function CareerLayout({ children }: { children: React.ReactNode }
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-background">
       <Header />
-      <main className="mx-auto max-w-6xl px-4 py-6">
+      <main className="mx-auto max-w-[1600px] px-4 py-6">
         <CareerTabs />
         {children}
       </main>

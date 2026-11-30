@@ -120,4 +120,6 @@ export {
   careerJobs,
   careerDrafts,
   careerFinals,
+  careerApplications,
+  careerSkillsGrowth,
 } from './schema-career';

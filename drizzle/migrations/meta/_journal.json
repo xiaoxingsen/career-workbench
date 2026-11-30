@@ -71,6 +71,13 @@
       "when": 1795765684876,
       "tag": "0009_final_fingerprint",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796028000000,
+      "tag": "0010_career_growth_and_applications",
+      "breakpoints": true
     }
   ]
 }

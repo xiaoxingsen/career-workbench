@@ -23,11 +23,11 @@ import { splitRequirements } from './jd';
 import { tailor } from './engine';
 import { buildSections, plainText, type ResumeSection } from './render';
 import { researchCompany } from './research';
-import { suggestRewrites } from './model';
+import { inspectRewriteRisks, suggestBatchProposals, suggestSingleProposal, suggestSkillFusionProposals } from './model';
 import { canonicalSection, parseEntryMeta } from './structure';
 import { parseProjectDoc, looksLikeProjectDoc } from './project-doc';
 import { detectDelivery, extractNumbers, similarity, stableFactId } from './text';
-import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type Job, type ManualItem, type Overrides, type Pick, type Requirement } from './types';
+import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type RewriteProposal } from './types';
 import type { InterviewerConfig } from '@/types/interview';
 
 /**
@@ -588,33 +588,28 @@ export async function generateDraft(
 
   let mode: Draft['mode'] = 'local';
   let note = '本地选材：按已确认的原文选段，没有改写任何句子。';
+  const initialOverrides: Overrides = {};
   if (model && input.allowModel === true) {
     // Only experience paragraphs go to the model: never the name, phone, e-mail or a heading.
+    // All generated rewrites enter `overrides.proposals` as pending human-reviewed cards.
     const quoted = facts.filter((fact) => fact.kind === 'bullet' && automatic.picks.some((pick) => pick.factId === fact.id));
-    const outcome = await suggestRewrites(model, quoted, requirements);
+    const outcome = await suggestBatchProposals(model, quoted, requirements);
     note = outcome.note;
-    if (outcome.accepted.length > 0) {
+    if (outcome.proposals.length > 0) {
       mode = 'model';
-      const byFact = new Map(outcome.accepted.map((rewrite) => [rewrite.factId, rewrite]));
-      for (const pick of automatic.picks) {
-        const rewrite = byFact.get(pick.factId);
-        if (!rewrite) continue;
-        pick.text = rewrite.text;
-        pick.requirementIds = [rewrite.requirementId];
-        pick.reason = `${rewrite.reason}（模型建议；数字、否定、范围与交付状态已与原文核对一致）`;
-      }
+      initialOverrides.proposals = outcome.proposals;
     }
   }
 
-  const applied = applyOverrides(automatic, {});
+  const applied = applyOverrides(automatic, initialOverrides);
   const template = input.template ?? DEFAULT_TEMPLATE;
   const versions = await db.select().from(careerDrafts).where(and(eq(careerDrafts.jobId, jobId), eq(careerDrafts.userId, userId)));
   const version = Math.max(0, ...versions.map((row: DraftRow) => row.version)) + 1;
   const resume = await resumeRepository.create({ userId, title: `${job.company}·${job.title}`, template, language: 'zh' });
   if (!resume) throw new Error('创建简历失败');
   await resumeRepository.update(resume.id, { themeConfig: THEME_CONFIG });
-  await writeSections(resume.id, buildSections(facts, applied.picks, job.title));
-  const fitted = await fitPages(resume.id, facts, applied.picks, job.title, input.pages);
+  await writeSections(resume.id, buildSections(facts, applied.picks, job.title, initialOverrides));
+  const fitted = await fitPages(resume.id, facts, applied.picks, job.title, input.pages, initialOverrides);
 
   const provisional = facts.some((fact) => fact.provisional && fitted.picks.some((pick) => pick.factId === fact.id));
   // Freeze the job description and the company background as they are right now:
@@ -641,7 +636,7 @@ export async function generateDraft(
     template,
     facts,
     picks: fitted.picks,
-    overrides: {},
+    overrides: initialOverrides,
     evidence: applied.evidence,
     gaps: applied.gaps,
     pageCount: fitted.pageCount,
@@ -663,7 +658,7 @@ export async function generateDraft(
     provisional,
     facts: draft.facts,
     picks: draft.picks,
-    overrides: {},
+    overrides: initialOverrides,
     evidence: draft.evidence,
     gaps: draft.gaps,
     pageCount: fitted.pageCount,
@@ -841,6 +836,184 @@ export async function reviseDraft(
     expectedRevision,
   });
   return getDraft(userId, draftId);
+}
+
+/** Switches the template of a career draft and updates its backing resume atomically. */
+export async function updateDraftTemplate(
+  userId: string,
+  draftId: string,
+  template: string,
+  expectedRevision?: number,
+) {
+  await dbReady;
+  const current = await getDraft(userId, draftId);
+  if (!current) throw new Error('稿件不存在');
+  if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+    throw new DraftConflictError(current);
+  }
+  const resume = await resumeRepository.findById(current.resumeId);
+  if (!resume) throw new Error('稿件对应的简历不存在');
+  await writeDraftState({
+    userId,
+    draft: current,
+    resumeId: current.resumeId,
+    sections: (resume.sections ?? []) as ResumeSection[],
+    overrides: current.overrides,
+    patch: { template },
+    resumePatch: { template },
+    expectedRevision,
+  });
+  return getDraft(userId, draftId);
+}
+
+/** Generates batch, single-bullet styled, or skill-fusion proposals as pending cards. */
+export async function generateDraftProposals(
+  userId: string,
+  draftId: string,
+  params: {
+    mode: 'batch' | 'single' | 'skill_fusion';
+    factId?: string;
+    style?: Exclude<ProposalStyle, 'batch' | 'skill_fusion'>;
+    skillName?: string;
+    learnedText?: string;
+  },
+  model?: LanguageModel,
+) {
+  await dbReady;
+  const current = await getDraft(userId, draftId);
+  if (!current) throw new Error('稿件不存在');
+  const job = await getJob(userId, current.jobId);
+  if (!job) throw new Error('岗位不存在');
+
+  let generated: RewriteProposal[] = [];
+  let note = '';
+
+  if (params.mode === 'skill_fusion') {
+    generated = await suggestSkillFusionProposals(model, {
+      skillName: params.skillName || '新学技能',
+      learnedText: params.learnedText || params.skillName || '',
+      targetFacts: current.facts,
+      job: { company: job.company, title: job.title, jd: job.jd, requirements: job.requirements },
+    });
+    note = generated.length > 0 ? `已生成 ${generated.length} 条技能融合提案` : '暂无可融合的提案';
+  } else {
+    if (!model) throw new Error('请先在右上角「设置」中配置模型密钥后再生成改写提案');
+    if (params.mode === 'single') {
+      const fact = current.facts.find((f) => f.id === params.factId);
+      if (!fact) throw new Error('找不到要改写的段落');
+      const currentPick = current.picks.find((p) => p.factId === fact.id);
+      const effectiveFact = currentPick ? { ...fact, text: currentPick.text } : fact;
+      const proposal = await suggestSingleProposal(model, effectiveFact, params.style ?? 'clear', {
+        company: job.company,
+        title: job.title,
+        jd: job.jd,
+      });
+      generated = [proposal];
+      note = '已生成单句改写提案，请审阅后决定是否采纳';
+    } else {
+      const quoted = current.facts.filter(
+        (fact) => fact.kind === 'bullet' && current.picks.some((pick) => pick.factId === fact.id),
+      );
+      const outcome = await suggestBatchProposals(model, quoted, job.requirements);
+      generated = outcome.proposals;
+      note = outcome.note;
+    }
+  }
+
+  const existing = current.overrides.proposals ?? [];
+  const nextProposals = [
+    ...generated,
+    ...existing.filter((item) => !generated.some((g) => g.factId === item.factId && item.status === 'pending')),
+  ];
+  const resume = await resumeRepository.findById(current.resumeId);
+  const nextOverrides: Overrides = { ...current.overrides, proposals: nextProposals };
+  await writeDraftState({
+    userId,
+    draft: current,
+    resumeId: current.resumeId,
+    sections: ((resume?.sections ?? []) as ResumeSection[]),
+    overrides: nextOverrides,
+    patch: { mode: generated.length > 0 ? 'model' : current.mode },
+  });
+  return { draft: await getDraft(userId, draftId), generated, note };
+}
+
+/** Applies or rejects one human-reviewed AI proposal without touching other pending items or master text. */
+export async function decideDraftProposal(
+  userId: string,
+  draftId: string,
+  params: {
+    proposalId: string;
+    action: 'accept' | 'edit' | 'reject';
+    editedText?: string;
+    confirmRisk?: boolean;
+    expectedRevision?: number;
+  },
+) {
+  await dbReady;
+  const current = await getDraft(userId, draftId);
+  if (!current) throw new Error('稿件不存在');
+  if (params.expectedRevision !== undefined && params.expectedRevision !== current.revision) {
+    throw new DraftConflictError(current);
+  }
+  const proposals = current.overrides.proposals ?? [];
+  const target = proposals.find((p) => p.id === params.proposalId);
+  if (!target) throw new Error('找不到这条改写提案');
+
+  const chosenText = params.action === 'edit' ? (params.editedText ?? '').trim() : target.suggested.trim();
+  if (params.action !== 'reject' && !chosenText) throw new Error('采纳的文本不能为空');
+
+  const effectiveRisks =
+    params.action === 'edit'
+      ? inspectRewriteRisks(target.original, chosenText, { isSkillFusion: target.style === 'skill_fusion' })
+      : target.riskFlags;
+
+  if (params.action === 'accept' && effectiveRisks.length > 0 && params.confirmRisk !== true) {
+    const err = new Error('该改写包含事实或口径风险提示，请二次确认后再采纳，或选择手改。') as Error & {
+      status: number;
+      code: string;
+    };
+    err.status = 400;
+    err.code = 'RISK_CONFIRM_REQUIRED';
+    throw err;
+  }
+
+  const nextProposals: RewriteProposal[] = proposals.map((p) =>
+    p.id === params.proposalId
+      ? {
+          ...p,
+          status: params.action === 'reject' ? 'rejected' : params.action === 'edit' ? 'edited' : 'accepted',
+          ...(params.action !== 'reject' ? { finalText: chosenText } : {}),
+          decidedAt: new Date().toISOString(),
+        }
+      : p,
+  );
+
+  if (params.action === 'reject') {
+    const resume = await resumeRepository.findById(current.resumeId);
+    await writeDraftState({
+      userId,
+      draft: current,
+      resumeId: current.resumeId,
+      sections: ((resume?.sections ?? []) as ResumeSection[]),
+      overrides: { ...current.overrides, proposals: nextProposals },
+      expectedRevision: params.expectedRevision,
+    });
+    return getDraft(userId, draftId);
+  }
+
+  // Ensure the fact is pinned/unremoved and apply the chosen text into edits.
+  return reviseDraft(
+    userId,
+    draftId,
+    {
+      pinned: [target.factId],
+      unremoved: [target.factId],
+      edits: { [target.factId]: chosenText },
+      proposals: nextProposals,
+    },
+    params.expectedRevision,
+  );
 }
 
 // ───────────── finals ─────────────

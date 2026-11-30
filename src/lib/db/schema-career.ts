@@ -84,3 +84,32 @@ export const careerFinals = sqliteTable('career_finals', {
   pageCount: integer('page_count').notNull().default(0),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });
+
+export const careerApplications = sqliteTable('career_applications', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  userId: text('user_id').notNull().references(() => users.id),
+  jobId: text('job_id').notNull().references(() => careerJobs.id, { onDelete: 'cascade' }),
+  finalId: text('final_id').references(() => careerFinals.id, { onDelete: 'set null' }),
+  status: text('status', {
+    enum: ['pending', 'applied', 'screening', 'interview_1', 'interview_2', 'hr', 'offer', 'closed'],
+  }).notNull().default('pending'),
+  appliedAt: integer('applied_at', { mode: 'timestamp' }),
+  notes: text('notes').notNull().default(''),
+  debrief: text('debrief', { mode: 'json' }).notNull().default({}),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const careerSkillsGrowth = sqliteTable('career_skills_growth', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  userId: text('user_id').notNull().references(() => users.id),
+  skillName: text('skill_name').notNull(),
+  sourceType: text('source_type', { enum: ['jd_gap', 'interview', 'manual'] }).notNull().default('jd_gap'),
+  targetJobIds: text('target_job_ids', { mode: 'json' }).notNull().default([]),
+  status: text('status', { enum: ['recommended', 'learning', 'mastered'] }).notNull().default('recommended'),
+  learningPlan: text('learning_plan').notNull().default(''),
+  evidenceFactIds: text('evidence_fact_ids', { mode: 'json' }).notNull().default([]),
+  notes: text('notes').notNull().default(''),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});

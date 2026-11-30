@@ -35,8 +35,11 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
 export const post = <T,>(path: string, body?: unknown, headers?: Record<string, string>) =>
   request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body), headers });
 
-export const put = <T,>(path: string, body: unknown) =>
-  request<T>(path, { method: 'PUT', body: body === undefined ? undefined : JSON.stringify(body) });
+export const put = <T,>(path: string, body: unknown, headers?: Record<string, string>) =>
+  request<T>(path, { method: 'PUT', body: body === undefined ? undefined : JSON.stringify(body), headers });
+
+export const patch = <T,>(path: string, body: unknown, headers?: Record<string, string>) =>
+  request<T>(path, { method: 'PATCH', body: body === undefined ? undefined : JSON.stringify(body), headers });
 
 /** The model's settings, when the user has configured one; empty otherwise. */
 export function modelHeaders(): Record<string, string> {
@@ -49,8 +52,10 @@ export function hasModel(): boolean {
 }
 
 /** Saves a final's Word or PDF file under the name the app gives it. */
-export async function downloadFinal(finalId: string, format: 'docx' | 'pdf'): Promise<string> {
-  const res = await fetch(`/api/career/finals/${finalId}/download?format=${format}`, { headers: localHeaders() });
+export async function downloadFinal(finalId: string, format: 'docx' | 'pdf', sectionIds?: string[]): Promise<string> {
+  const query = new URLSearchParams({ format });
+  if (sectionIds && sectionIds.length > 0) query.set('sections', sectionIds.join(','));
+  const res = await fetch(`/api/career/finals/${finalId}/download?${query.toString()}`, { headers: localHeaders() });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(data.error || '下载失败');
