@@ -71,6 +71,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       resumeContent,
       maxQuestions: round.maxQuestions,
       locale,
+      focusBullet: interviewerConfig?.focusBullet,
     });
 
     const result = streamText({

@@ -180,12 +180,12 @@ export function MasterPage() {
     }
   };
 
-  const exportBackup = async () => {
+  const exportBackup = async (scope: 'bundle' | 'master' = 'bundle') => {
     setBusy(true);
     setError('');
     try {
-      const name = await downloadMasterBackup();
-      setMessage(`已导出 ${name}。请把它存到本机之外（网盘、U 盘或另一台机器），重装后再导入。`);
+      const name = await downloadMasterBackup(scope);
+      setMessage(`已导出 ${name}。请把它存到本机之外（网盘、U 盘或另一台机器），重装后再导入（不含模型密钥与本机绝对路径）。`);
     } catch (err) {
       setError(err instanceof Error ? err.message : '导出失败');
     } finally {
@@ -197,8 +197,17 @@ export function MasterPage() {
     setBusy(true);
     setError('');
     try {
-      const payload = JSON.parse(await file.text());
-      const send = (replace: boolean) => post<{ message: string }>('/api/career/master/restore', { exchange: payload, replace });
+      const payload = JSON.parse(await file.text()) as Record<string, unknown>;
+      const isBundle = payload?.format === 'career-workbench/bundle';
+      const scope: 'master' | 'all' =
+        isBundle &&
+        window.confirm(
+          '检测到这是「工作台全量备份」（含母简历、目标岗位、草稿、定稿、投递台账与技能成长）。\n\n点「确定」恢复全部工作台数据；点「取消」则仅恢复母简历历史。',
+        )
+          ? 'all'
+          : 'master';
+      const send = (replace: boolean) =>
+        post<{ message: string }>('/api/career/master/restore', { exchange: payload, replace, scope });
       let result: { message: string };
       try {
         result = await send(false);
@@ -206,9 +215,10 @@ export function MasterPage() {
         const typed = err as Error & { status?: number };
         if (typed.status !== 409) throw err;
         const local = master ? `\n这台机器上现在是第 ${master.revision} 次修订、${master.facts.length} 段。` : '';
-        const confirmed = window.confirm(`${typed.message}${local}\n\n恢复会用备份替换现有母简历，且无法撤销。确定继续吗？`);
+        const label = scope === 'all' ? '全部工作台数据' : '现有母简历';
+        const confirmed = window.confirm(`${typed.message}${local}\n\n恢复会用备份替换${label}，且无法撤销。确定继续吗？`);
         if (!confirmed) {
-          setMessage('已取消恢复，现有母简历没有改动。');
+          setMessage('已取消恢复，原有数据没有改动。');
           return;
         }
         result = await send(true);
@@ -216,7 +226,7 @@ export function MasterPage() {
       setMessage(result.message);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '恢复失败，母简历没有改动');
+      setError(err instanceof Error ? err.message : '恢复失败，现有数据没有改动');
     } finally {
       setBusy(false);
       if (restoreInput.current) restoreInput.current.value = '';
@@ -262,14 +272,17 @@ export function MasterPage() {
       <section className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
         <h2 className="mb-1 text-sm font-semibold text-zinc-800 dark:text-zinc-200">备份与恢复</h2>
         <p className="mb-3 text-sm text-zinc-500">
-          母简历只存在这台机器上，重装或换机前先导出这份备份。恢复时把文件选回来，历史修订、每段出处和你的核准一并回来；模型密钥、岗位稿、已定稿的投递件不在备份里。
+          支持导出「全量工作台备份」（含母简历、目标岗位、草稿、定稿内容、投递台账与技能成长）或「仅母简历备份」，重装／换机后可按需选择「恢复全部工作台」或「仅恢复母简历」（不包含模型密钥和本机绝对路径）。
         </p>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => void exportBackup()} disabled={busy || !master}>
-            导出母稿备份
+          <Button variant="outline" size="sm" onClick={() => void exportBackup('bundle')} disabled={busy || !master}>
+            导出全量工作台备份
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void exportBackup('master')} disabled={busy || !master}>
+            仅导出母简历
           </Button>
           <Button variant="outline" size="sm" onClick={() => restoreInput.current?.click()} disabled={busy}>
-            恢复母稿备份
+            从备份恢复…
           </Button>
           <input
             ref={restoreInput}
@@ -281,7 +294,7 @@ export function MasterPage() {
               if (file) void restoreBackup(file);
             }}
           />
-          <span className="text-xs text-zinc-500">.json 文件，恢复时整份替换现有母简历</span>
+          <span className="text-xs text-zinc-500">兼容 v1 母简历备份与 v2 全量工作台备份 (.json)</span>
         </div>
       </section>
 

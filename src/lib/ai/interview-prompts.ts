@@ -6,8 +6,9 @@ export function buildInterviewSystemPrompt(params: {
   resumeContent?: string;
   maxQuestions: number;
   locale: string;
+  focusBullet?: { section?: string; group?: string; text: string };
 }) {
-  const { interviewer, jobDescription, resumeContent, maxQuestions, locale } = params;
+  const { interviewer, jobDescription, resumeContent, maxQuestions, locale, focusBullet } = params;
   const lang = locale === 'zh' ? '中文' : 'English';
 
   // Rounds created before 2026-11-26 could be stored with only `type`/`name`
@@ -43,7 +44,12 @@ ${style}
 ## 本轮考察重点
 ${focus}
 
-## 招聘岗位 JD
+${focusBullet ? `## 本次定向深挖（单句专项追问）
+候选人专门针对简历中的下面这一句发起练习：
+「${focusBullet.text}」${focusBullet.group ? `（出自：${focusBullet.section ? `${focusBullet.section} · ` : ''}${focusBullet.group}）` : ''}
+请你在简短开场后，**第一问就直接围绕这一句话展开深挖**：核对候选人的个人实际贡献、边界、指标口径、技术/方案取舍及可能被面试官质疑的点，再逐步关联岗位要求追问。
+
+` : ''}## 招聘岗位 JD
 ${jobDescription}
 
 ## 候选人简历

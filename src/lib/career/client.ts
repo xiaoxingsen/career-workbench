@@ -41,6 +41,9 @@ export const put = <T,>(path: string, body: unknown, headers?: Record<string, st
 export const patch = <T,>(path: string, body: unknown, headers?: Record<string, string>) =>
   request<T>(path, { method: 'PATCH', body: body === undefined ? undefined : JSON.stringify(body), headers });
 
+export const del = <T,>(path: string, headers?: Record<string, string>) =>
+  request<T>(path, { method: 'DELETE', headers });
+
 /** The model's settings, when the user has configured one; empty otherwise. */
 export function modelHeaders(): Record<string, string> {
   const headers = getAIHeaders();
@@ -74,16 +77,16 @@ export async function downloadFinal(finalId: string, format: 'docx' | 'pdf', sec
   return name;
 }
 
-/** Saves the whole master history as one file, so it can come back after a reinstall. */
-export async function downloadMasterBackup(): Promise<string> {
-  const res = await fetch('/api/career/master/export', { headers: localHeaders() });
+/** Saves either the unified portable bundle (v2) or master-only backup (v1) as one JSON file. */
+export async function downloadMasterBackup(scope: 'bundle' | 'master' = 'bundle'): Promise<string> {
+  const res = await fetch(`/api/career/master/export?scope=${scope}`, { headers: localHeaders() });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(data.error || '导出失败');
   }
   const disposition = res.headers.get('content-disposition') ?? '';
   const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1] ?? /filename="?([^";]+)"?/.exec(disposition)?.[1];
-  const name = encoded ? decodeURIComponent(encoded) : '母简历备份.json';
+  const name = encoded ? decodeURIComponent(encoded) : scope === 'bundle' ? '工作台全量备份.json' : '母简历备份.json';
   const url = URL.createObjectURL(await res.blob());
   const anchor = document.createElement('a');
   anchor.href = url;

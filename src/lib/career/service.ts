@@ -1780,11 +1780,18 @@ export async function getFinalFile(
 
 // ───────────── mock interview from a final ─────────────
 
+export interface FocusBullet {
+  section?: string;
+  group?: string;
+  text: string;
+}
+
 /** Starts practice from a final: the interviewer reads the résumé exactly as it was sent. */
 export async function startInterview(
   userId: string,
   finalId: string,
   interviewers: InterviewerConfig[],
+  focusBullet?: FocusBullet,
 ): Promise<{ sessionId: string }> {
   await dbReady;
   const final = await getFinal(userId, finalId);
@@ -1802,7 +1809,42 @@ export async function startInterview(
     selectedInterviewers: interviewers,
   } as never);
   for (const [index, interviewer] of interviewers.entries()) {
-    await interviewRepository.createRound({ sessionId, interviewerType: interviewer.type, interviewerConfig: interviewer as never, sortOrder: index });
+    const config = index === 0 && focusBullet ? { ...interviewer, focusBullet } : interviewer;
+    await interviewRepository.createRound({ sessionId, interviewerType: interviewer.type, interviewerConfig: config as never, sortOrder: index });
+  }
+  return { sessionId };
+}
+
+/** Starts focused single-bullet or live-draft mock practice directly from the 3-column workbench. */
+export async function startDraftInterview(
+  userId: string,
+  draftId: string,
+  interviewers: InterviewerConfig[],
+  focusBullet?: FocusBullet,
+): Promise<{ sessionId: string }> {
+  await dbReady;
+  const draft = await getDraft(userId, draftId);
+  if (!draft) throw new Error('稿件不存在');
+  if (!interviewers?.length) throw new Error('请选择至少一位面试官');
+  const job = await getJob(userId, draft.jobId);
+  const resume = await resumeRepository.findById(draft.resumeId);
+  const sections = ((resume?.sections ?? buildSections(draft.facts, draft.picks, draft.jobTitle, draft.overrides)) as ResumeSection[]).filter(
+    (s) => s.visible !== false,
+  );
+  const sessionId = crypto.randomUUID();
+  await db.insert(interviewSessions).values({
+    id: sessionId,
+    userId,
+    resumeId: draft.resumeId,
+    careerFinalId: null,
+    resumeSnapshot: sections,
+    jobDescription: (draft.snapshot as { jd?: string })?.jd ?? job?.jd ?? '',
+    jobTitle: `${draft.company} ${draft.jobTitle}`,
+    selectedInterviewers: interviewers,
+  } as never);
+  for (const [index, interviewer] of interviewers.entries()) {
+    const config = index === 0 && focusBullet ? { ...interviewer, focusBullet } : interviewer;
+    await interviewRepository.createRound({ sessionId, interviewerType: interviewer.type, interviewerConfig: config as never, sortOrder: index });
   }
   return { sessionId };
 }

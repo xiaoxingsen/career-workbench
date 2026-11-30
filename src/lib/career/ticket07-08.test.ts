@@ -30,12 +30,12 @@ describe('Ticket 07: requirement-centric candidate selection', () => {
       kind: 'header',
       entry: { org: '智元设备', title: '产品经理', start: '2024.02', end: '2025.02', current: false },
     }),
-    fact('b-robo-1', '智元设备｜产品经理 2024.02-2025.02', '负责工业产线视觉分拣机器人产品规划与跨团队项目交付，对接机械臂控制接口与现场运维。'),
+    fact('b-robo-1', '智元设备｜产品经理 2024.02-2025.02', '负责工业产线视觉分拣机器人调度与产品规划，对接机械臂控制接口与现场运维。'),
   ];
 
   it('picks different top experiences for customer service PM vs embodied AI PM and exposes gaps', () => {
     const csJd = splitRequirements('岗位职责\n1. 负责在线客服坐席与工单系统的需求设计。\n任职要求\n1. 精通 Kubernetes 集群运维。');
-    const roboJd = splitRequirements('岗位职责\n1. 负责具身智能工业机器人与产线调度软件规划。\n任职要求\n1. 精通 ROS2 运动控制算法。');
+    const roboJd = splitRequirements('岗位职责\n1. 负责具身智能工业机器人与产线调度软件规划。\n任职要求\n1. 精通 PyTorch 强化学习与 CUDA 算子优化。');
 
     const csOut = tailor({ facts: master, requirements: csJd, background: '', pages: 1 });
     const roboOut = tailor({ facts: master, requirements: roboJd, background: '', pages: 1 });
