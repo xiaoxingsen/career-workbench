@@ -16,7 +16,7 @@
  * tree, which is what a missing `semver` looked like from the outside.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,11 +42,10 @@ function record(name, ok, detail) {
 }
 
 function findSevenZip() {
-  const candidates = [
-    process.env.SEVEN_ZIP,
-    join(process.env.LOCALAPPDATA ?? '', 'electron-builder/Cache'),
-  ].filter(Boolean);
-  const cache = candidates[1];
+  if (process.env.SEVEN_ZIP) return process.env.SEVEN_ZIP;
+  const cache = process.env.LOCALAPPDATA
+    ? join(process.env.LOCALAPPDATA, 'electron-builder/Cache')
+    : '';
   if (cache && existsSync(cache)) {
     for (const entry of readdirSync(cache)) {
       if (!entry.startsWith('7zip@')) continue;
@@ -88,7 +87,7 @@ function tree(name, { withAsar = true, withRésumé = false } = {}) {
   writeFileSync(join(root, 'resources/standalone/server.js'), 'x');
   if (withAsar) {
     const asarSrc = join(dirname(cleanInstaller), 'win-unpacked/resources/app.asar');
-    if (existsSync(asarSrc)) cpSync(asarSrc, join(root, 'resources/app.asar'));
+    if (existsSync(asarSrc)) copyFileSync(asarSrc, join(root, 'resources/app.asar'));
     else writeFileSync(join(root, 'resources/app.asar'), 'x');
   }
   if (withRésumé) {
