@@ -175,7 +175,7 @@ async function bootServerInto(window: BrowserWindow): Promise<void> {
     // which is where 工作台 / 模板 / 面试模拟 / 招聘 live — only renders inside
     // /dashboard and friends, so landing on the homepage made whole modules
     // look missing from the desktop build.
-    await window.loadURL(`${running.origin}/${locale}/dashboard`);
+    await window.loadURL(`${running.origin}/${locale}/career/master`);
   } catch (error) {
     if (generation !== bootGeneration) return;
     console.error('[startup] failed to bring up the Next server:', error);

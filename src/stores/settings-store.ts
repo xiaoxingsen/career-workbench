@@ -11,6 +11,7 @@ interface SettingsStore {
   // Editor settings
   autoSave: boolean;
   autoSaveInterval: number; // in milliseconds
+  showLegacyModules: boolean;
 
   // Hydration state
   _hydrated: boolean;
@@ -23,11 +24,13 @@ interface SettingsStore {
   setAIModel: (model: string) => void;
   setAutoSave: (enabled: boolean) => void;
   setAutoSaveInterval: (interval: number) => void;
+  setShowLegacyModules: (show: boolean) => void;
   hydrate: () => void;
 }
 
 const API_KEY_STORAGE_KEY = 'jade_api_key';
 const PROVIDER_CONFIGS_KEY = 'jade_provider_configs';
+const LEGACY_MODULES_KEY = 'jade_show_legacy_modules';
 
 interface ProviderConfig {
   baseURL: string;
@@ -138,6 +141,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   aiModel: 'gpt-4o',
   autoSave: true,
   autoSaveInterval: 500,
+  showLegacyModules: false,
   _hydrated: false,
   _syncing: false,
 
@@ -192,12 +196,27 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     syncToServer(get());
   },
 
+  setShowLegacyModules: (show) => {
+    set({ showLegacyModules: show });
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem(LEGACY_MODULES_KEY, show ? '1' : '0');
+      } catch { /* ignore */ }
+    }
+  },
+
   hydrate: async () => {
     if (get()._hydrated) return;
 
-    // Load API key from localStorage immediately
+    // Load API key & UI preferences from localStorage immediately
     const apiKey = loadApiKeyLocally();
-    set({ aiApiKey: apiKey });
+    let showLegacyModules = false;
+    if (typeof window !== 'undefined') {
+      try {
+        showLegacyModules = localStorage.getItem(LEGACY_MODULES_KEY) === '1';
+      } catch { /* ignore */ }
+    }
+    set({ aiApiKey: apiKey, showLegacyModules });
 
     // Load other settings from server
     try {

@@ -54,12 +54,14 @@ export function SettingsDialog() {
     aiModel,
     autoSave,
     autoSaveInterval,
+    showLegacyModules,
     setAIProvider,
     setAIApiKey,
     setAIBaseURL,
     setAIModel,
     setAutoSave,
     setAutoSaveInterval,
+    setShowLegacyModules,
     hydrate,
     _hydrated,
   } = useSettingsStore();
@@ -401,6 +403,22 @@ export function SettingsDialog() {
               >
                 {t('editorTab.restartTour')}
               </Button>
+            </div>
+
+            <Separator />
+
+            {/* Legacy Modules Toggle */}
+            <div className="flex items-center justify-between">
+              <div className="space-y-0.5 pr-4">
+                <Label>显示扩展模块（旧工作台 / HR 招聘）</Label>
+                <p className="text-xs text-zinc-400">
+                  开启后在顶部导航栏显示原 JadeAI 简历工作台与招聘模块，默认隐藏以保持专注
+                </p>
+              </div>
+              <Switch
+                checked={showLegacyModules}
+                onCheckedChange={setShowLegacyModules}
+              />
             </div>
           </TabsContent>
         </Tabs>

@@ -7,8 +7,11 @@ import { Link, usePathname } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
 import { useUIStore } from '@/stores/ui-store';
+import { useSettingsStore } from '@/stores/settings-store';
 import { useTranslations } from 'next-intl';
 import { cn } from '@/lib/utils';
+
+const LEGACY_ROUTES = new Set(['/dashboard', '/recruit']);
 
 const NAV_ITEMS: { href: string; i18nKey: string; match: string; tourId?: string }[] = [
   { href: '/career/master', i18nKey: 'career.nav', match: '/career' },
@@ -20,8 +23,10 @@ const NAV_ITEMS: { href: string; i18nKey: string; match: string; tourId?: string
 
 export function Header() {
   const { openModal } = useUIStore();
+  const showLegacyModules = useSettingsStore((s) => s.showLegacyModules);
   const t = useTranslations();
   const pathname = usePathname();
+  const visibleItems = showLegacyModules ? NAV_ITEMS : NAV_ITEMS.filter((item) => !LEGACY_ROUTES.has(item.href));
 
   return (
     <header className="sticky top-0 z-50 w-full border-b bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/60 dark:bg-background/95 dark:supports-[backdrop-filter]:bg-background/60">
@@ -31,7 +36,7 @@ export function Header() {
             {t('common.appName')}
           </Link>
           <nav className="hidden md:flex items-center gap-1">
-            {NAV_ITEMS.map((item) => {
+            {visibleItems.map((item) => {
               const isActive = pathname.startsWith(item.match);
               return (
                 <Link
@@ -76,7 +81,7 @@ export function Header() {
               </SheetTrigger>
               <SheetContent side="right" className="w-64">
                 <nav className="flex flex-col gap-2 pt-8">
-                  {NAV_ITEMS.map((item) => {
+                  {visibleItems.map((item) => {
                     const isActive = pathname.startsWith(item.match);
                     return (
                       <Link

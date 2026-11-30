@@ -8,6 +8,8 @@ const TABS = [
   { href: '/career/master', label: '母简历', match: '/career/master' },
   { href: '/career/new', label: '新建岗位', match: '/career/new' },
   { href: '/career/jobs', label: '岗位版本', match: '/career/jobs' },
+  { href: '/career/applications', label: '投递台账', match: '/career/applications' },
+  { href: '/career/growth', label: '技能成长', match: '/career/growth' },
 ];
 
 export function CareerTabs() {
