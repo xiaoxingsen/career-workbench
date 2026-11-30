@@ -147,7 +147,7 @@ export function buildExportThemeCSS(theme: typeof DEFAULT_THEME, template: strin
   const primaryIsDark = isDark(theme.primaryColor);
   return `
     ${sel} > div {
-      font-family: 'Noto Sans SC', ${theme.fontFamily}, sans-serif !important;
+      font-family: ${theme.fontFamily}, 'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'SimHei', sans-serif !important;
       line-height: ${theme.lineSpacing} !important;
       ${needsPadding ? `padding-top: ${m.top}px !important; padding-right: ${m.right}px !important; padding-bottom: ${m.bottom}px !important; padding-left: ${m.left}px !important;` : ''}
       --base-body-size: ${fs.body};
@@ -161,6 +161,9 @@ export function buildExportThemeCSS(theme: typeof DEFAULT_THEME, template: strin
       --base-margin-bottom: ${m.bottom}px;
       --base-margin-left: ${m.left}px;
       --needs-padding: ${needsPadding ? '1' : '0'};
+    }
+    ${sel} p, ${sel} li, ${sel} span, ${sel} td, ${sel} a, ${sel} div, ${sel} h1, ${sel} h2, ${sel} h3 {
+      font-family: ${theme.fontFamily}, 'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'SimHei', sans-serif !important;
     }
     ${sel} p, ${sel} li, ${sel} span, ${sel} td, ${sel} a, ${sel} div {
       font-size: ${fs.body} !important;
