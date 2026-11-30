@@ -1,558 +1,136 @@
 <div align="center">
 
-# JadeAI
+# CareerWorkbench · 岗位简历工作台
 
-**AI-Powered Smart Resume Builder**
+**面向真实求职闭环的桌面端简历与职业成长工作台**
 
-Build professional resumes with drag-and-drop editing, real-time AI optimization, 50 templates, and multi-format export.
+母简历资产沉淀 · JD 靶向筛选 · 去 AI 味多风格润色 · 零乱码导出 · 投递台账与面试复盘 · 技能成长反哺
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Next.js](https://img.shields.io/badge/Next.js-16-black)](https://nextjs.org/)
-[![React](https://img.shields.io/badge/React-19-61dafb)](https://react.dev/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5-3178c6)](https://www.typescriptlang.org/)
-[![Docker](https://img.shields.io/badge/Docker-Ready-2496ed)](https://hub.docker.com/r/twwch/jadeai)
-
-[中文文档](./README.zh-CN.md)
+[![Version](https://img.shields.io/badge/Version-v0.2.2-emerald.svg)](package.json)
+[![Electron](https://img.shields.io/badge/Electron-43.3-47848f.svg)](https://www.electronjs.org/)
+[![Next.js](https://img.shields.io/badge/Next.js-16-black.svg)](https://nextjs.org/)
+[![SQLite](https://img.shields.io/badge/Storage-SQLite%20WAL%20Local-003b57.svg)](src/lib/db)
 
 </div>
 
 ---
 
-## Community
+## 核心理念与工作闭环
 
-Join our groups for discussion and support:
+告别在十几份 Word / PDF 之间来回复制粘贴、简历越改越乱、投完就忘的求职流程。工作台把一次求职拆成一条清晰的本地闭环：
 
-[![Linux.do](https://img.shields.io/badge/Linux.do-Community-blue)](https://linux.do/)
+1. **母简历（`/career/master`）**
+   导入你过往的多份 `.docx` / `.pdf` / `.md` / `.txt` 简历或项目材料，自动合并经历、记录来源出处，并列出时间/职称/数字冲突供你逐项核准；所有后续岗位稿件都从这份经过核实的个人经历库里选材。
+2. **新建岗位 & 岗位版本（`/career/new` · `/career/jobs`）**
+   粘贴目标岗位 JD，自动拆解「硬性要求 / 职责 / 加分项」；进入三栏平铺工作台：**左栏选经历素材｜中栏看 JD 逐句匹配与 AI 提案｜右栏实时预览 50 套模板并导出**。
+3. **投递台账（`/career/applications`）**
+   记录每个岗位的投递状态（待投递 → 已投递 → 筛选 → 一面 → 二面 → HR → Offer → 已结束）、关联定稿版本、面试卡点与暴露的短板技能。
+4. **技能成长闭环（`/career/growth`）**
+   自动汇总目标岗位 JD 高频缺口与面试复盘短板并按重要度排序；学完一项新技能或完成一个 Demo 后一键导入母简历，AI 可结合岗位要求生成**包含过往履历融合在内的更新提案**供你审核。
 
+---
 
-## Recent Updates
+## 主要特性
 
-### v0.5.0 · Desktop Client
-- **[Desktop client](#desktop-client)** released: macOS (Apple Silicon / Intel)
-  and Windows x64 installers — zero config, no account, data stays local
-- Built-in update notice that downloads the installer for your machine
-- Web and desktop now ship together: one tag produces both the Docker image and
-  all three installers
-- Fixed PDF export failing after the container had been up for a while (#95)
-- Resume items can be moved up/down and inserted above (#89, thanks @Silas-Zhu)
+### 1. 去 AI 味 · 拒绝盲改 · 风险红牌把关
+* **新增/已有工作经历多风格润色**：在母简历页直接支持 **大白话干练 / 结果优先 / STAR 复盘 / 资深视角 / 精简一句** 5 种风格一键优化，Prompt 内置强约束禁用“赋能、抓手、闭环、沉淀、矩阵”等 AI 套话。
+* **人审把关的改写提案卡**：批量或单句 AI 改写永远先进入待审卡片，自动检查数字与单位变动、否定词反转、范围放大、`试点 -> 已上线`、`参与 -> 主导`、`团队 -> 个人` 以及 `跨时间线技能融合` 等风险并挂红色提示牌，**不经本人点击确认绝不悄悄写入正文**。
+* **单句靶向练面试**：每条工作亮点或提案旁都提供 **「拿这句练面试」**，开场直接围绕这一句话模拟面试官连环深挖。
 
-### v0.3.4 · Brand Color System & Theme Switching
-- Introduced semantic `--brand-*` CSS tokens; replaced hardcoded `pink-*` across 60+ files
-- New brand switcher in the user menu with three presets: **Mint** (default), **Blue**, **Pink**
-- SSR-safe anti-flicker hydration; legacy values auto-migrated via `localStorage`
-- Added a Mint resume preset to the theme editor
-- Export pipelines (PDF / HTML / DOCX) now read from `src/lib/brand-constants.ts`
+### 2. 50 套模板 · 零偏旁乱码 PDF · 一键整份或分段导出
+* 内置全部 50 套简历模板，置顶 **「中文紧凑推荐」** 分组，取消硬性页数限制。
+* 采用零康熙部首中文字体栈（`Microsoft YaHei / PingFang SC / SimHei`）并通过原始 PDF ToUnicode CMap 扫描校验，彻底解决离线导出 PDF 全选复制出现偏旁乱码的问题。
+* **双模式灵活导出**：在母简历页支持 **一键导出整份简历** 或 **多选分段导出**（精准勾选章节或单条经历，输出 PDF / Word / Markdown）；在岗位工作台也支持直接对当前草稿按小节导出或冻结定稿。
 
-### v0.3.3 · Mobile Experience & Interview Report Stability
-- Mobile-friendly template preview and bottom action bars for preview/share pages
-- Fixed mobile scroll: canvas/preview roots use `h-full` instead of `flex-1`
-- Improved stability of interview report generation
+### 3. 可扩展 AI 设置（内置预设 + 自定义添加供应商）
+* 开箱即用内置预设：**OpenAI**、**DeepSeek**、**Anthropic**、**Google Gemini**。
+* 支持在设置中 **`+ 添加供应商`**（一键预设模板涵盖 **硅基流动 / 通义千问 / 智谱 GLM / Kimi / OpenRouter / Ollama 本地模型**），自由填写显示名称、兼容协议（OpenAI / Anthropic / Gemini 兼容）、Base URL、模型列表与密钥；支持 `localhost` 本地模型免 Key 调用。
 
-### v0.3.2 · Runtime Environment Variables
-- Removed all `NEXT_PUBLIC_*` build-time variables in favor of runtime env
+### 4. 本地隐私优先 · 全量迁移备份 · 覆盖升级不丢数据
+* **全部数据只存在本机**：桌面端运行数据统一保存在 `%APPDATA%\CareerWorkbench`（SQLite WAL + `career-exports/`），API 密钥仅保存在本地渲染层存储，不上传第三方服务器。
+* **全量便携备份（`v2 career-workbench/bundle`）**：支持一键导出/恢复母简历、目标岗位、草稿、定稿内容、投递台账与技能成长记录（兼容旧版 `v1` 仅母简历备份，排除密钥和本机绝对路径）。
+* **防关窗丢稿 & 一键原地覆盖升级**：窗口切换或关闭前自动冲刷未保存修改；Windows NSIS 安装包配置为一键原地覆盖安装，升级后窗口标题栏与界面左上角实时显示当前版本号（`v0.2.2`）。
 
-### v0.3.1 · Auth Runtime Flag
-- Changed `NEXT_PUBLIC_AUTH_ENABLED` to runtime `AUTH_ENABLED`
+---
 
-## Screenshots
+## 技术栈
 
-| Template Gallery | Resume Editor |
-|:---:|:---:|
-| ![Template Gallery](images/template-list.png) | ![Resume Editor](images/resume-edit.png) |
+| 层级 | 选型 |
+| :--- | :--- |
+| 桌面壳 | Electron 43.3 + esbuild |
+| 前端与全栈服务 | Next.js 16 (Standalone) · React 19 · TypeScript 5 · Tailwind CSS 4 · Zustand 5 |
+| 本地持久化 | SQLite (`better-sqlite3`, WAL 模式) + Drizzle ORM 0.45 |
+| AI 调用 | Vercel AI SDK (`ai`, `@ai-sdk/openai`, `@ai-sdk/anthropic`, `@ai-sdk/google`) |
+| 文档生成与校验 | `puppeteer-core` (PDF)、`docx` (Word)、`mupdf` (PDF 解析校验) |
+| 测试与验收 | Vitest 4 + 自定义安装载荷/隐私扫描脚本 |
 
-| AI Resume Generation | AI Resume Parsing (Image) |
-|:---:|:---:|
-| ![AI Resume Generation](images/AI%20填充简历.gif) | ![AI Resume Parsing](images/图片简历解析.gif) |
+---
 
-| AI Optimization | Grammar Check |
-|:---:|:---:|
-| ![AI Optimization](images/ai%20优化.png) | ![Grammar Check](images/AI%20语法检查.png) |
+## 快速开始（开发与打包）
 
-| Grammar Auto-Fix | JD Match Analysis |
-|:---:|:---:|
-| ![Grammar Auto-Fix](images/AI%20语法检查一键修复.png) | ![JD Match Analysis](images/JD%20匹配分析.png) |
+> **Windows 环境双 Node 版本说明**：日常开发、单测、`next build` 与 `build:electron` 建议使用 **Node 22.22.x**；运行 `electron-builder` 打安装包请切换至 **Node 22.12.0**（一键脚本已自动处理）。
 
-| Multi-Format Export | Share Link |
-|:---:|:---:|
-| ![Multi-Format Export](images/多项导出.png) | ![Share Link](images/创建分享链接.png) |
+### 1. 安装依赖与开发运行
 
-| Shared Resume Page | AI Professional Photo |
-|:---:|:---:|
-| ![Shared Resume Page](images/简历分享页.png) | ![AI Professional Photo](images/职业照生成.png) |
-
-| QR Code Section |
-|:---:|
-| ![QR Code Section](images/二维码.png) |
-
-| Interview Setup | Mock Interview |
-|:---:|:---:|
-| ![Interview Setup](images/新建面试.png) | ![Mock Interview](images/模拟面试.png) |
-
-| Interview List | Interview Report |
-|:---:|:---:|
-| ![Interview List](images/面试列表.png) | ![Interview Report](images/面试报告.png) |
-
-## Deployment Video
-
-Watch the full deployment walkthrough on Bilibili:
-
-[![Deployment Video](https://i0.hdslb.com/bfs/archive/deployment-preview.jpg)](https://www.bilibili.com/video/BV1h7wQzSEYe/)
-
-> [Watch on Bilibili →](https://www.bilibili.com/video/BV1h7wQzSEYe/)
-
-## Features
-
-### Resume Editing
-
-- **Drag & Drop Editor** — Visually arrange and reorder resume sections and items
-- **Inline Editing** — Click any field to edit directly on the canvas
-- **50 Professional Templates** — Classic, Modern, Minimal, Creative, ATS-Friendly, Timeline, Nordic, Swiss, and more
-- **Theme Customization** — Colors, fonts, spacing, and margins with live preview
-- **Undo / Redo** — Full edit history (up to 50 steps)
-- **Auto Save** — Configurable interval (0.3s–5s), with manual save option
-- **Markdown Support** — Use Markdown syntax in text fields to format content (e.g., `**bold**` for **bold text**)
-
-### Markdown Formatting
-
-The following resume sections support Markdown syntax:
-
-| Section | Supported Fields |
-|---------|-----------------|
-| Summary | Content text |
-| Work Experience | Description, Highlights |
-| Education | Highlights |
-| Projects | Description, Highlights |
-| Custom Section | Description |
-| Languages | Description |
-| GitHub | Description |
-
-**Supported syntax:**
-
-```
-**bold text**    → bold
-`code text`      → inline code
-- item           → bullet list
-```
-
-> Skills, Certifications, and Personal Info fields do not support Markdown.
-
-### AI Capabilities
-
-- **AI Chat Assistant** — Conversational AI integrated in the editor, with multi-session support and persistent history
-- **AI Resume Generation** — Generate a complete resume from job title, experience, and skills
-- **Resume Parsing** — Upload an existing PDF or image, AI extracts all content automatically
-- **JD Match Analysis** — Compare resume against a job description: keyword matching, ATS score, and improvement suggestions
-- **Cover Letter Generation** — AI-tailored cover letter based on resume and JD, with tone selection (formal / friendly / confident)
-- **Grammar & Writing Check** — Detect weak verbs, vague descriptions, and grammar issues; returns a quality score
-- **Translation** — Translate resume content across 10 languages while preserving technical terms
-- **Flexible AI Provider** — Supports OpenAI, Anthropic, and custom API endpoints; each user configures their own key in-app
-
-### Mock Interview
-
-- **JD-Based Interview Simulation** — Paste a job description, AI plays different interviewer roles in sequence
-- **6 Preset Interviewers** — HR, Technical, Scenario, Behavioral, Project Deep Dive, Leader — each with unique personality and questioning style
-- **Custom Interviewers** — Create your own interviewer with custom focus areas and style
-- **Smart Follow-ups** — AI adapts questions based on answer quality, probing deeper when needed
-- **Interview Controls** — Skip questions, request hints, mark for review, pause/resume
-- **Detailed Report** — Per-question scoring, competency radar chart, improvement plan with resources
-- **History Comparison** — Track score trends and dimension progress across interviews
-- **PDF & Markdown Export** — Export interview reports for offline review
-
-### Export & Sharing
-
-- **Multi-Format Export** — PDF (Puppeteer + Chromium), Smart One-Page PDF (auto-fit to single page), DOCX, HTML, TXT, JSON
-- **JSON Import** — Import a previously exported JSON file to restore or create a resume; supported both in the editor (overwrite current) and on the dashboard (create new)
-- **Link Sharing** — Token-based shareable links with optional password protection
-- **View Counter** — Track how many times a shared resume has been viewed
-
-### Management
-
-- **Multi-Resume Dashboard** — Grid and list views, search, sort (by date, name)
-- **Import from JSON** — Create a new resume from a JSON export directly on the dashboard
-- **Duplicate & Rename** — Quick resume management actions
-- **Interactive Tours** — Step-by-step onboarding for first-time users
-
-### Other
-
-- **Bilingual UI** — Full Chinese (zh) and English (en) interface
-- **Dark Mode** — Light, dark, and system theme support
-- **Flexible Auth** — Google OAuth or browser fingerprint (zero-config)
-- **Local SQLite Storage** — Zero-config, file-based database
-
-## Tech Stack
-
-| Layer | Technology |
-|-------|-----------|
-| Framework | Next.js 16 (App Router, Turbopack) |
-| UI | React 19, Tailwind CSS 4, shadcn/ui, Radix UI |
-| Drag & Drop | @dnd-kit |
-| State | Zustand |
-| Database | Drizzle ORM (SQLite) |
-| Auth | NextAuth.js v5 + FingerprintJS |
-| AI | Vercel AI SDK v6 + OpenAI / Anthropic |
-| PDF | Puppeteer Core + @sparticuz/chromium |
-| i18n | next-intl |
-| Validation | Zod v4 |
-
-## Desktop Client
-
-**Try the desktop app** — nothing to deploy, no account, no network. Download,
-install, start writing.
-
-[![Download](https://img.shields.io/badge/Download-macOS%20%7C%20Windows-2ea44f?style=for-the-badge)](https://github.com/LingyiChen-AI/JadeAI/releases/latest)
-
-It runs the **same** application as the web version — all 50 templates, AI
-polish, JD matching, mock interviews, every export format. The difference is
-only where it runs:
-
-- **Zero config** — no Docker, no database, no `AUTH_SECRET`. Install and open.
-- **No account** — one local user, no sign-in, no fingerprinting
-- **Your data stays put** — resumes live in a SQLite file on your machine and
-  never reach a server
-- **Your own AI key** — set it in Settings → AI; requests go straight to the
-  provider you configured
-- **Update notices** — a small panel appears when a new version is out and
-  downloads the installer built for your machine
-
-> The only outbound request it makes is asking GitHub whether a newer version
-> exists, and that can be turned off (see Updates below).
-
-### Download
-
-Grab the build for your system from the **[latest release](https://github.com/LingyiChen-AI/JadeAI/releases/latest)**:
-
-| Platform | File |
-|---|---|
-| macOS (Apple Silicon) | `JadeAI-*-mac-arm64.dmg` |
-| macOS (Intel) | `JadeAI-*-mac-x64.dmg` |
-| Windows (x64) | `JadeAI-*-win-x64-setup.exe` |
-
-### First launch
-
-The installers carry an **ad-hoc signature** — valid, but anonymous. There is no
-Apple Developer ID and no notarization, so the OS blocks the first launch. This
-is expected.
-
-**macOS.** Run this once, then open the app normally:
-
-```bash
-xattr -dr com.apple.quarantine /Applications/JadeAI.app
-```
-
-Or via the GUI: after the launch is blocked, open **System Settings → Privacy &
-Security** and click **Open Anyway** near the bottom.
-
-> Do not rely on right-click → Open. macOS 15 removed that bypass for
-> un-notarized apps; it no longer does anything.
-
-If you see **"JadeAI is damaged and can't be opened"** rather than "cannot be
-verified", the download is incomplete or was tampered with — re-download it.
-A correctly built release reports "cannot be verified", which is clearable.
-
-**Windows.** On the SmartScreen prompt, click **More info → Run anyway**.
-
-### Where your data lives
-
-| Platform | Path |
-|---|---|
-| macOS | `~/Library/Application Support/JadeAI/` |
-| Windows | `%APPDATA%\JadeAI\` |
-
-`jade.db` is the SQLite database; `jade-settings.json` holds window state and
-preferences. Uninstalling the app does not delete either — remove the folder to
-erase your data.
-
-### Updates
-
-On launch the app asks GitHub once whether a newer version exists. If
-there is one, a small panel appears in the corner of the window — not a modal
-dialog — offering to **download the installer built for your machine**, so you
-don't pick between three files. Progress shows in the panel; when it finishes
-you can open the installer or reveal it in your file manager. It can be
-collapsed, dismissed, or silenced for that version.
-
-It stops there: installing is still a manual step (drag to Applications, or run
-the `.exe`). Silent install would need Squirrel, which refuses an ad-hoc signed
-app. Your data is untouched by an update.
-
-**This is the only outbound request the app makes.** To turn it off, set
-`"updateCheckEnabled": false` in `jade-settings.json` (see the paths above) and
-restart.
-
-## Getting Started
-
-### Docker (Recommended)
-
-```bash
-# Generate a secret key first
-openssl rand -base64 32
-
-docker run -d -p 3000:3000 \
-  -e AUTH_SECRET=<your-generated-secret> \
-  -v jadeai-data:/app/data \
-  twwch/jadeai:latest
-```
-
-Open [http://localhost:3000](http://localhost:3000). Database auto-migrates and seeds on first start.
-
-> **`AUTH_SECRET`** is required for session encryption. Generate one with `openssl rand -base64 32`.
-
-> **AI Configuration:** No server-side AI env vars needed. Each user configures their own API Key, Base URL, and Model in **Settings > AI** within the app.
-
-<details>
-<summary>With Google OAuth</summary>
-
-```bash
-docker run -d -p 3000:3000 \
-  -e AUTH_ENABLED=true \
-  -e AUTH_SECRET=your-secret \
-  -e GOOGLE_CLIENT_ID=xxx \
-  -e GOOGLE_CLIENT_SECRET=xxx \
-  -v jadeai-data:/app/data \
-  twwch/jadeai:latest
-```
-
-</details>
-
-### Local Development
-
-#### Prerequisites
-
-- Node.js 18+
-- pnpm 9+
-
-#### Installation
-
-```bash
-git clone https://github.com/twwch/JadeAI.git
-cd JadeAI
-
+```powershell
 pnpm install
-cp .env.example .env.local
-```
 
-#### Configure Environment
-
-Edit `.env.local`:
-
-```bash
-# Auth (defaults to fingerprint mode, no config needed)
-AUTH_ENABLED=false
-```
-
-> **AI Configuration:** No server-side env vars needed. Each user configures their own API Key, Base URL, and Model in **Settings > AI** within the app.
-
-See `.env.example` for all available options (Google OAuth, custom SQLite path, etc.).
-
-#### Initialize Database & Run
-
-```bash
-# Generate and run migrations
-pnpm db:generate
-pnpm db:migrate
-
-# (Optional) Seed with sample data
-pnpm db:seed
-
-# Start dev server
+# Web 开发模式
 pnpm dev
+
+# 桌面端联调（监听 Electron 主进程并在另一终端运行 pnpm dev）
+pnpm dev:desktop
 ```
 
-Open [http://localhost:3000](http://localhost:3000).
+### 2. 类型检查与单元测试
 
-## Environment Variables
-
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `AUTH_SECRET` | Yes | — | Secret key for session encryption |
-| `SQLITE_PATH` | No | `./data/jade.db` | SQLite database file path |
-| `AUTH_ENABLED` | No | `false` | Enable Google OAuth (`true`) or use fingerprint mode (`false`) |
-| `JADE_RUNTIME` | No | — | Set to `desktop` for single local-user mode (skips fingerprint and NextAuth; the database has a single user with id `local`) |
-| `GOOGLE_CLIENT_ID` | When OAuth | — | Google OAuth client ID |
-| `GOOGLE_CLIENT_SECRET` | When OAuth | — | Google OAuth client secret |
-| `APP_NAME` | No | `JadeAI` | Application display name |
-| `DEFAULT_LOCALE` | No | `zh` | Default language: `zh` or `en` |
-
-## Scripts
-
-| Command | Description |
-|---------|-------------|
-| `pnpm dev` | Start dev server with Turbopack |
-| `pnpm build` | Production build |
-| `pnpm start` | Start production server |
-| `pnpm lint` | Run ESLint |
-| `pnpm type-check` | TypeScript type checking |
-| `pnpm db:generate` | Generate Drizzle migrations |
-| `pnpm db:migrate` | Execute database migrations |
-| `pnpm db:studio` | Open Drizzle Studio (database GUI) |
-| `pnpm db:seed` | Seed database with sample data |
-
-## Project Structure
-
-```
-src/
-├── app/                        # Next.js App Router
-│   ├── [locale]/               # i18n routes (/zh/..., /en/...)
-│   │   ├── dashboard/          # Resume list & management
-│   │   ├── editor/[id]/        # Resume editor
-│   │   ├── preview/[id]/       # Full-screen preview
-│   │   ├── templates/          # Template gallery
-│   │   └── share/[token]/      # Public shared resume viewer
-│   └── api/
-│       ├── ai/                 # AI endpoints
-│       │   ├── chat/           #   Streaming chat with tool calls
-│       │   ├── generate-resume/#   AI resume generation
-│       │   ├── jd-analysis/    #   JD match analysis
-│       │   ├── grammar-check/  #   Grammar & writing check
-│       │   ├── cover-letter/   #   Cover letter generation
-│       │   ├── translate/      #   Resume translation
-│       │   └── models/         #   List available AI models
-│       ├── resume/             # Resume CRUD, export, parse, share
-│       ├── share/              # Public share access
-│       ├── user/               # User profile & settings
-│       └── auth/               # NextAuth handlers
-├── components/
-│   ├── ui/                     # shadcn/ui base components
-│   ├── editor/                 # Editor canvas, sections, fields, dialogs
-│   ├── ai/                     # AI chat panel & bubble
-│   ├── preview/templates/      # 50 resume templates
-│   ├── dashboard/              # Dashboard cards, grid, dialogs
-│   └── layout/                 # Header, theme provider, locale switcher
-├── lib/
-│   ├── db/                     # Schema, repositories, migrations, adapters
-│   ├── auth/                   # Auth configuration
-│   └── ai/                     # AI prompts, tools, model config
-├── hooks/                      # Custom React hooks (7 hooks)
-├── stores/                     # Zustand stores (resume, editor, settings, UI, tour)
-└── types/                      # TypeScript type definitions
+```powershell
+pnpm type-check
+pnpm exec vitest run
 ```
 
-## Templates
+### 3. 一键生成 Windows 覆盖安装包
 
-JadeAI includes **50 professionally designed resume templates** covering a wide range of styles and industries:
+```powershell
+# 自动完成 Next.js 构建 + Electron 编译 + NSIS 打包 + 包体与隐私校验
+powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+```
 
-<details>
-<summary>View all 50 templates</summary>
+生成的安装包位于 `release-next\CareerWorkbench-<version>-win-x64-setup.exe`，双击即可原地覆盖更新旧版本并保留已有个人简历数据。
 
-| # | Template | # | Template | # | Template |
-|---|----------|---|----------|---|----------|
-| 1 | Classic | 18 | Clean | 35 | Material |
-| 2 | Modern | 19 | Bold | 36 | Medical |
-| 3 | Minimal | 20 | Timeline | 37 | Luxe |
-| 4 | Professional | 21 | Nordic | 38 | Retro |
-| 5 | Two-Column | 22 | Gradient | 39 | Card |
-| 6 | ATS | 23 | Magazine | 40 | Rose |
-| 7 | Academic | 24 | Corporate | 41 | Teacher |
-| 8 | Creative | 25 | Consultant | 42 | Coder |
-| 9 | Elegant | 26 | Swiss | 43 | Zigzag |
-| 10 | Executive | 27 | Metro | 44 | Neon |
-| 11 | Developer | 28 | Architect | 45 | Scientist |
-| 12 | Designer | 29 | Japanese | 46 | Blocks |
-| 13 | Startup | 30 | Artistic | 47 | Ribbon |
-| 14 | Formal | 31 | Sidebar | 48 | Engineer |
-| 15 | Infographic | 32 | Finance | 49 | Watercolor |
-| 16 | Compact | 33 | Berlin | 50 | Mosaic |
-| 17 | Euro | 34 | Legal | | |
+### 4. 常用校验脚本
 
-</details>
+```powershell
+# 校验安装包/解包目录无私人简历、数据库与嵌套残留
+node scripts/career/acceptance/verify-installer-payload.mjs --dir release-next/win-unpacked
+node scripts/career/acceptance/ticket06-gates.mjs --exe release-next/CareerWorkbench-<version>-win-x64-setup.exe
 
-## API Reference
+# 扫描交付目录与脚本无敏感个人信息泄露
+node scripts/career/acceptance/delivery-privacy-scan.mjs --root scripts/career/acceptance
+```
 
-<details>
-<summary>View all API endpoints</summary>
+---
 
-### Resume
+## 目录结构速览
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/api/resume` | List all resumes for current user |
-| `POST` | `/api/resume` | Create a new resume |
-| `GET` | `/api/resume/[id]` | Get resume detail with all sections |
-| `PUT` | `/api/resume/[id]` | Update resume metadata or sections |
-| `DELETE` | `/api/resume/[id]` | Delete a resume |
-| `POST` | `/api/resume/[id]/duplicate` | Duplicate a resume |
-| `GET` | `/api/resume/[id]/export` | Export resume (pdf, docx, html, txt, json) |
-| `POST` | `/api/resume/parse` | Parse resume from PDF or image upload |
-| `POST` | `/api/resume/[id]/share` | Create share link |
-| `GET` | `/api/resume/[id]/share` | Get share settings |
-| `DELETE` | `/api/resume/[id]/share` | Remove share link |
+```text
+├── config/                     # electron-builder 打包与校验配置
+├── drizzle/migrations/         # SQLite 数据库迁移文件
+├── electron/main/              # Electron 桌面主进程、单实例锁、服务托管与更新
+├── scripts/                    # 构建、一键打包（build-installer.ps1）与验收门禁脚本
+├── src/
+│   ├── app/[locale]/career/    # 母简历、新建岗位、岗位版本、投递台账、技能成长页面
+│   ├── app/api/career/         # 岗位工作台、AI 优化/提案、定稿导出、投递与成长 API
+│   ├── components/career/      # 三栏工作台、去 AI 味优化器、多选导出弹窗等 UI 组件
+│   ├── components/settings/    # 内置预设 + 自定义 AI 供应商设置面板
+│   ├── lib/career/             # 核心业务逻辑（合并、JD 匹配、风控模型、渲染、迁移）
+│   └── stores/                 # Zustand 状态（settings-store / resume-store）
+└── AGENTS.md                   # AI 协同开发架构约定与防坑指南
+```
 
-### Share
+---
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/api/share/[token]` | Access a publicly shared resume |
+## 致谢与许可
 
-### AI
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `POST` | `/api/ai/chat` | Stream chat messages with resume context |
-| `GET` | `/api/ai/chat/sessions` | List chat sessions for a resume |
-| `POST` | `/api/ai/chat/sessions` | Create a new chat session |
-| `GET` | `/api/ai/chat/sessions/[id]` | Get paginated messages for a session |
-| `DELETE` | `/api/ai/chat/sessions/[id]` | Delete a chat session |
-| `POST` | `/api/ai/generate-resume` | Generate resume from job title & experience |
-| `POST` | `/api/ai/jd-analysis` | Analyze resume against a job description |
-| `POST` | `/api/ai/grammar-check` | Check grammar and writing quality |
-| `POST` | `/api/ai/cover-letter` | Generate a tailored cover letter |
-| `POST` | `/api/ai/translate` | Translate resume content |
-| `GET` | `/api/ai/models` | List available AI models |
-
-### User
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/api/user` | Get current user profile |
-| `PUT` | `/api/user` | Update user profile |
-| `GET` | `/api/user/settings` | Get user settings |
-| `PUT` | `/api/user/settings` | Update user settings |
-
-</details>
-
-## Contributing
-
-Contributions are welcome! Here's how to get started:
-
-1. Fork the repository
-2. Create a feature branch: `git checkout -b feat/your-feature`
-3. Commit your changes: `git commit -m 'feat: add your feature'`
-4. Push to the branch: `git push origin feat/your-feature`
-5. Open a Pull Request
-
-## FAQ
-
-<details>
-<summary><b>How does AI configuration work?</b></summary>
-
-JadeAI does not require server-side AI API keys. Each user configures their own AI provider (OpenAI, Anthropic, or custom endpoint), API key, and model in **Settings > AI** within the app. API keys are stored in the browser's local storage and are never sent to the server for storage.
-
-</details>
-
-<details>
-<summary><b>How does authentication work without OAuth?</b></summary>
-
-When `AUTH_ENABLED=false` (default), JadeAI uses browser fingerprinting via FingerprintJS. A unique fingerprint ID is generated for each browser and used as the user identifier. No login screen is shown — users can start building resumes immediately.
-
-</details>
-
-<details>
-<summary><b>How is PDF export implemented?</b></summary>
-
-PDF export uses Puppeteer Core with @sparticuz/chromium. Each of the 50 templates has a dedicated server-side export handler that renders the resume to high-fidelity PDF. DOCX, HTML, TXT, and JSON exports are also supported.
-
-</details>
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=LingyiChen-AI%2FJadeAI&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=LingyiChen-AI/JadeAI&type=date&theme=dark&legend=top-left&sealed_token=LemjPqjrjM3gQ-PUAAFWkzoN8CiA06qE0dBVrf0gWA53oH1U0deeDwrP9rzreUm25934qefo8M1gzGe0kYTl1nrj60_Y_NLxCg4rXOXKtduiRyu2LO1qZA" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=LingyiChen-AI/JadeAI&type=date&legend=top-left&sealed_token=LemjPqjrjM3gQ-PUAAFWkzoN8CiA06qE0dBVrf0gWA53oH1U0deeDwrP9rzreUm25934qefo8M1gzGe0kYTl1nrj60_Y_NLxCg4rXOXKtduiRyu2LO1qZA" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=LingyiChen-AI/JadeAI&type=date&legend=top-left&sealed_token=LemjPqjrjM3gQ-PUAAFWkzoN8CiA06qE0dBVrf0gWA53oH1U0deeDwrP9rzreUm25934qefo8M1gzGe0kYTl1nrj60_Y_NLxCg4rXOXKtduiRyu2LO1qZA" />
- </picture>
-</a>
-
-## License
-
-[Apache License 2.0](LICENSE)
+本项目基于开源项目 [JadeAI](https://github.com/LingyiChen-AI/JadeAI) 进行深度重构与桌面化求职工作台演进，遵循 [Apache-2.0](LICENSE) 开源协议。
