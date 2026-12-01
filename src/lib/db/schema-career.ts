@@ -113,3 +113,89 @@ export const careerSkillsGrowth = sqliteTable('career_skills_growth', {
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });
+
+export const careerDiscoveredJobs = sqliteTable('career_discovered_jobs', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  userId: text('user_id').notNull().references(() => users.id),
+  platform: text('platform').notNull().default('boss'),
+  externalId: text('external_id').notNull().default(''),
+  company: text('company').notNull(),
+  title: text('title').notNull(),
+  salary: text('salary').notNull().default(''),
+  city: text('city').notNull().default(''),
+  experience: text('experience').notNull().default(''),
+  education: text('education').notNull().default(''),
+  hrName: text('hr_name').notNull().default(''),
+  hrActive: text('hr_active').notNull().default(''),
+  headhunter: integer('headhunter', { mode: 'boolean' }).notNull().default(false),
+  publishTime: text('publish_time').notNull().default(''),
+  url: text('url').notNull().default(''),
+  jd: text('jd').notNull().default(''),
+  requirements: text('requirements', { mode: 'json' }).notNull().default([]),
+  matchScore: integer('match_score').notNull().default(0),
+  fitLevel: text('fit_level', {
+    enum: ['strong', 'match', 'cautious', 'unfit', 'unknown'],
+  }).notNull().default('unknown'),
+  missingSkills: text('missing_skills', { mode: 'json' }).notNull().default([]),
+  highlights: text('highlights', { mode: 'json' }).notNull().default([]),
+  greetingDraft: text('greeting_draft').notNull().default(''),
+  status: text('status', {
+    enum: ['new', 'shortlisted', 'imported', 'applied', 'ignored'],
+  }).notNull().default('new'),
+  filterReasons: text('filter_reasons', { mode: 'json' }).notNull().default([]),
+  linkedJobId: text('linked_job_id').references(() => careerJobs.id, { onDelete: 'set null' }),
+  sourceMeta: text('source_meta', { mode: 'json' }).notNull().default({}),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const careerDiscoverySettings = sqliteTable('career_discovery_settings', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  userId: text('user_id').notNull().unique().references(() => users.id),
+  platforms: text('platforms', { mode: 'json' }).notNull().default([]),
+  companyBlacklist: text('company_blacklist', { mode: 'json' }).notNull().default([]),
+  keywordBlacklist: text('keyword_blacklist', { mode: 'json' }).notNull().default([]),
+  excludeHeadhunter: integer('exclude_headhunter', { mode: 'boolean' }).notNull().default(false),
+  excludeInactiveHr: integer('exclude_inactive_hr', { mode: 'boolean' }).notNull().default(true),
+  interviewMode: text('interview_mode', { enum: ['any', 'online', 'onsite'] }).notNull().default('any'),
+  minSalaryK: integer('min_salary_k').notNull().default(0),
+  customGreetingPrompt: text('custom_greeting_prompt').notNull().default(''),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const careerDeliveryQueue = sqliteTable('career_delivery_queue', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  userId: text('user_id').notNull().references(() => users.id),
+  discoveredJobId: text('discovered_job_id')
+    .notNull()
+    .references(() => careerDiscoveredJobs.id, { onDelete: 'cascade' }),
+  jobId: text('job_id').references(() => careerJobs.id, { onDelete: 'set null' }),
+  finalId: text('final_id').references(() => careerFinals.id, { onDelete: 'set null' }),
+  platform: text('platform').notNull().default('boss'),
+  company: text('company').notNull(),
+  title: text('title').notNull(),
+  url: text('url').notNull().default(''),
+  greeting: text('greeting').notNull().default(''),
+  mode: text('mode', { enum: ['dry_run', 'semi_auto', 'auto'] }).notNull().default('dry_run'),
+  status: text('status', {
+    enum: [
+      'queued',
+      'running',
+      'dry_run_ok',
+      'awaiting_confirm',
+      'sent',
+      'skipped',
+      'paused_challenge',
+      'failed',
+      'cancelled',
+    ],
+  })
+    .notNull()
+    .default('queued'),
+  resultMessage: text('result_message').notNull().default(''),
+  faultCode: text('fault_code').notNull().default(''),
+  attempts: integer('attempts').notNull().default(0),
+  sentAt: integer('sent_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});

@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils';
 
 const TABS = [
   { href: '/career/master', label: '母简历', match: '/career/master' },
+  { href: '/career/discover', label: '岗位发现', match: '/career/discover' },
   { href: '/career/new', label: '新建岗位', match: '/career/new' },
   { href: '/career/jobs', label: '岗位版本', match: '/career/jobs' },
   { href: '/career/applications', label: '投递台账', match: '/career/applications' },

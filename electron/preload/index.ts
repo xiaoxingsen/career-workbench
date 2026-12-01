@@ -1,4 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type {
+  ElectronDeliveryRequest,
+  ElectronDeliveryResult,
+} from '../main/discovery/delivery-scripts';
+import type {
+  DiscoveryProgressEvent,
+  LiveCaptureInput,
+  LiveSearchInput,
+  LiveSearchResult,
+  PlatformSessionInfo,
+} from '../main/discovery/types';
 
 /**
  * The entire renderer → main surface. Keep it small and explicit: everything
@@ -20,6 +31,7 @@ const jade = {
   getSettings: () => ipcRenderer.invoke('jade:settings:get'),
   patchSettings: (patch: unknown) => ipcRenderer.invoke('jade:settings:patch', patch),
   openDataDir: () => ipcRenderer.invoke('jade:shell:open-data-dir'),
+  openExportsDir: () => ipcRenderer.invoke('jade:shell:open-exports-dir'),
   retryStartup: () => ipcRenderer.send('jade:startup:retry'),
 
   getUpdateStatus: (): Promise<UpdateStatus> => ipcRenderer.invoke('jade:update:status'),
@@ -44,6 +56,27 @@ const jade = {
     const listener = (_event: unknown, fraction: number) => callback(fraction);
     ipcRenderer.on('jade:update:progress', listener);
     return () => ipcRenderer.removeListener('jade:update:progress', listener);
+  },
+
+  discovery: {
+    getSessionStatus: (platforms: string[]): Promise<PlatformSessionInfo[]> =>
+      ipcRenderer.invoke('jade:discovery:session-status', platforms),
+    openLoginWindow: (input: { platform: string; url?: string }): Promise<PlatformSessionInfo> =>
+      ipcRenderer.invoke('jade:discovery:open-login', input),
+    clearSession: (platform: string): Promise<void> =>
+      ipcRenderer.invoke('jade:discovery:clear-session', platform),
+    runSearch: (input: LiveSearchInput): Promise<LiveSearchResult> =>
+      ipcRenderer.invoke('jade:discovery:run-search', input),
+    captureCurrentPage: (input?: LiveCaptureInput): Promise<LiveSearchResult> =>
+      ipcRenderer.invoke('jade:discovery:capture-page', input),
+    abortSearch: (): Promise<void> => ipcRenderer.invoke('jade:discovery:abort'),
+    executeDelivery: (input: ElectronDeliveryRequest): Promise<ElectronDeliveryResult> =>
+      ipcRenderer.invoke('jade:discovery:execute-delivery', input),
+    onProgress: (callback: (event: DiscoveryProgressEvent) => void): (() => void) => {
+      const listener = (_event: unknown, progress: DiscoveryProgressEvent) => callback(progress);
+      ipcRenderer.on('jade:discovery:progress', listener);
+      return () => ipcRenderer.removeListener('jade:discovery:progress', listener);
+    },
   },
 };
 

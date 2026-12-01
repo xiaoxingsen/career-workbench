@@ -106,6 +106,9 @@ export function JobsPage() {
                 <Button variant="outline" size="sm" onClick={() => void downloadFinal(item.id, 'pdf').catch((err) => setError(err.message))}>
                   下载 PDF
                 </Button>
+                <Button variant="outline" size="sm" onClick={() => void downloadFinal(item.id, 'png').catch((err) => setError(err.message))}>
+                  下载图片简历
+                </Button>
                 <InterviewStarter finalId={item.id} />
                 <Button variant="ghost" size="sm" onClick={() => setOpened(opened === item.id ? null : item.id)}>
                   {opened === item.id ? '收起来源' : '查看每句的来源'}

@@ -131,6 +131,16 @@ export function ApplicationsPage() {
     }
   }
 
+  async function blacklistCompany(company: string) {
+    setError(null);
+    try {
+      await post('/api/career/discovery/blacklist', { company });
+      setNotice(`已将「${company}」加入公司黑名单，后续岗位发现会自动拦截`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加入黑名单失败');
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -264,6 +274,7 @@ export function ApplicationsPage() {
               onUpdate={updateRow}
               onRemove={removeRow}
               onSendSkill={sendSkillToGrowth}
+              onBlacklist={blacklistCompany}
             />
           ))}
         </div>
@@ -277,11 +288,13 @@ function ApplicationCard({
   onUpdate,
   onRemove,
   onSendSkill,
+  onBlacklist,
 }: {
   item: ApplicationView;
   onUpdate: (id: string, body: Record<string, unknown>, message?: string) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
   onSendSkill: (skillName: string, jobId: string) => Promise<void>;
+  onBlacklist: (company: string) => Promise<void>;
 }) {
   const [notes, setNotes] = useState(item.notes);
   const [weakPointsText, setWeakPointsText] = useState(item.debrief.weakPoints.join('、'));
@@ -358,6 +371,16 @@ function ApplicationCard({
             ))}
           </select>
 
+          {item.jobLink && (
+            <a
+              href={item.jobLink}
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs text-zinc-700 hover:bg-zinc-50"
+            >
+              打开原岗位
+            </a>
+          )}
           {item.latestDraftId && (
             <Link
               href={`/career/drafts/${item.latestDraftId}`}
@@ -367,12 +390,30 @@ function ApplicationCard({
             </Link>
           )}
           {item.finalId && (
+            <>
+              <button
+                type="button"
+                onClick={() => void downloadFinal(item.finalId!, 'pdf')}
+                className="rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs text-zinc-700 hover:bg-zinc-50"
+              >
+                下载定稿 PDF
+              </button>
+              <button
+                type="button"
+                onClick={() => void downloadFinal(item.finalId!, 'png')}
+                className="rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs text-zinc-700 hover:bg-zinc-50"
+              >
+                图片简历
+              </button>
+            </>
+          )}
+          {item.status === 'closed' && (
             <button
               type="button"
-              onClick={() => void downloadFinal(item.finalId!, 'pdf')}
-              className="rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs text-zinc-700 hover:bg-zinc-50"
+              onClick={() => void onBlacklist(item.company)}
+              className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800 hover:bg-amber-100"
             >
-              下载定稿 PDF
+              拉黑该公司
             </button>
           )}
           <button

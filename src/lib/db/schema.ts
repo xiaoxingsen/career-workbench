@@ -122,4 +122,7 @@ export {
   careerFinals,
   careerApplications,
   careerSkillsGrowth,
+  careerDiscoveredJobs,
+  careerDiscoverySettings,
+  careerDeliveryQueue,
 } from './schema-career';

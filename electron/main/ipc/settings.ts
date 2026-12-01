@@ -1,3 +1,5 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { ipcMain, shell } from 'electron';
 import { getCanonicalUserDataPath } from '../data-path';
 import type { JadeSettings, SettingsStore } from '../settings-store';
@@ -16,5 +18,11 @@ export function registerSettingsIpc(store: SettingsStore): void {
 
   ipcMain.handle('jade:shell:open-data-dir', async (): Promise<void> => {
     await shell.openPath(getCanonicalUserDataPath());
+  });
+
+  ipcMain.handle('jade:shell:open-exports-dir', async (): Promise<void> => {
+    const dir = join(getCanonicalUserDataPath(), 'career-exports');
+    mkdirSync(dir, { recursive: true });
+    await shell.openPath(dir);
   });
 }

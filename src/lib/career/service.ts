@@ -1740,9 +1740,18 @@ export async function finalizeDraft(
 export async function getFinalFile(
   userId: string,
   finalId: string,
-  format: 'docx' | 'pdf',
+  format: 'docx' | 'pdf' | 'png' | 'jpg',
   sectionIds?: string[],
 ): Promise<{ bytes: Buffer; fileName: string }> {
+  if (format === 'png' || format === 'jpg') {
+    const pdfResult = await getFinalFile(userId, finalId, 'pdf', sectionIds);
+    const { renderPdfToImage } = await import('./image-resume');
+    const rendered = await renderPdfToImage(pdfResult.bytes, { format });
+    return {
+      bytes: rendered.bytes,
+      fileName: pdfResult.fileName.replace(/\.pdf$/i, `.${format}`),
+    };
+  }
   const final = await getFinal(userId, finalId);
   if (!final) throw new Error('定稿不存在');
   const content = final.content as FinalContent;

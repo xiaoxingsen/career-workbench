@@ -13,6 +13,8 @@ import {
   resolveResourceFile,
 } from './app-paths';
 import { getDatabaseFile, getSettingsFile, initDataPath } from './data-path';
+import { DiscoveryManager } from './discovery/manager';
+import { registerDiscoveryIpc } from './ipc/discovery';
 import { registerSettingsIpc } from './ipc/settings';
 import { registerUpdateIpc, UpdateCoordinator } from './ipc/update';
 import { NextServerHost, type ServerMode } from './next-server-host';
@@ -33,6 +35,7 @@ const serverMode: ServerMode = isDevelopment ? 'development' : 'production';
 const serverHost = new NextServerHost();
 let settings: SettingsStore;
 let updates: UpdateCoordinator;
+let discovery: DiscoveryManager;
 let mainWindow: BrowserWindow | null = null;
 
 // Guards against two loadFile('startup-error.html') calls racing the same
@@ -281,6 +284,8 @@ app.whenReady().then(async () => {
   }
   settings = new SettingsStore(getSettingsFile());
   registerSettingsIpc(settings);
+  discovery = new DiscoveryManager();
+  registerDiscoveryIpc(discovery, () => mainWindow);
   updates = new UpdateCoordinator(settings, app.getPath('downloads'));
   registerUpdateIpc(updates, () => mainWindow);
 
@@ -316,6 +321,7 @@ app.on('will-quit', () => {
   // Flush synchronously — the event loop is about to stop. Then reap the child
   // unconditionally, or an orphaned Next server keeps holding its port.
   settings?.flushSync();
+  discovery?.dispose();
   serverHost.stop();
 });
 

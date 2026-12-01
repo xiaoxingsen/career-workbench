@@ -3,11 +3,13 @@ import { and, desc, eq } from 'drizzle-orm';
 import { db, dbReady } from '@/lib/db';
 import {
   careerApplications,
+  careerDiscoveredJobs,
   careerDrafts,
   careerJobs,
   careerMasterRevisions,
   careerSkillsGrowth,
 } from '@/lib/db/schema-career';
+import { platformDisplayName } from './discovery-types';
 import { conceptsOf } from './lexicon';
 import { canonicalize, eligibleFacts } from './master';
 import { canonicalSection, parseEntryMeta } from './structure';
@@ -43,7 +45,7 @@ const TOOL_STOPWORDS = new Set([
 ]);
 const SKILL_PHRASE_RE = /(?:精通|熟练掌握|熟练使用|熟悉|掌握|了解|具备)\s*([\u4e00-\u9fffA-Za-z0-9._+-]{2,18})/g;
 
-function extractNamedSkills(text: string): string[] {
+export function extractNamedSkills(text: string): string[] {
   const found: string[] = [];
   const seen = new Set<string>();
   const push = (raw: string) => {
@@ -265,9 +267,14 @@ export function aggregateSkillGaps(input: AggregateSkillInput): SkillGrowthView[
   });
 }
 
-export async function listSkillGrowth(userId: string, filterJobIds?: string[]) {
+export async function listSkillGrowth(
+  userId: string,
+  filterJobIds?: string[],
+  options: { includeDiscovered?: boolean } = {},
+) {
   await dbReady;
-  const [jobs, drafts, revisions, apps, savedRows] = await Promise.all([
+  const includeDiscovered = options.includeDiscovered !== false;
+  const [jobs, drafts, revisions, apps, savedRows, discoveredRows] = await Promise.all([
     db.select().from(careerJobs).where(eq(careerJobs.userId, userId)).orderBy(desc(careerJobs.updatedAt)),
     db.select().from(careerDrafts).where(eq(careerDrafts.userId, userId)).orderBy(desc(careerDrafts.updatedAt)),
     db
@@ -278,6 +285,13 @@ export async function listSkillGrowth(userId: string, filterJobIds?: string[]) {
       .limit(1),
     db.select().from(careerApplications).where(eq(careerApplications.userId, userId)),
     db.select().from(careerSkillsGrowth).where(eq(careerSkillsGrowth.userId, userId)).orderBy(desc(careerSkillsGrowth.updatedAt)),
+    includeDiscovered
+      ? db
+          .select()
+          .from(careerDiscoveredJobs)
+          .where(eq(careerDiscoveredJobs.userId, userId))
+          .orderBy(desc(careerDiscoveredJobs.updatedAt))
+      : Promise.resolve([]),
   ]);
 
   const masterFacts = ((revisions[0]?.facts as Fact[] | undefined) ?? []);
@@ -286,13 +300,35 @@ export async function listSkillGrowth(userId: string, filterJobIds?: string[]) {
     if (!latestDraftByJob.has(d.jobId)) latestDraftByJob.set(d.jobId, d.id);
   }
 
+  const realJobs = (jobs as Array<{ id: string; company: string; title: string; requirements: Requirement[] }>).map((j) => ({
+    id: j.id,
+    company: j.company,
+    title: j.title,
+    requirements: Array.isArray(j.requirements) ? j.requirements : [],
+  }));
+  const realJobIds = new Set(realJobs.map((j) => j.id));
+
+  const extraDiscoveredJobs = includeDiscovered
+    ? (discoveredRows as Array<Record<string, unknown>>)
+        .filter((d) => {
+          const status = String(d.status ?? 'new');
+          const reasons = Array.isArray(d.filterReasons) ? d.filterReasons : [];
+          const linked = typeof d.linkedJobId === 'string' && d.linkedJobId ? d.linkedJobId : null;
+          if (status !== 'new' && status !== 'shortlisted') return false;
+          if (reasons.length > 0) return false;
+          if (linked && realJobIds.has(linked)) return false;
+          return Array.isArray(d.requirements) && d.requirements.length > 0;
+        })
+        .map((d) => ({
+          id: `discovered:${String(d.id)}`,
+          company: `[${platformDisplayName(String(d.platform ?? 'boss'))}] ${String(d.company ?? '')}`,
+          title: String(d.title ?? ''),
+          requirements: d.requirements as Requirement[],
+        }))
+    : [];
+
   const skills = aggregateSkillGaps({
-    jobs: (jobs as Array<{ id: string; company: string; title: string; requirements: Requirement[] }>).map((j) => ({
-      id: j.id,
-      company: j.company,
-      title: j.title,
-      requirements: Array.isArray(j.requirements) ? j.requirements : [],
-    })),
+    jobs: [...realJobs, ...extraDiscoveredJobs],
     drafts: (drafts as Array<{ id: string; jobId: string; evidence: Evidence[] }>).map((d) => ({
       id: d.id,
       jobId: d.jobId,
@@ -319,6 +355,7 @@ export async function listSkillGrowth(userId: string, filterJobIds?: string[]) {
 
   return {
     skills,
+    discoveredCount: extraDiscoveredJobs.length,
     jobs: (jobs as Array<{ id: string; company: string; title: string }>).map((j) => ({
       jobId: j.id,
       company: j.company,

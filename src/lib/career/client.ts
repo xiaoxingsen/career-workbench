@@ -59,8 +59,8 @@ export function hasModel(): boolean {
   return Boolean(headers['x-api-key'] || isLocal);
 }
 
-/** Saves a final's Word or PDF file under the name the app gives it. */
-export async function downloadFinal(finalId: string, format: 'docx' | 'pdf', sectionIds?: string[]): Promise<string> {
+/** Saves a final's Word, PDF, or image file under the name the app gives it. */
+export async function downloadFinal(finalId: string, format: 'docx' | 'pdf' | 'png' | 'jpg', sectionIds?: string[]): Promise<string> {
   const query = new URLSearchParams({ format });
   if (sectionIds && sectionIds.length > 0) query.set('sections', sectionIds.join(','));
   const res = await fetch(`/api/career/finals/${finalId}/download?${query.toString()}`, { headers: localHeaders() });

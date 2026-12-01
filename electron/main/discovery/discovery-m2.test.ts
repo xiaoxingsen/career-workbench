@@ -1,0 +1,205 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildBossSearchUrl,
+  extractBossEncryptJobId,
+  parseBossApiResponse,
+  resolveBossCityCode,
+} from './adapters/boss';
+import {
+  buildLiepinSearchUrl,
+  liepinJobDetailUrl,
+  parseLiepinApiResponse,
+  parseLiepinJobDetailHtml,
+  resolveLiepinCityCode,
+} from './adapters/liepin';
+import { resolveAdapter } from './adapters/registry';
+import {
+  classifyFault,
+  detectChallengeText,
+  detectPlatformFromUrl,
+  isAllowedDomain,
+  websiteUserAgent,
+} from './utils';
+
+describe('M2 Discovery Utils & Fault Classification', () => {
+  it('strips app/Electron tokens from user-agent while keeping standard Chrome UA', () => {
+    const raw =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 CareerWorkbench/0.4.0 Chrome/134.0.0.0 Electron/43.3.0 Safari/537.36';
+    const cleaned = websiteUserAgent(raw);
+    expect(cleaned).not.toContain('CareerWorkbench');
+    expect(cleaned).not.toContain('Electron');
+    expect(cleaned).toContain('Chrome/134.0.0.0');
+  });
+
+  it('detects challenge / captcha states accurately without false positives on normal JD text', () => {
+    expect(detectChallengeText('安全验证', 'https://www.zhipin.com/web/geek/job', '')).toBe(true);
+    expect(detectChallengeText('岗位', 'https://www.zhipin.com/web/user/captcha', '')).toBe(true);
+    expect(detectChallengeText('职位列表', 'https://www.liepin.com/zhaopin/', '请完成滑动验证后继续访问')).toBe(true);
+    expect(
+      detectChallengeText(
+        'AI产品经理 - BOSS直聘',
+        'https://www.zhipin.com/job_detail/abc.html',
+        '岗位职责：负责智能客服系统规划与上线验收，熟悉数据安全规范。',
+      ),
+    ).toBe(false);
+  });
+
+  it('classifies fault scopes cleanly (queue vs platform)', () => {
+    expect(classifyFault('challenge')).toBe('queue');
+    expect(classifyFault('circuit_broken')).toBe('queue');
+    expect(classifyFault('login_required')).toBe('platform');
+    expect(classifyFault('error')).toBe('platform');
+  });
+
+  it('checks domain allowlist and infers platforms from URLs', () => {
+    expect(isAllowedDomain('https://www.zhipin.com/web/geek/job', ['zhipin.com'])).toBe(true);
+    expect(isAllowedDomain('https://evil.example.com/zhipin.com', ['zhipin.com'])).toBe(false);
+    expect(detectPlatformFromUrl('https://www.zhipin.com/job_detail/1.html')).toBe('boss');
+    expect(detectPlatformFromUrl('https://www.liepin.com/job/123.shtml')).toBe('liepin');
+    expect(detectPlatformFromUrl('https://www.yupao.com/gongzuo/1')).toBe('yupao');
+  });
+});
+
+describe('M2 BOSS Adapter', () => {
+  it('resolves city codes and constructs search URLs', () => {
+    expect(resolveBossCityCode('深圳市')).toBe('101280600');
+    expect(resolveBossCityCode('北京')).toBe('101010100');
+    expect(resolveBossCityCode(undefined)).toBe('100010000');
+    expect(buildBossSearchUrl({ keyword: 'AI 产品经理', city: '深圳' })).toBe(
+      'https://www.zhipin.com/web/geek/job?query=AI+%E4%BA%A7%E5%93%81%E7%BB%8F%E7%90%86&city=101280600',
+    );
+    expect(extractBossEncryptJobId('https://www.zhipin.com/job_detail/xyz987.html?ka=search')).toBe('xyz987');
+  });
+
+  it('parses BOSS joblist API responses and handles auth/challenge codes', () => {
+    const ok = parseBossApiResponse('https://www.zhipin.com/wapi/zpgeek/search/joblist.json?page=1', {
+      code: 0,
+      zpData: {
+        jobList: [
+          {
+            encryptJobId: 'enc123',
+            jobName: 'AI 产品经理',
+            brandName: '示例科技',
+            salaryDesc: '25-35K',
+            cityName: '深圳',
+            areaDistrict: '南山区',
+            jobExperience: '3-5年',
+            jobDegree: '本科',
+            bossName: '张先生',
+            bossOnline: true,
+          },
+        ],
+      },
+    });
+    expect(ok?.status).toBeUndefined();
+    expect(ok?.jobs).toHaveLength(1);
+    expect(ok?.jobs[0]).toMatchObject({
+      platform: 'boss',
+      externalId: 'enc123',
+      company: '示例科技',
+      title: 'AI 产品经理',
+      salary: '25-35K',
+      city: '深圳·南山区',
+      hrActive: '在线',
+      url: 'https://www.zhipin.com/job_detail/enc123.html',
+    });
+
+    expect(
+      parseBossApiResponse('https://www.zhipin.com/wapi/zpgeek/search/joblist.json', { code: 35 })?.status,
+    ).toBe('login_required');
+    expect(
+      parseBossApiResponse('https://www.zhipin.com/wapi/zpgeek/search/joblist.json', { code: 37 })?.status,
+    ).toBe('challenge');
+    expect(
+      parseBossApiResponse('https://www.zhipin.com/wapi/zpgeek/search/joblist.json', {
+        code: 0,
+        zpData: { jobList: [{ encryptJobId: 'e1', jobName: 'PM', brandName: 'A', salaryDesc: '' }] },
+      })?.status,
+    ).toBe('session_expired');
+  });
+});
+
+describe('M2 Liepin & Registry Adapters', () => {
+  it('resolves Liepin city codes, detail URLs, and API responses including headhunter detection', () => {
+    expect(resolveLiepinCityCode('上海')).toBe('020');
+    expect(buildLiepinSearchUrl({ keyword: '产品经理', city: '深圳' })).toContain('dq=050090');
+    expect(liepinJobDetailUrl('https://www.liepin.com/a/80379415.shtml?foo=1')).toBe(
+      'https://www.liepin.com/job/80379415.shtml',
+    );
+    expect(liepinJobDetailUrl('1984773863')).toBe('https://www.liepin.com/job/1984773863.shtml');
+
+    const parsed = parseLiepinApiResponse('https://api-c.liepin.com/api/com.liepin.searchfront4c.pc-search-job', {
+      flag: 1,
+      data: {
+        data: {
+          jobCardList: [
+            {
+              job: {
+                title: '大模型产品经理',
+                salary: '30-45k',
+                dq: '深圳-南山区',
+                link: 'https://www.liepin.com/job/1984773863.shtml',
+                requireWorkYears: '3-5年',
+                requireEduLevel: '本科',
+                jobKind: '1',
+              },
+              comp: { compName: '猎聘示例企业' },
+              recruiter: { recruiterName: '李顾问', recruiterActiveTime: '今日活跃' },
+            },
+          ],
+        },
+      },
+    });
+    expect(parsed?.jobs).toHaveLength(1);
+    expect(parsed?.jobs[0]).toMatchObject({
+      platform: 'liepin',
+      externalId: '1984773863',
+      company: '猎聘示例企业',
+      headhunter: true,
+      hrActive: '今日活跃',
+    });
+  });
+
+  it('parses Liepin SSR detail HTML cleanly and strips script tags', () => {
+    const html = `
+      <html><body>
+        <div class="job-apply-content">
+          <div class="name-box">
+            <span class="job-title">智能体产品经理</span>
+            <span class="salary">28-40k·15薪</span>
+          </div>
+        </div>
+        <div class="recruiter-container">
+          <div class="name-box"><span class="name">王经理</span></div>
+          <div class="title-box"><span>HRM</span><a href="/company/1">星海智能</a></div>
+        </div>
+        <section class="job-intro-container">
+          <dd data-selector="job-intro-content">
+            岗位职责：<br/>1. 负责多智能体工作流编排。<script>alert(1)</script><p>2. 对接企业知识库。</p>
+          </dd>
+        </section>
+      </body></html>
+    `.padEnd(400, ' ');
+
+    const detail = parseLiepinJobDetailHtml(html);
+    expect(detail?.title).toBe('智能体产品经理');
+    expect(detail?.salary).toBe('28-40k·15薪');
+    expect(detail?.company).toBe('星海智能');
+    expect(detail?.hrName).toBe('王经理');
+    expect(detail?.jd).toContain('负责多智能体工作流编排');
+    expect(detail?.jd).not.toContain('alert(1)');
+  });
+
+  it('resolves builtin adapters and falls back to generic adapter for other/custom platforms', () => {
+    expect(resolveAdapter('boss').supportsKeywordSearch).toBe(true);
+    expect(resolveAdapter('liepin').supportsKeywordSearch).toBe(true);
+
+    const yupao = resolveAdapter('yupao');
+    expect(yupao.supportsKeywordSearch).toBe(false);
+    expect(yupao.loginUrl).toBe('https://www.yupao.com');
+
+    const custom = resolveAdapter('nowcoder', { name: '牛客网', baseUrl: 'https://www.nowcoder.com/jobs' });
+    expect(custom.id).toBe('nowcoder');
+    expect(custom.domains).toEqual(['nowcoder.com']);
+  });
+});

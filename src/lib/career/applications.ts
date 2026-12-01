@@ -36,6 +36,7 @@ export interface ApplicationView {
   finalId: string | null;
   company: string;
   title: string;
+  jobLink: string;
   status: ApplicationStatus;
   appliedAt: string | null;
   notes: string;
@@ -115,8 +116,8 @@ export async function listApplications(userId: string) {
     db.select().from(careerFinals).where(eq(careerFinals.userId, userId)).orderBy(desc(careerFinals.version)),
   ]);
 
-  const jobById = new Map<string, { id: string; company: string; title: string }>(
-    jobs.map((j: { id: string; company: string; title: string }) => [j.id, j]),
+  const jobById = new Map<string, { id: string; company: string; title: string; link: string }>(
+    jobs.map((j: { id: string; company: string; title: string; link: string }) => [j.id, j]),
   );
   const latestDraftByJob = new Map<string, string>();
   for (const d of drafts as Array<{ id: string; jobId: string }>) {
@@ -140,6 +141,7 @@ export async function listApplications(userId: string) {
       finalId,
       company: job?.company ?? '未知公司',
       title: job?.title ?? '未知岗位',
+      jobLink: job?.link ?? '',
       status: parseStatus(row.status),
       appliedAt: toIso(row.appliedAt),
       notes: typeof row.notes === 'string' ? row.notes : '',
@@ -151,10 +153,11 @@ export async function listApplications(userId: string) {
     };
   });
 
-  const jobOptions = (jobs as Array<{ id: string; company: string; title: string }>).map((j) => ({
+  const jobOptions = (jobs as Array<{ id: string; company: string; title: string; link: string }>).map((j) => ({
     jobId: j.id,
     company: j.company,
     title: j.title,
+    link: j.link ?? '',
     latestDraftId: latestDraftByJob.get(j.id) ?? null,
     latestFinalId: latestFinalByJob.get(j.id)?.id ?? null,
     finals: (finals as Array<{ id: string; jobId: string; version: number }>)

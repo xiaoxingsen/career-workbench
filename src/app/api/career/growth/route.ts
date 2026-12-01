@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { extractAIConfig, getModel } from '@/lib/ai/provider';
+import { extractAIConfig, getModel, isLocalBaseURL } from '@/lib/ai/provider';
 import { failure, requireUser, unauthorized } from '@/lib/career/http';
 import {
   listSkillGrowth,
@@ -16,7 +16,9 @@ export async function GET(request: NextRequest) {
     const filterJobIds = jobIdsParam
       ? jobIdsParam.split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
-    return NextResponse.json(await listSkillGrowth(userId, filterJobIds));
+    const includeParam = request.nextUrl.searchParams.get('includeDiscovered');
+    const includeDiscovered = includeParam !== '0' && includeParam !== 'false';
+    return NextResponse.json(await listSkillGrowth(userId, filterJobIds, { includeDiscovered }));
   } catch (error) {
     return failure(error);
   }
@@ -28,7 +30,7 @@ export async function POST(request: NextRequest) {
     if (!userId) return unauthorized();
     const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
     const config = extractAIConfig(request);
-    const model = config.apiKey ? getModel(config) : undefined;
+    const model = config.apiKey || isLocalBaseURL(config.baseURL) ? getModel(config) : undefined;
     const saved = await upsertSkillGrowth(
       userId,
       {

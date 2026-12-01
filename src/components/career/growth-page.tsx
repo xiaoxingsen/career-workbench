@@ -22,6 +22,7 @@ interface GrowthDraftOption {
 
 interface GrowthResponse {
   skills: SkillGrowthView[];
+  discoveredCount?: number;
   jobs: GrowthJobOption[];
   drafts: GrowthDraftOption[];
 }
@@ -41,6 +42,7 @@ const SOURCE_LABEL = {
 export function GrowthPage() {
   const [data, setData] = useState<GrowthResponse | null>(null);
   const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
+  const [includeDiscovered, setIncludeDiscovered] = useState(true);
   const [manualSkill, setManualSkill] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -57,9 +59,12 @@ export function GrowthPage() {
   const [selectedDraftIds, setSelectedDraftIds] = useState<string[]>([]);
   const [applyResults, setApplyResults] = useState<Array<{ draftId: string; proposalCount: number; note: string }>>([]);
 
-  const load = useCallback(async (jobFilter?: string[]) => {
+  const load = useCallback(async (jobFilter?: string[], withDiscovered = true) => {
     try {
-      const query = jobFilter && jobFilter.length > 0 ? `?jobIds=${encodeURIComponent(jobFilter.join(','))}` : '';
+      const params = new URLSearchParams();
+      if (jobFilter && jobFilter.length > 0) params.set('jobIds', jobFilter.join(','));
+      if (!withDiscovered) params.set('includeDiscovered', '0');
+      const query = params.toString() ? `?${params.toString()}` : '';
       const res = await request<GrowthResponse>(`/api/career/growth${query}`);
       setData(res);
       setError(null);
@@ -69,8 +74,8 @@ export function GrowthPage() {
   }, []);
 
   useEffect(() => {
-    void load(selectedJobIds);
-  }, [load, selectedJobIds]);
+    void load(selectedJobIds, includeDiscovered);
+  }, [load, selectedJobIds, includeDiscovered]);
 
   function toggleJobFilter(jobId: string) {
     setSelectedJobIds((prev) =>
@@ -251,7 +256,22 @@ export function GrowthPage() {
       {/* Job filter + manual add bar */}
       <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-sm font-medium text-zinc-900">按目标岗位聚焦分析缺口</div>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="text-sm font-medium text-zinc-900">按目标岗位聚焦分析缺口</div>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-xs text-zinc-700">
+              <input
+                type="checkbox"
+                checked={includeDiscovered}
+                onChange={(e) => setIncludeDiscovered(e.target.checked)}
+              />
+              <span>合并「岗位发现」池中的候选岗位一起分析缺口</span>
+              {includeDiscovered && (data?.discoveredCount ?? 0) > 0 && (
+                <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[11px] text-sky-700">
+                  已纳入 {data?.discoveredCount} 个发现岗位
+                </span>
+              )}
+            </label>
+          </div>
           {selectedJobIds.length > 0 && (
             <button
               type="button"
