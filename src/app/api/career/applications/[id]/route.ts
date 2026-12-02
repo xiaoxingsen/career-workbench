@@ -12,6 +12,7 @@ export async function PATCH(request: NextRequest, context: Context) {
     const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
     const updated = await updateApplication(userId, id, {
       ...(body.finalId !== undefined ? { finalId: typeof body.finalId === 'string' && body.finalId ? body.finalId : null } : {}),
+      ...(typeof body.confirmAttachmentSent === 'boolean' ? { confirmAttachmentSent: body.confirmAttachmentSent } : {}),
       ...(typeof body.status === 'string' ? { status: body.status as ApplicationStatus } : {}),
       ...(body.appliedAt !== undefined ? { appliedAt: typeof body.appliedAt === 'string' ? body.appliedAt : null } : {}),
       ...(typeof body.notes === 'string' ? { notes: body.notes } : {}),

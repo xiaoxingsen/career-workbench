@@ -103,6 +103,7 @@ export function DeliveryQueuePanel({
     await post(`/api/career/delivery/${task.id}/outcome`, {
       status: execRes.outcome as DeliveryTaskStatus,
       mode: overrideMode,
+      deliveryAction: execRes.deliveryAction,
       faultCode: execRes.faultCode,
       resultMessage: execRes.message,
     });
@@ -176,14 +177,22 @@ export function DeliveryQueuePanel({
     setBatchStatus('正在停止队列…');
   }
 
-  async function confirmManualSent(task: DeliveryTaskView) {
+  async function confirmManualSent(task: DeliveryTaskView, deliveryAction: 'greeted' | 'platform_resume') {
     try {
       await post(`/api/career/delivery/${task.id}/outcome`, {
         status: 'sent',
         mode: task.mode,
-        resultMessage: '人工在浏览窗确认已发出，并同步记入投递台账',
+        deliveryAction,
+        resultMessage:
+          deliveryAction === 'greeted'
+            ? '人工在浏览窗确认已打招呼，同步记入投递台账（未记为已发简历）'
+            : '人工在浏览窗确认已发送平台简历，同步记入投递台账（未自动关联定稿附件）',
       });
-      onNotice(`已确认「${task.company} · ${task.title}」投递完成，已同步至投递台账`);
+      onNotice(
+        deliveryAction === 'greeted'
+          ? `已确认「${task.company} · ${task.title}」为已打招呼`
+          : `已确认「${task.company} · ${task.title}」为已发平台简历`,
+      );
       await onRefreshAll();
     } catch (err) {
       onError(err instanceof Error ? err.message : '确认投递失败');
@@ -343,10 +352,17 @@ export function DeliveryQueuePanel({
                         </button>
                         <button
                           type="button"
-                          onClick={() => void confirmManualSent(task)}
+                          onClick={() => void confirmManualSent(task, 'greeted')}
+                          className="rounded border border-cyan-200 bg-cyan-50 px-2 py-1 font-medium text-cyan-800 hover:bg-cyan-100"
+                        >
+                          确认已打招呼
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void confirmManualSent(task, 'platform_resume')}
                           className="rounded border border-emerald-200 bg-emerald-50 px-2 py-1 font-medium text-emerald-800 hover:bg-emerald-100"
                         >
-                          人工确认已投递
+                          确认已发平台简历
                         </button>
                       </>
                     )}

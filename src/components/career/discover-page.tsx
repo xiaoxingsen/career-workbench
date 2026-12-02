@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from '@/i18n/routing';
 import { del, downloadFinal, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
 import type { DeliveryQueueResponse } from '@/lib/career/delivery-types';
+import type { Requirement } from '@/lib/career/types';
 import {
   DISCOVERY_STATUS_META,
   FIT_LEVEL_META,
@@ -13,6 +14,7 @@ import {
   type DiscoveryListResponse,
   type DiscoveryPlatformConfig,
   type DiscoverySettingsView,
+  type MatchEvidenceRef,
 } from '@/lib/career/discovery-types';
 import { DeliveryQueuePanel } from './delivery-queue-panel';
 
@@ -63,6 +65,8 @@ export function DiscoverPage() {
   // Greeting editor for selected job
   const [greetingText, setGreetingText] = useState('');
   const [greetingHint, setGreetingHint] = useState<string | null>(null);
+  const [expandedEvidenceKey, setExpandedEvidenceKey] = useState<string | null>(null);
+  const [expandedEvidenceFacts, setExpandedEvidenceFacts] = useState<MatchEvidenceRef[]>([]);
 
   // Live Electron Discovery Browser state (hydrated client-side to keep SSR safe)
   const [hasDesktopDiscovery, setHasDesktopDiscovery] = useState(false);
@@ -119,6 +123,8 @@ export function DiscoverPage() {
   useEffect(() => {
     setGreetingText(selectedJob?.greetingDraft ?? '');
     setGreetingHint(null);
+    setExpandedEvidenceKey(null);
+    setExpandedEvidenceFacts([]);
   }, [selectedJob?.id, selectedJob?.greetingDraft]);
 
   const enabledPlatforms = useMemo(
@@ -424,18 +430,66 @@ export function DiscoverPage() {
     }
   }
 
-  async function markApplied(job: DiscoveredJobView) {
-    setBusyKey(`apply:${job.id}`);
+  async function markApplied(
+    job: DiscoveredJobView,
+    stage: 'greeted' | 'platform_resume' | 'attachment_sent',
+  ) {
+    if (stage === 'attachment_sent' && !job.latestFinalId) {
+      setError('该岗位尚未生成并定稿简历，请先点击「转入改简历」完成定稿后再确认已发附件。');
+      return;
+    }
+    setBusyKey(`apply:${stage}:${job.id}`);
     setError(null);
     setNotice(null);
     try {
       await post(`/api/career/discovery/${job.id}/apply`, {
+        stage,
+        finalId: stage === 'attachment_sent' ? job.latestFinalId : null,
+        confirmAttachmentSent: stage === 'attachment_sent',
         notes: `来源：${job.platformName}${job.url ? ` · ${job.url}` : ''}`,
       });
-      setNotice(`已标记「${job.company} · ${job.title}」为已投递，并同步记入「投递台账」`);
+      const label =
+        stage === 'greeted'
+          ? '已打招呼（未记为已发简历）'
+          : stage === 'attachment_sent'
+            ? '已确认发送定稿附件'
+            : '已发平台简历';
+      setNotice(`已记录「${job.company} · ${job.title}」：${label}，已同步至「投递台账」`);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : '标记投递失败');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function rescoreAll() {
+    setBusyKey('rescore');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await post<{ updated: number; masterRevision: number }>('/api/career/discovery/rescore', {});
+      setNotice(`已按母简历第 v${res.masterRevision} 版重新计算 ${res.updated} 个岗位的匹配分与证据（已保留收藏与投递记录）。`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重算匹配分失败');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function updateRequirementKind(job: DiscoveredJobView, reqId: string, nextKind: Requirement['kind']) {
+    setBusyKey(`req:${reqId}`);
+    setError(null);
+    try {
+      const nextReqs = job.requirements.map((r) =>
+        r.id === reqId ? { ...r, kind: nextKind, manualKind: true } : r,
+      );
+      await patch(`/api/career/discovery/${job.id}`, { requirements: nextReqs });
+      setNotice(`已将「${job.company}」该条要求调整为「${nextKind}」并重算匹配度。`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更新要求分类失败');
     } finally {
       setBusyKey(null);
     }
@@ -561,6 +615,14 @@ export function DiscoverPage() {
           </button>
           <button
             type="button"
+            disabled={busyKey === 'rescore'}
+            onClick={() => void rescoreAll()}
+            className="rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-sm text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+          >
+            {busyKey === 'rescore' ? '重算中…' : '重算匹配分'}
+          </button>
+          <button
+            type="button"
             onClick={openSettingsModal}
             className="rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-sm text-zinc-700 hover:bg-zinc-50"
           >
@@ -608,6 +670,21 @@ export function DiscoverPage() {
       {notice && (
         <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
           {notice}
+        </div>
+      )}
+      {(data?.staleCount ?? 0) > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
+          <span>
+            母简历已更新至 v{data?.masterRevision}，当前有 {data?.staleCount} 个发现岗位的匹配分基于旧版母稿计算。
+          </span>
+          <button
+            type="button"
+            disabled={busyKey === 'rescore'}
+            onClick={() => void rescoreAll()}
+            className="rounded-lg bg-amber-900 px-3 py-1 text-xs font-medium text-white hover:bg-amber-800 disabled:opacity-50"
+          >
+            {busyKey === 'rescore' ? '刷新中…' : '一键刷新全部匹配分'}
+          </button>
         </div>
       )}
 
@@ -796,6 +873,7 @@ export function DiscoverPage() {
           <option value="new">待筛选</option>
           <option value="shortlisted">已收藏</option>
           <option value="imported">已转入改简历</option>
+          <option value="greeted">已打招呼</option>
           <option value="applied">已投递</option>
           <option value="ignored">已忽略</option>
         </select>
@@ -987,11 +1065,18 @@ export function DiscoverPage() {
                 </div>
 
                 {/* Match & Skill Gap */}
+                {selectedJob.unverifiedThresholds.length > 0 && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                    <span className="font-semibold">关键门槛待核实（当前非完全满足）：</span>
+                    {selectedJob.unverifiedThresholds.join('、')}
+                  </div>
+                )}
+
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="rounded-xl border border-zinc-100 bg-zinc-50 p-3">
-                    <div className="text-xs font-medium text-zinc-700">命中亮点</div>
+                    <div className="text-xs font-medium text-zinc-700">已完全核实亮点</div>
                     {selectedJob.highlights.length === 0 ? (
-                      <div className="mt-1 text-xs text-zinc-400">暂无匹配亮点或未导入母简历</div>
+                      <div className="mt-1 text-xs text-zinc-400">暂无完全核实亮点（部分条件待核实请看下方明细）</div>
                     ) : (
                       <ul className="mt-1.5 space-y-1 text-xs text-zinc-600">
                         {selectedJob.highlights.map((h) => (
@@ -1020,6 +1105,95 @@ export function DiscoverPage() {
                     )}
                   </div>
                 </div>
+
+                {selectedJob.matchBreakdown.length > 0 && (
+                  <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/70 p-3.5">
+                    <div className="flex items-center justify-between text-xs font-medium text-zinc-700">
+                      <span>逐条匹配证据与要求分类（点击「有证据」可展开母简历原文；可手动改分类）</span>
+                      <span className="text-[11px] text-zinc-400">
+                        基于母稿 v{selectedJob.scoredMasterRevision || 0}
+                      </span>
+                    </div>
+                    <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                      {selectedJob.matchBreakdown.map((item) => (
+                        <div key={item.requirementId} className="rounded-lg border border-zinc-200 bg-white p-2.5 text-xs">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <span className="flex-1 text-zinc-800">{item.text}</span>
+                            <div className="flex items-center gap-1">
+                              {(['硬性要求', '职责', '加分项'] as Requirement['kind'][]).map((k) => (
+                                <button
+                                  key={k}
+                                  type="button"
+                                  disabled={busyKey === `req:${item.requirementId}`}
+                                  onClick={() => void updateRequirementKind(selectedJob, item.requirementId, k)}
+                                  className={`rounded px-1.5 py-0.5 text-[10px] ${
+                                    item.kind === k
+                                      ? k === '硬性要求'
+                                        ? 'bg-rose-600 text-white'
+                                        : k === '职责'
+                                          ? 'bg-zinc-900 text-white'
+                                          : 'bg-sky-600 text-white'
+                                      : 'border border-zinc-200 bg-white text-zinc-500 hover:bg-zinc-100'
+                                  }`}
+                                >
+                                  {k}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          {item.signals.length > 0 && (
+                            <div className="mt-1.5 flex flex-wrap gap-1.5">
+                              {item.signals.map((sig, sIdx) => {
+                                const sigKey = `${item.requirementId}:${sIdx}:${sig.label}`;
+                                const clickable = sig.evidenceFacts.length > 0;
+                                return (
+                                  <button
+                                    key={sigKey}
+                                    type="button"
+                                    disabled={!clickable}
+                                    onClick={() => {
+                                      if (!clickable) return;
+                                      if (expandedEvidenceKey === sigKey) {
+                                        setExpandedEvidenceKey(null);
+                                        setExpandedEvidenceFacts([]);
+                                      } else {
+                                        setExpandedEvidenceKey(sigKey);
+                                        setExpandedEvidenceFacts(sig.evidenceFacts);
+                                      }
+                                    }}
+                                    className={`rounded-full border px-2 py-0.5 text-[11px] ${
+                                      sig.status === 'evidenced'
+                                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                        : sig.status === 'unverified'
+                                          ? 'border-amber-200 bg-amber-50 text-amber-800'
+                                          : 'border-rose-200 bg-rose-50 text-rose-700'
+                                    } ${clickable ? 'cursor-pointer underline-offset-2 hover:underline' : 'cursor-default'}`}
+                                  >
+                                    {sig.label}
+                                    {clickable ? '（点开原文）' : ''}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                          {expandedEvidenceKey?.startsWith(`${item.requirementId}:`) && expandedEvidenceFacts.length > 0 && (
+                            <div className="mt-2 space-y-1 rounded-md border border-emerald-200 bg-emerald-50/50 p-2 text-[11px] text-zinc-700">
+                              <div className="font-medium text-emerald-900">对应母简历原文依据：</div>
+                              {expandedEvidenceFacts.map((ef) => (
+                                <div key={ef.factId} className="leading-relaxed">
+                                  <span className="font-medium text-zinc-900">
+                                    [{ef.section} · {ef.group}]
+                                  </span>{' '}
+                                  {ef.text}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Manual Apply Assistant */}
                 <div className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/40 p-4">
@@ -1160,12 +1334,30 @@ export function DiscoverPage() {
                       </button>
                       <button
                         type="button"
-                        disabled={busyKey === `apply:${selectedJob.id}`}
-                        onClick={() => void markApplied(selectedJob)}
-                        className="rounded-lg bg-emerald-700 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+                        disabled={Boolean(busyKey?.startsWith('apply:'))}
+                        onClick={() => void markApplied(selectedJob, 'greeted')}
+                        className="rounded-lg border border-cyan-200 bg-cyan-50 px-3 py-1.5 text-xs font-medium text-cyan-800 hover:bg-cyan-100 disabled:opacity-50"
                       >
-                        {selectedJob.status === 'applied' ? '已记入投递台账' : '标记已投递（记入台账）'}
+                        已打招呼
                       </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(busyKey?.startsWith('apply:'))}
+                        onClick={() => void markApplied(selectedJob, 'platform_resume')}
+                        className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+                      >
+                        已发平台简历
+                      </button>
+                      {selectedJob.latestFinalId && (
+                        <button
+                          type="button"
+                          disabled={Boolean(busyKey?.startsWith('apply:'))}
+                          onClick={() => void markApplied(selectedJob, 'attachment_sent')}
+                          className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 disabled:opacity-50"
+                        >
+                          确认已发附件
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

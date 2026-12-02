@@ -707,6 +707,7 @@ export class DiscoveryManager {
 
       const raw = (await win.webContents.executeJavaScript(buildDeliveryScript(req), true)) as {
         outcome?: ElectronDeliveryResult['outcome'];
+        deliveryAction?: ElectronDeliveryResult['deliveryAction'];
         faultCode?: string;
         message?: string;
       } | null;
@@ -724,6 +725,7 @@ export class DiscoveryManager {
 
       return {
         outcome,
+        ...(raw?.deliveryAction ? { deliveryAction: raw.deliveryAction } : {}),
         faultCode,
         faultScope,
         message: raw?.message ?? '执行完成',

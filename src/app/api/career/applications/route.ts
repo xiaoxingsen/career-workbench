@@ -24,7 +24,8 @@ export async function POST(request: NextRequest) {
     const created = await createApplication(userId, {
       jobId,
       finalId: typeof body.finalId === 'string' && body.finalId ? body.finalId : null,
-      status: typeof body.status === 'string' ? (body.status as ApplicationStatus) : 'applied',
+      confirmAttachmentSent: body.confirmAttachmentSent === true,
+      status: typeof body.status === 'string' ? (body.status as ApplicationStatus) : 'platform_resume',
       appliedAt: typeof body.appliedAt === 'string' ? body.appliedAt : undefined,
       notes: typeof body.notes === 'string' ? body.notes : '',
       debrief: body.debrief && typeof body.debrief === 'object' ? (body.debrief as Record<string, unknown>) : undefined,

@@ -125,4 +125,6 @@ export {
   careerDiscoveredJobs,
   careerDiscoverySettings,
   careerDeliveryQueue,
+  careerTargetDirections,
+  careerReferenceMaterials,
 } from './schema-career';

@@ -106,6 +106,14 @@ export interface Requirement {
   text: string;
   /** Requirement-specific concepts found in the clause, e.g. `客服`, `原型`. */
   concepts: string[];
+  /** True when the user manually changed `kind`, so future JD/rescore preserves the override if text matches. */
+  manualKind?: boolean;
+}
+
+export interface JdRevision {
+  version: number;
+  jd: string;
+  savedAt: string;
 }
 
 export interface CompanySource {
@@ -138,6 +146,7 @@ export interface Job {
   jd: string;
   link: string;
   requirements: Requirement[];
+  jdRevisions?: JdRevision[];
   research: CompanyResearch;
   createdAt: string;
   updatedAt: string;
@@ -185,7 +194,8 @@ export type ProposalRiskCode =
   | 'role_upgraded'
   | 'ownership_upgraded'
   | 'topic_drift'
-  | 'cross_time_skill_fusion';
+  | 'cross_time_skill_fusion'
+  | 'jd_verbatim_copy';
 
 export interface ProposalRiskFlag {
   code: ProposalRiskCode;
@@ -205,6 +215,8 @@ export interface RewriteProposal {
   original: string;
   suggested: string;
   reason: string;
+  reviewerCritique?: string;
+  interviewQuestion?: string;
   riskFlags: ProposalRiskFlag[];
   status: 'pending' | 'accepted' | 'rejected' | 'edited';
   finalText?: string;

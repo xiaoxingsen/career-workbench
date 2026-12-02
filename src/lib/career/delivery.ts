@@ -3,7 +3,6 @@ import { db, dbReady } from '@/lib/db';
 import {
   careerDeliveryQueue,
   careerDiscoveredJobs,
-  careerFinals,
 } from '@/lib/db/schema-career';
 import {
   DEDUP_WINDOW_DAYS,
@@ -16,7 +15,7 @@ import {
   type DeliveryTaskStatus,
   type DeliveryTaskView,
 } from './delivery-types';
-import { getDiscoverySettings, markDiscoveredJobApplied } from './discovery';
+import { getDiscoverySettings, markDiscoveredJobApplied, type DiscoveredApplyStage } from './discovery';
 import { platformDisplayName, type DiscoverySettingsView } from './discovery-types';
 import { generateJobGreeting } from './greeting';
 
@@ -174,24 +173,14 @@ export async function enqueueDeliveryTasks(
   const mode: DeliveryMode = input.mode ?? 'dry_run';
   const forceRequeue = Boolean(input.forceRequeue);
 
-  const [jobRows, existingQueueRows, finalsRows, settings] = await Promise.all([
+  const [jobRows, existingQueueRows, settings] = await Promise.all([
     db
       .select()
       .from(careerDiscoveredJobs)
       .where(and(eq(careerDiscoveredJobs.userId, userId), inArray(careerDiscoveredJobs.id, uniqueIds))),
     db.select().from(careerDeliveryQueue).where(eq(careerDeliveryQueue.userId, userId)),
-    db
-      .select({ id: careerFinals.id, jobId: careerFinals.jobId })
-      .from(careerFinals)
-      .where(eq(careerFinals.userId, userId))
-      .orderBy(desc(careerFinals.version)),
     getDiscoverySettings(userId),
   ]);
-
-  const latestFinalByJob = new Map<string, string>();
-  for (const f of finalsRows as Array<{ id: string; jobId: string }>) {
-    if (!latestFinalByJob.has(f.jobId)) latestFinalByJob.set(f.jobId, f.id);
-  }
 
   // Ensure BOSS jobs have an editable greeting ready before queuing
   const preparedGreetings = new Map<string, string>();
@@ -252,7 +241,8 @@ export async function enqueueDeliveryTasks(
         ACTIVE_QUEUE_STATUSES.has(q.status as DeliveryTaskStatus),
       );
       const linkedJobId = typeof rawJob.linkedJobId === 'string' && rawJob.linkedJobId ? rawJob.linkedJobId : null;
-      const finalId = linkedJobId ? (latestFinalByJob.get(linkedJobId) ?? null) : null;
+      // Do not auto-bind latestFinal to finalId; only user-confirmed attachments are recorded.
+      const finalId = null;
       const greeting = preparedGreetings.get(discoveredJobId) ?? String(rawJob.greetingDraft ?? '');
 
       if (activeRow) {
@@ -469,6 +459,8 @@ export async function recordDeliveryOutcome(
     resultMessage: string;
     faultCode?: string;
     mode?: DeliveryMode;
+    deliveryAction?: DiscoveredApplyStage;
+    confirmedFinalId?: string | null;
   },
 ): Promise<{ task: DeliveryTaskView; applicationId?: string }> {
   await dbReady;
@@ -481,11 +473,17 @@ export async function recordDeliveryOutcome(
 
   const now = new Date();
   const nextSentAt = outcome.status === 'sent' ? existing.sentAt ?? now : existing.sentAt;
+  const confirmedFinalId =
+    outcome.deliveryAction === 'attachment_sent'
+      ? (outcome.confirmedFinalId ?? (typeof existing.finalId === 'string' && existing.finalId ? existing.finalId : null))
+      : null;
+
   await db
     .update(careerDeliveryQueue)
     .set({
       status: outcome.status,
       mode: outcome.mode ?? existing.mode,
+      finalId: confirmedFinalId ?? existing.finalId,
       resultMessage: outcome.resultMessage.slice(0, 500),
       faultCode: outcome.faultCode ?? '',
       attempts: Number(existing.attempts ?? 0) + 1,
@@ -496,9 +494,12 @@ export async function recordDeliveryOutcome(
 
   let applicationId: string | undefined;
   if (outcome.status === 'sent') {
+    const stage: DiscoveredApplyStage = outcome.deliveryAction ?? 'greeted';
     const applied = await markDiscoveredJobApplied(userId, String(existing.discoveredJobId), {
-      finalId: typeof existing.finalId === 'string' && existing.finalId ? existing.finalId : null,
-      notes: `受控投递队列（${outcome.mode ?? existing.mode}）：${outcome.resultMessage || '已确认投递'}`,
+      stage,
+      finalId: stage === 'attachment_sent' ? confirmedFinalId : null,
+      confirmAttachmentSent: stage === 'attachment_sent' && Boolean(confirmedFinalId),
+      notes: `受控投递队列（${outcome.mode ?? existing.mode}）：${outcome.resultMessage || '已记录操作'}`,
     });
     applicationId = applied.applicationId;
   }

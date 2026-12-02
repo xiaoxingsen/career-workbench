@@ -135,6 +135,11 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string, ov
   const headingEdits = overrides?.headingEdits ?? {};
   const sections: ResumeSection[] = [];
 
+  const age = fieldValue(picked, factOf, '年龄');
+  const hometown = fieldValue(picked, factOf, '籍贯');
+  const educationLevel = fieldValue(picked, factOf, '学历');
+  const wechat = fieldValue(picked, factOf, '微信');
+  const website = fieldValue(picked, factOf, '个人网站');
   sections.push({
     type: 'personal_info',
     title: SECTION_TITLES.personal_info,
@@ -146,12 +151,17 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string, ov
       email: fieldValue(picked, factOf, '邮箱'),
       phone: fieldValue(picked, factOf, '电话'),
       location: fieldValue(picked, factOf, '住址'),
+      ...(age ? { age } : {}),
+      ...(hometown ? { hometown } : {}),
+      ...(educationLevel ? { educationLevel } : {}),
+      ...(wechat ? { wechat } : {}),
+      ...(website ? { website } : {}),
     },
   });
 
   const summaryTexts = picked.filter((pick) => factOf.get(pick.factId)?.section === '个人简介').map((pick) => pick.text);
   if (summaryTexts.length > 0) {
-    sections.push({ type: 'summary', title: SECTION_TITLES.summary, visible: true, content: { text: summaryTexts.join('') } });
+    sections.push({ type: 'summary', title: SECTION_TITLES.summary, visible: true, content: { text: summaryTexts.join('\n') } });
   }
 
   const skillPicks = picked.filter((pick) => factOf.get(pick.factId)?.section === '专业技能');
@@ -163,7 +173,13 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string, ov
       content: {
         categories: skillPicks.map((pick) => {
           const [name, ...rest] = pick.text.split(/[：:]/);
-          return { id: `skill-${pick.factId}`, name: squash(name), skills: squash(rest.join('：')).split(/[、，,]/).map((skill) => skill.trim()).filter(Boolean) };
+          const hasColon = rest.length > 0;
+          const skillsSource = hasColon ? rest.join('：') : name;
+          return {
+            id: `skill-${pick.factId}`,
+            name: hasColon ? squash(name) : '核心技能',
+            skills: squash(skillsSource).split(/[、，,]/).map((skill) => skill.trim()).filter(Boolean),
+          };
         }),
       },
     });

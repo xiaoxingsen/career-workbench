@@ -27,7 +27,8 @@ export async function POST(request: NextRequest) {
       status: 200,
       headers: {
         'content-type': contentType,
-        'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+        'content-disposition': `attachment; filename="master-resume.${format}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+        'x-export-file-name': encodeURIComponent(fileName),
         'cache-control': 'no-store',
       },
     });

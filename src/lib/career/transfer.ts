@@ -3,11 +3,16 @@ import { asc, eq, inArray } from 'drizzle-orm';
 import { db, dbReady } from '@/lib/db';
 import {
   careerApplications,
+  careerDeliveryQueue,
+  careerDiscoveredJobs,
+  careerDiscoverySettings,
   careerDrafts,
   careerFinals,
   careerJobs,
   careerMasterRevisions,
+  careerReferenceMaterials,
   careerSkillsGrowth,
+  careerTargetDirections,
 } from '@/lib/db/schema-career';
 import { resumeSections, resumes } from '@/lib/db/schema';
 import type { Conflict, Fact } from './types';
@@ -319,10 +324,27 @@ export function exchangeFilename(iso = new Date().toISOString()): string {
   return `母简历备份-${stamp}.json`;
 }
 
-// ───────────── Unified Portable Workbench Bundle (v2) ─────────────
+// ───────────── Unified Portable Workbench Bundle (v2 / v3) ─────────────
 
 export const BUNDLE_FORMAT = 'career-workbench/bundle';
-export const BUNDLE_VERSION = 2;
+export const BUNDLE_VERSION = 3;
+
+export interface BundleCounts {
+  revisions: number;
+  facts: number;
+  jobs: number;
+  drafts: number;
+  finals: number;
+  applications: number;
+  skillsGrowth: number;
+  discoveredJobs: number;
+  shortlistedJobs: number;
+  deliveryQueue: number;
+  targetDirections: number;
+  customDirections: number;
+  referenceMaterials: number;
+  hasDiscoverySettings: boolean;
+}
 
 export interface WorkbenchBundle {
   format: typeof BUNDLE_FORMAT;
@@ -337,6 +359,7 @@ export interface WorkbenchBundle {
     jd: string;
     link: string;
     requirements: unknown[];
+    jdRevisions?: unknown[];
     research: Record<string, unknown>;
     createdAt: string;
     updatedAt: string;
@@ -402,7 +425,7 @@ export interface WorkbenchBundle {
     id: string;
     jobId: string;
     finalId: string | null;
-    status: 'pending' | 'applied' | 'screening' | 'interview_1' | 'interview_2' | 'hr' | 'offer' | 'closed';
+    status: string;
     appliedAt: string | null;
     notes: string;
     debrief: Record<string, unknown>;
@@ -421,6 +444,123 @@ export interface WorkbenchBundle {
     createdAt: string;
     updatedAt: string;
   }>;
+  discoveredJobs: Array<{
+    id: string;
+    platform: string;
+    externalId: string;
+    company: string;
+    title: string;
+    salary: string;
+    city: string;
+    experience: string;
+    education: string;
+    hrName: string;
+    hrActive: string;
+    headhunter: boolean;
+    publishTime: string;
+    url: string;
+    jd: string;
+    requirements: unknown[];
+    matchScore: number;
+    fitLevel: string;
+    missingSkills: unknown[];
+    highlights: unknown[];
+    matchBreakdown: unknown[];
+    scoredMasterRevision: number;
+    greetingDraft: string;
+    status: string;
+    filterReasons: unknown[];
+    linkedJobId: string | null;
+    sourceMeta: Record<string, unknown>;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  discoverySettings: {
+    platforms: unknown[];
+    companyBlacklist: unknown[];
+    keywordBlacklist: unknown[];
+    excludeHeadhunter: boolean;
+    excludeInactiveHr: boolean;
+    interviewMode: 'any' | 'online' | 'onsite';
+    minSalaryK: number;
+    customGreetingPrompt: string;
+    updatedAt: string;
+  } | null;
+  deliveryQueue: Array<{
+    id: string;
+    discoveredJobId: string;
+    jobId: string | null;
+    finalId: string | null;
+    platform: string;
+    company: string;
+    title: string;
+    url: string;
+    greeting: string;
+    mode: 'dry_run' | 'semi_auto' | 'auto';
+    status: string;
+    resultMessage: string;
+    faultCode: string;
+    attempts: number;
+    sentAt: string | null;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  targetDirections: Array<{
+    id: string;
+    key: string;
+    name: string;
+    builtin: boolean;
+    enabled: boolean;
+    confirmed: boolean;
+    focusKeywords: unknown[];
+    prioritySkills: unknown[];
+    pitchHint: string;
+    sortOrder: number;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  referenceMaterials: Array<{
+    id: string;
+    externalId: string;
+    sourceGroup: string;
+    category: string;
+    title: string;
+    summary: string;
+    org: string;
+    materialDate: string;
+    pmTracks: unknown[];
+    domains: unknown[];
+    valueScore: number;
+    relPath: string;
+    contentSnippet: string;
+    status: 'pool' | 'shortlisted' | 'learning' | 'internalized' | 'archived';
+    learningNotes: string;
+    positioning: 'unassigned' | 'portfolio_case' | 'domain_study' | 'verified_work';
+    linkedSkillId: string | null;
+    linkedFactId: string;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+}
+
+export function summarizeBundle(bundle: WorkbenchBundle): BundleCounts {
+  const latestFacts = bundle.revisions[bundle.revisions.length - 1]?.facts ?? [];
+  return {
+    revisions: bundle.revisions.length,
+    facts: latestFacts.length,
+    jobs: bundle.jobs.length,
+    drafts: bundle.drafts.length,
+    finals: bundle.finals.length,
+    applications: bundle.applications.length,
+    skillsGrowth: bundle.skillsGrowth.length,
+    discoveredJobs: bundle.discoveredJobs.length,
+    shortlistedJobs: bundle.discoveredJobs.filter((j) => j.status === 'shortlisted').length,
+    deliveryQueue: bundle.deliveryQueue.length,
+    targetDirections: bundle.targetDirections.length,
+    customDirections: bundle.targetDirections.filter((d) => !d.builtin).length,
+    referenceMaterials: bundle.referenceMaterials.length,
+    hasDiscoverySettings: Boolean(bundle.discoverySettings),
+  };
 }
 
 export type ParsedBackup =
@@ -441,19 +581,96 @@ export function bundleFilename(iso = new Date().toISOString()): string {
   return `工作台全量备份-${stamp}.json`;
 }
 
-/** Exports the entire portable career workbench bundle (v2), excluding API keys and host paths. */
+/** Returns category-by-category counts currently stored for this user. */
+export async function getWorkbenchCounts(userId: string): Promise<BundleCounts> {
+  await dbReady;
+  const [
+    revisionRows,
+    jobRows,
+    draftRows,
+    finalRows,
+    appRows,
+    growthRows,
+    discoveredRows,
+    settingsRows,
+    queueRows,
+    directionRows,
+    materialRows,
+  ] = await Promise.all([
+    db.select({ revision: careerMasterRevisions.revision, facts: careerMasterRevisions.facts }).from(careerMasterRevisions).where(eq(careerMasterRevisions.userId, userId)).orderBy(asc(careerMasterRevisions.revision)),
+    db.select({ id: careerJobs.id }).from(careerJobs).where(eq(careerJobs.userId, userId)),
+    db.select({ id: careerDrafts.id }).from(careerDrafts).where(eq(careerDrafts.userId, userId)),
+    db.select({ id: careerFinals.id }).from(careerFinals).where(eq(careerFinals.userId, userId)),
+    db.select({ id: careerApplications.id }).from(careerApplications).where(eq(careerApplications.userId, userId)),
+    db.select({ id: careerSkillsGrowth.id }).from(careerSkillsGrowth).where(eq(careerSkillsGrowth.userId, userId)),
+    db.select({ status: careerDiscoveredJobs.status }).from(careerDiscoveredJobs).where(eq(careerDiscoveredJobs.userId, userId)),
+    db.select({ id: careerDiscoverySettings.id }).from(careerDiscoverySettings).where(eq(careerDiscoverySettings.userId, userId)).limit(1),
+    db.select({ id: careerDeliveryQueue.id }).from(careerDeliveryQueue).where(eq(careerDeliveryQueue.userId, userId)),
+    db.select({ builtin: careerTargetDirections.builtin }).from(careerTargetDirections).where(eq(careerTargetDirections.userId, userId)),
+    db.select({ id: careerReferenceMaterials.id }).from(careerReferenceMaterials).where(eq(careerReferenceMaterials.userId, userId)),
+  ]);
+
+  const latestFacts = (revisionRows[revisionRows.length - 1]?.facts as Fact[] | undefined) ?? [];
+  return {
+    revisions: revisionRows.length,
+    facts: latestFacts.length,
+    jobs: jobRows.length,
+    drafts: draftRows.length,
+    finals: finalRows.length,
+    applications: appRows.length,
+    skillsGrowth: growthRows.length,
+    discoveredJobs: discoveredRows.length,
+    shortlistedJobs: (discoveredRows as Array<{ status: string }>).filter((d) => d.status === 'shortlisted').length,
+    deliveryQueue: queueRows.length,
+    targetDirections: directionRows.length,
+    customDirections: (directionRows as Array<{ builtin: boolean }>).filter((d) => !d.builtin).length,
+    referenceMaterials: materialRows.length,
+    hasDiscoverySettings: settingsRows.length > 0,
+  };
+}
+
+/** Exports the entire portable career workbench bundle (v3), excluding API keys and host paths. */
 export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
   await dbReady;
-  const [revisionRows, jobRows, draftRows, finalRows, appRows, growthRows] = await Promise.all([
+  const [
+    revisionRows,
+    jobRows,
+    draftRows,
+    finalRows,
+    appRows,
+    growthRows,
+    discoveredRows,
+    settingsRows,
+    queueRows,
+    directionRows,
+    materialRows,
+  ] = await Promise.all([
     db.select().from(careerMasterRevisions).where(eq(careerMasterRevisions.userId, userId)).orderBy(asc(careerMasterRevisions.revision)),
     db.select().from(careerJobs).where(eq(careerJobs.userId, userId)).orderBy(asc(careerJobs.createdAt)),
     db.select().from(careerDrafts).where(eq(careerDrafts.userId, userId)).orderBy(asc(careerDrafts.createdAt)),
     db.select().from(careerFinals).where(eq(careerFinals.userId, userId)).orderBy(asc(careerFinals.createdAt)),
     db.select().from(careerApplications).where(eq(careerApplications.userId, userId)).orderBy(asc(careerApplications.createdAt)),
     db.select().from(careerSkillsGrowth).where(eq(careerSkillsGrowth.userId, userId)).orderBy(asc(careerSkillsGrowth.createdAt)),
+    db.select().from(careerDiscoveredJobs).where(eq(careerDiscoveredJobs.userId, userId)).orderBy(asc(careerDiscoveredJobs.createdAt)),
+    db.select().from(careerDiscoverySettings).where(eq(careerDiscoverySettings.userId, userId)).limit(1),
+    db.select().from(careerDeliveryQueue).where(eq(careerDeliveryQueue.userId, userId)).orderBy(asc(careerDeliveryQueue.createdAt)),
+    db.select().from(careerTargetDirections).where(eq(careerTargetDirections.userId, userId)).orderBy(asc(careerTargetDirections.sortOrder)),
+    db.select().from(careerReferenceMaterials).where(eq(careerReferenceMaterials.userId, userId)).orderBy(asc(careerReferenceMaterials.createdAt)),
   ]);
 
-  if (revisionRows.length === 0 && jobRows.length === 0 && growthRows.length === 0) {
+  const hasCustomDirection = (directionRows as Array<{ builtin?: boolean; confirmed?: boolean }>).some(
+    (d) => !d.builtin || d.confirmed,
+  );
+  if (
+    revisionRows.length === 0 &&
+    jobRows.length === 0 &&
+    growthRows.length === 0 &&
+    discoveredRows.length === 0 &&
+    materialRows.length === 0 &&
+    queueRows.length === 0 &&
+    settingsRows.length === 0 &&
+    !hasCustomDirection
+  ) {
     throw new TransferError('empty', '这台机器上还没有可导出的工作台数据。', { status: 409 });
   }
 
@@ -467,6 +684,8 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
       ? await db.select().from(resumeSections).where(inArray(resumeSections.resumeId, resumeIds))
       : [];
 
+  const settingsRow = settingsRows[0] as Record<string, unknown> | undefined;
+
   return {
     format: BUNDLE_FORMAT,
     version: BUNDLE_VERSION,
@@ -474,10 +693,12 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
     scope: {
       includes: [
         '母简历全部修订、出处与冲突选择',
-        '目标岗位 JD、需求拆分与公司资料',
+        '目标岗位 JD、修订历史、需求拆分与公司资料',
         '岗位草稿、提案记录与排版配置',
         '已定稿的投递简历快照（相对文件名）',
         '投递台账与面试复盘',
+        '发现岗位池（含收藏状态、匹配依据）与投递队列',
+        '平台配置、黑名单规则、目标方向（含自定义）与参考素材池',
         '技能成长清单与学习成果记录',
       ],
       excludes: ['模型密钥与设置', '本机绝对磁盘路径'],
@@ -496,6 +717,7 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
       jd: text(j.jd),
       link: text(j.link),
       requirements: Array.isArray(j.requirements) ? j.requirements : [],
+      jdRevisions: Array.isArray(j.jdRevisions) ? j.jdRevisions : [],
       research: isRecord(j.research) ? j.research : {},
       createdAt: isoDate(j.createdAt),
       updatedAt: isoDate(j.updatedAt),
@@ -561,7 +783,7 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
       id: String(a.id),
       jobId: String(a.jobId),
       finalId: typeof a.finalId === 'string' && a.finalId ? a.finalId : null,
-      status: (text(a.status) as WorkbenchBundle['applications'][number]['status']) || 'pending',
+      status: text(a.status) || 'pending',
       appliedAt: a.appliedAt ? isoDate(a.appliedAt) : null,
       notes: text(a.notes),
       debrief: isRecord(a.debrief) ? a.debrief : {},
@@ -580,10 +802,113 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
       createdAt: isoDate(g.createdAt),
       updatedAt: isoDate(g.updatedAt),
     })),
+    discoveredJobs: (discoveredRows as Array<Record<string, unknown>>).map((dj) => ({
+      id: String(dj.id),
+      platform: text(dj.platform) || 'boss',
+      externalId: text(dj.externalId),
+      company: text(dj.company),
+      title: text(dj.title),
+      salary: text(dj.salary),
+      city: text(dj.city),
+      experience: text(dj.experience),
+      education: text(dj.education),
+      hrName: text(dj.hrName),
+      hrActive: text(dj.hrActive),
+      headhunter: Boolean(dj.headhunter),
+      publishTime: text(dj.publishTime),
+      url: text(dj.url),
+      jd: text(dj.jd),
+      requirements: Array.isArray(dj.requirements) ? dj.requirements : [],
+      matchScore: Number(dj.matchScore ?? 0),
+      fitLevel: text(dj.fitLevel) || 'unknown',
+      missingSkills: Array.isArray(dj.missingSkills) ? dj.missingSkills : [],
+      highlights: Array.isArray(dj.highlights) ? dj.highlights : [],
+      matchBreakdown: Array.isArray(dj.matchBreakdown) ? dj.matchBreakdown : [],
+      scoredMasterRevision: Number(dj.scoredMasterRevision ?? 0),
+      greetingDraft: text(dj.greetingDraft),
+      status: text(dj.status) || 'new',
+      filterReasons: Array.isArray(dj.filterReasons) ? dj.filterReasons : [],
+      linkedJobId: typeof dj.linkedJobId === 'string' && dj.linkedJobId ? dj.linkedJobId : null,
+      sourceMeta: isRecord(dj.sourceMeta) ? dj.sourceMeta : {},
+      createdAt: isoDate(dj.createdAt),
+      updatedAt: isoDate(dj.updatedAt),
+    })),
+    discoverySettings: settingsRow
+      ? {
+          platforms: Array.isArray(settingsRow.platforms) ? settingsRow.platforms : [],
+          companyBlacklist: Array.isArray(settingsRow.companyBlacklist) ? settingsRow.companyBlacklist : [],
+          keywordBlacklist: Array.isArray(settingsRow.keywordBlacklist) ? settingsRow.keywordBlacklist : [],
+          excludeHeadhunter: Boolean(settingsRow.excludeHeadhunter),
+          excludeInactiveHr: Boolean(settingsRow.excludeInactiveHr),
+          interviewMode:
+            settingsRow.interviewMode === 'online' || settingsRow.interviewMode === 'onsite'
+              ? settingsRow.interviewMode
+              : 'any',
+          minSalaryK: Number(settingsRow.minSalaryK ?? 0),
+          customGreetingPrompt: text(settingsRow.customGreetingPrompt),
+          updatedAt: isoDate(settingsRow.updatedAt),
+        }
+      : null,
+    deliveryQueue: (queueRows as Array<Record<string, unknown>>).map((q) => ({
+      id: String(q.id),
+      discoveredJobId: String(q.discoveredJobId),
+      jobId: typeof q.jobId === 'string' && q.jobId ? q.jobId : null,
+      finalId: typeof q.finalId === 'string' && q.finalId ? q.finalId : null,
+      platform: text(q.platform) || 'boss',
+      company: text(q.company),
+      title: text(q.title),
+      url: text(q.url),
+      greeting: text(q.greeting),
+      mode: q.mode === 'semi_auto' || q.mode === 'auto' ? q.mode : 'dry_run',
+      status: text(q.status) || 'queued',
+      resultMessage: text(q.resultMessage),
+      faultCode: text(q.faultCode),
+      attempts: Number(q.attempts ?? 0),
+      sentAt: q.sentAt ? isoDate(q.sentAt) : null,
+      createdAt: isoDate(q.createdAt),
+      updatedAt: isoDate(q.updatedAt),
+    })),
+    targetDirections: (directionRows as Array<Record<string, unknown>>).map((td) => ({
+      id: String(td.id),
+      key: text(td.key),
+      name: text(td.name),
+      builtin: Boolean(td.builtin),
+      enabled: td.enabled !== false,
+      confirmed: Boolean(td.confirmed),
+      focusKeywords: Array.isArray(td.focusKeywords) ? td.focusKeywords : [],
+      prioritySkills: Array.isArray(td.prioritySkills) ? td.prioritySkills : [],
+      pitchHint: text(td.pitchHint),
+      sortOrder: Number(td.sortOrder ?? 0),
+      createdAt: isoDate(td.createdAt),
+      updatedAt: isoDate(td.updatedAt),
+    })),
+    referenceMaterials: (materialRows as Array<Record<string, unknown>>).map((m) => ({
+      id: String(m.id),
+      externalId: text(m.externalId),
+      sourceGroup: text(m.sourceGroup),
+      category: text(m.category),
+      title: text(m.title),
+      summary: text(m.summary),
+      org: text(m.org),
+      materialDate: text(m.materialDate),
+      pmTracks: Array.isArray(m.pmTracks) ? m.pmTracks : [],
+      domains: Array.isArray(m.domains) ? m.domains : [],
+      valueScore: Number(m.valueScore ?? 50),
+      relPath: text(m.relPath),
+      contentSnippet: text(m.contentSnippet),
+      status: (text(m.status) as WorkbenchBundle['referenceMaterials'][number]['status']) || 'pool',
+      learningNotes: text(m.learningNotes),
+      positioning:
+        (text(m.positioning) as WorkbenchBundle['referenceMaterials'][number]['positioning']) || 'unassigned',
+      linkedSkillId: typeof m.linkedSkillId === 'string' && m.linkedSkillId ? m.linkedSkillId : null,
+      linkedFactId: text(m.linkedFactId),
+      createdAt: isoDate(m.createdAt),
+      updatedAt: isoDate(m.updatedAt),
+    })),
   };
 }
 
-/** Validates either a legacy v1 master backup or a v2 portable workbench bundle. */
+/** Validates either a legacy v1 master backup or a v2/v3 portable workbench bundle. */
 export function readBundle(payload: unknown): ParsedBackup {
   if (isRecord(payload) && payload.format === EXCHANGE_FORMAT) {
     return { kind: 'master', exchange: readExchange(payload) };
@@ -604,10 +929,26 @@ export function readBundle(payload: unknown): ParsedBackup {
   } else if (version > BUNDLE_VERSION) {
     problems.push(`该备份来自更新的版本（v${version}），当前仅支持到 v${BUNDLE_VERSION}`);
   }
-  for (const key of ['revisions', 'jobs', 'resumes', 'resumeSections', 'drafts', 'finals', 'applications', 'skillsGrowth'] as const) {
+  for (const key of [
+    'revisions',
+    'jobs',
+    'resumes',
+    'resumeSections',
+    'drafts',
+    'finals',
+    'applications',
+    'skillsGrowth',
+    'discoveredJobs',
+    'deliveryQueue',
+    'targetDirections',
+    'referenceMaterials',
+  ] as const) {
     if (root[key] !== undefined && !Array.isArray(root[key])) {
       problems.push(`备份字段 ${key} 格式损坏`);
     }
+  }
+  if (root.discoverySettings !== undefined && root.discoverySettings !== null && !isRecord(root.discoverySettings)) {
+    problems.push('备份字段 discoverySettings 格式损坏');
   }
   if (problems.length > 0) fail();
 
@@ -628,7 +969,7 @@ export function readBundle(payload: unknown): ParsedBackup {
     kind: 'bundle',
     bundle: {
       format: BUNDLE_FORMAT,
-      version: BUNDLE_VERSION,
+      version,
       exportedAt: isoDate(root.exportedAt),
       scope: isRecord(root.scope)
         ? {
@@ -644,6 +985,13 @@ export function readBundle(payload: unknown): ParsedBackup {
       finals: (Array.isArray(root.finals) ? root.finals : []) as WorkbenchBundle['finals'],
       applications: (Array.isArray(root.applications) ? root.applications : []) as WorkbenchBundle['applications'],
       skillsGrowth: (Array.isArray(root.skillsGrowth) ? root.skillsGrowth : []) as WorkbenchBundle['skillsGrowth'],
+      discoveredJobs: (Array.isArray(root.discoveredJobs) ? root.discoveredJobs : []) as WorkbenchBundle['discoveredJobs'],
+      discoverySettings: isRecord(root.discoverySettings)
+        ? (root.discoverySettings as WorkbenchBundle['discoverySettings'])
+        : null,
+      deliveryQueue: (Array.isArray(root.deliveryQueue) ? root.deliveryQueue : []) as WorkbenchBundle['deliveryQueue'],
+      targetDirections: (Array.isArray(root.targetDirections) ? root.targetDirections : []) as WorkbenchBundle['targetDirections'],
+      referenceMaterials: (Array.isArray(root.referenceMaterials) ? root.referenceMaterials : []) as WorkbenchBundle['referenceMaterials'],
     },
   };
 }
@@ -655,9 +1003,30 @@ export async function restoreBundle(
 ) {
   await dbReady;
   const parsed = readBundle(payload);
+  const zeroBundleCounts = {
+    jobs: 0,
+    drafts: 0,
+    finals: 0,
+    applications: 0,
+    skillsGrowth: 0,
+    discoveredJobs: 0,
+    shortlistedJobs: 0,
+    deliveryQueue: 0,
+    targetDirections: 0,
+    customDirections: 0,
+    referenceMaterials: 0,
+    hasDiscoverySettings: false,
+  };
+
   if (parsed.kind === 'master') {
     const res = await restoreMaster(userId, payload, { replace: options.replace });
-    return { ...res, scope: 'master' as const, jobs: 0, drafts: 0, finals: 0, applications: 0, skillsGrowth: 0 };
+    try {
+      const { rescoreDiscoveredJobs } = await import('./discovery');
+      await rescoreDiscoveredJobs(userId);
+    } catch {
+      // ignore if discovery table untouched
+    }
+    return { ...res, scope: 'master' as const, ...zeroBundleCounts };
   }
 
   const bundle = parsed.bundle;
@@ -674,23 +1043,58 @@ export async function restoreBundle(
       revisions: bundle.revisions,
     };
     const res = await restoreMaster(userId, synthetic, { replace: options.replace });
-    return { ...res, scope: 'master' as const, jobs: 0, drafts: 0, finals: 0, applications: 0, skillsGrowth: 0 };
+    try {
+      const { rescoreDiscoveredJobs } = await import('./discovery');
+      await rescoreDiscoveredJobs(userId);
+    } catch {
+      // ignore if discovery table untouched
+    }
+    return { ...res, scope: 'master' as const, ...zeroBundleCounts };
   }
 
-  const [existingRevs, existingJobs, existingDrafts, existingApps, existingGrowth] = await Promise.all([
+  const [
+    existingRevs,
+    existingJobs,
+    existingDrafts,
+    existingApps,
+    existingGrowth,
+    existingDiscovered,
+    existingQueue,
+    existingMaterials,
+    existingSettings,
+    existingDirections,
+  ] = await Promise.all([
     db.select({ revision: careerMasterRevisions.revision, facts: careerMasterRevisions.facts }).from(careerMasterRevisions).where(eq(careerMasterRevisions.userId, userId)).orderBy(asc(careerMasterRevisions.revision)),
     db.select({ id: careerJobs.id }).from(careerJobs).where(eq(careerJobs.userId, userId)),
     db.select({ resumeId: careerDrafts.resumeId }).from(careerDrafts).where(eq(careerDrafts.userId, userId)),
     db.select({ id: careerApplications.id }).from(careerApplications).where(eq(careerApplications.userId, userId)),
     db.select({ id: careerSkillsGrowth.id }).from(careerSkillsGrowth).where(eq(careerSkillsGrowth.userId, userId)),
+    db.select({ id: careerDiscoveredJobs.id }).from(careerDiscoveredJobs).where(eq(careerDiscoveredJobs.userId, userId)),
+    db.select({ id: careerDeliveryQueue.id }).from(careerDeliveryQueue).where(eq(careerDeliveryQueue.userId, userId)),
+    db.select({ id: careerReferenceMaterials.id }).from(careerReferenceMaterials).where(eq(careerReferenceMaterials.userId, userId)),
+    db.select({ id: careerDiscoverySettings.id }).from(careerDiscoverySettings).where(eq(careerDiscoverySettings.userId, userId)).limit(1),
+    db.select({ builtin: careerTargetDirections.builtin, confirmed: careerTargetDirections.confirmed }).from(careerTargetDirections).where(eq(careerTargetDirections.userId, userId)),
   ]);
 
-  const hasExisting = existingRevs.length > 0 || existingJobs.length > 0 || existingApps.length > 0 || existingGrowth.length > 0;
+  const hasCustomOrConfirmedDir = (existingDirections as Array<{ builtin?: boolean; confirmed?: boolean }>).some(
+    (d) => !d.builtin || d.confirmed,
+  );
+  const hasExisting =
+    existingRevs.length > 0 ||
+    existingJobs.length > 0 ||
+    existingApps.length > 0 ||
+    existingGrowth.length > 0 ||
+    existingDiscovered.length > 0 ||
+    existingQueue.length > 0 ||
+    existingMaterials.length > 0 ||
+    existingSettings.length > 0 ||
+    hasCustomOrConfirmedDir;
+
   if (hasExisting && options.replace !== true) {
     const latestFacts = (existingRevs[existingRevs.length - 1]?.facts as Fact[]) ?? [];
     throw new TransferError(
       'non-empty',
-      `这台机器上已有工作台数据（${existingRevs.length} 次母简历修订、${existingJobs.length} 个岗位、${existingApps.length} 条投递、${existingGrowth.length} 条技能成长）。`,
+      `这台机器上已有工作台数据（${existingRevs.length} 次母简历修订、${existingJobs.length} 个岗位、${existingDiscovered.length} 条发现岗位、${existingApps.length} 条投递、${existingMaterials.length} 条参考素材）。`,
       {
         status: 409,
         existing: {
@@ -712,7 +1116,12 @@ export async function restoreBundle(
 
   type WriteHandle = { insert: typeof db.insert; delete: typeof db.delete };
   db.transaction((tx: WriteHandle) => {
+    tx.delete(careerDeliveryQueue).where(eq(careerDeliveryQueue.userId, userId)).run();
     tx.delete(careerApplications).where(eq(careerApplications.userId, userId)).run();
+    tx.delete(careerReferenceMaterials).where(eq(careerReferenceMaterials.userId, userId)).run();
+    tx.delete(careerDiscoveredJobs).where(eq(careerDiscoveredJobs.userId, userId)).run();
+    tx.delete(careerDiscoverySettings).where(eq(careerDiscoverySettings.userId, userId)).run();
+    tx.delete(careerTargetDirections).where(eq(careerTargetDirections.userId, userId)).run();
     tx.delete(careerSkillsGrowth).where(eq(careerSkillsGrowth.userId, userId)).run();
     tx.delete(careerFinals).where(eq(careerFinals.userId, userId)).run();
     tx.delete(careerDrafts).where(eq(careerDrafts.userId, userId)).run();
@@ -749,6 +1158,7 @@ export async function restoreBundle(
           jd: job.jd,
           link: job.link,
           requirements: job.requirements,
+          jdRevisions: Array.isArray(job.jdRevisions) ? job.jdRevisions : [],
           research: job.research,
           createdAt: new Date(job.createdAt),
           updatedAt: new Date(job.updatedAt),
@@ -874,7 +1284,7 @@ export async function restoreBundle(
           userId,
           jobId: mappedJobId,
           finalId: a.finalId ? finalIdMap.get(a.finalId) ?? null : null,
-          status: a.status,
+          status: a.status as typeof careerApplications.$inferInsert['status'],
           appliedAt: a.appliedAt ? new Date(a.appliedAt) : null,
           notes: a.notes,
           debrief: a.debrief,
@@ -884,10 +1294,13 @@ export async function restoreBundle(
         .run();
     }
 
+    const skillIdMap = new Map<string, string>();
     for (const g of bundle.skillsGrowth) {
+      const nextSkillId = crypto.randomUUID();
+      skillIdMap.set(g.id, nextSkillId);
       tx.insert(careerSkillsGrowth)
         .values({
-          id: crypto.randomUUID(),
+          id: nextSkillId,
           userId,
           skillName: g.skillName,
           sourceType: g.sourceType,
@@ -901,17 +1314,159 @@ export async function restoreBundle(
         })
         .run();
     }
+
+    const discoveredIdMap = new Map<string, string>();
+    for (const dj of bundle.discoveredJobs) {
+      const nextDiscoveredId = crypto.randomUUID();
+      discoveredIdMap.set(dj.id, nextDiscoveredId);
+      tx.insert(careerDiscoveredJobs)
+        .values({
+          id: nextDiscoveredId,
+          userId,
+          platform: dj.platform || 'boss',
+          externalId: dj.externalId || '',
+          company: dj.company,
+          title: dj.title,
+          salary: dj.salary || '',
+          city: dj.city || '',
+          experience: dj.experience || '',
+          education: dj.education || '',
+          hrName: dj.hrName || '',
+          hrActive: dj.hrActive || '',
+          headhunter: Boolean(dj.headhunter),
+          publishTime: dj.publishTime || '',
+          url: dj.url || '',
+          jd: dj.jd || '',
+          requirements: Array.isArray(dj.requirements) ? dj.requirements : [],
+          matchScore: Number(dj.matchScore ?? 0),
+          fitLevel: (dj.fitLevel || 'unknown') as typeof careerDiscoveredJobs.$inferInsert['fitLevel'],
+          missingSkills: Array.isArray(dj.missingSkills) ? dj.missingSkills : [],
+          highlights: Array.isArray(dj.highlights) ? dj.highlights : [],
+          matchBreakdown: Array.isArray(dj.matchBreakdown) ? dj.matchBreakdown : [],
+          scoredMasterRevision: Number(dj.scoredMasterRevision ?? 0),
+          greetingDraft: dj.greetingDraft || '',
+          status: (dj.status || 'new') as typeof careerDiscoveredJobs.$inferInsert['status'],
+          filterReasons: Array.isArray(dj.filterReasons) ? dj.filterReasons : [],
+          linkedJobId: dj.linkedJobId ? jobIdMap.get(dj.linkedJobId) ?? null : null,
+          sourceMeta: isRecord(dj.sourceMeta) ? dj.sourceMeta : {},
+          createdAt: new Date(dj.createdAt),
+          updatedAt: new Date(dj.updatedAt),
+        })
+        .run();
+    }
+
+    if (bundle.discoverySettings) {
+      const ds = bundle.discoverySettings;
+      tx.insert(careerDiscoverySettings)
+        .values({
+          id: crypto.randomUUID(),
+          userId,
+          platforms: Array.isArray(ds.platforms) ? ds.platforms : [],
+          companyBlacklist: Array.isArray(ds.companyBlacklist) ? ds.companyBlacklist : [],
+          keywordBlacklist: Array.isArray(ds.keywordBlacklist) ? ds.keywordBlacklist : [],
+          excludeHeadhunter: Boolean(ds.excludeHeadhunter),
+          excludeInactiveHr: Boolean(ds.excludeInactiveHr),
+          interviewMode: ds.interviewMode || 'any',
+          minSalaryK: Number(ds.minSalaryK ?? 0),
+          customGreetingPrompt: ds.customGreetingPrompt || '',
+          updatedAt: new Date(ds.updatedAt),
+        })
+        .run();
+    }
+
+    for (const q of bundle.deliveryQueue) {
+      const mappedDiscoveredId = discoveredIdMap.get(q.discoveredJobId);
+      if (!mappedDiscoveredId) continue;
+      tx.insert(careerDeliveryQueue)
+        .values({
+          id: crypto.randomUUID(),
+          userId,
+          discoveredJobId: mappedDiscoveredId,
+          jobId: q.jobId ? jobIdMap.get(q.jobId) ?? null : null,
+          finalId: q.finalId ? finalIdMap.get(q.finalId) ?? null : null,
+          platform: q.platform || 'boss',
+          company: q.company,
+          title: q.title,
+          url: q.url || '',
+          greeting: q.greeting || '',
+          mode: q.mode || 'dry_run',
+          status: (q.status || 'queued') as typeof careerDeliveryQueue.$inferInsert['status'],
+          resultMessage: q.resultMessage || '',
+          faultCode: q.faultCode || '',
+          attempts: Number(q.attempts ?? 0),
+          sentAt: q.sentAt ? new Date(q.sentAt) : null,
+          createdAt: new Date(q.createdAt),
+          updatedAt: new Date(q.updatedAt),
+        })
+        .run();
+    }
+
+    for (const td of bundle.targetDirections) {
+      tx.insert(careerTargetDirections)
+        .values({
+          id: crypto.randomUUID(),
+          userId,
+          key: td.key,
+          name: td.name,
+          builtin: Boolean(td.builtin),
+          enabled: td.enabled !== false,
+          confirmed: Boolean(td.confirmed),
+          focusKeywords: Array.isArray(td.focusKeywords) ? td.focusKeywords : [],
+          prioritySkills: Array.isArray(td.prioritySkills) ? td.prioritySkills : [],
+          pitchHint: td.pitchHint || '',
+          sortOrder: Number(td.sortOrder ?? 0),
+          createdAt: new Date(td.createdAt),
+          updatedAt: new Date(td.updatedAt),
+        })
+        .run();
+    }
+
+    for (const m of bundle.referenceMaterials) {
+      tx.insert(careerReferenceMaterials)
+        .values({
+          id: crypto.randomUUID(),
+          userId,
+          externalId: m.externalId || '',
+          sourceGroup: m.sourceGroup || '',
+          category: m.category || '',
+          title: m.title,
+          summary: m.summary || '',
+          org: m.org || '',
+          materialDate: m.materialDate || '',
+          pmTracks: Array.isArray(m.pmTracks) ? m.pmTracks : [],
+          domains: Array.isArray(m.domains) ? m.domains : [],
+          valueScore: Number(m.valueScore ?? 50),
+          relPath: m.relPath || '',
+          contentSnippet: m.contentSnippet || '',
+          status: m.status || 'pool',
+          learningNotes: m.learningNotes || '',
+          positioning: m.positioning || 'unassigned',
+          linkedSkillId: m.linkedSkillId ? skillIdMap.get(m.linkedSkillId) ?? null : null,
+          linkedFactId: m.linkedFactId || '',
+          createdAt: new Date(m.createdAt),
+          updatedAt: new Date(m.updatedAt),
+        })
+        .run();
+    }
   });
 
   const masterCounts = countFacts(bundle.revisions);
+  const summary = summarizeBundle(bundle);
   return {
     ...masterCounts,
     scope: 'all' as const,
     replaced: hasExisting,
-    jobs: bundle.jobs.length,
-    drafts: bundle.drafts.length,
-    finals: bundle.finals.length,
-    applications: bundle.applications.length,
-    skillsGrowth: bundle.skillsGrowth.length,
+    jobs: summary.jobs,
+    drafts: summary.drafts,
+    finals: summary.finals,
+    applications: summary.applications,
+    skillsGrowth: summary.skillsGrowth,
+    discoveredJobs: summary.discoveredJobs,
+    shortlistedJobs: summary.shortlistedJobs,
+    deliveryQueue: summary.deliveryQueue,
+    targetDirections: summary.targetDirections,
+    customDirections: summary.customDirections,
+    referenceMaterials: summary.referenceMaterials,
+    hasDiscoverySettings: summary.hasDiscoverySettings,
   };
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Check, Download, FileText, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ALL_TEMPLATES, TEMPLATE_GROUPS } from '@/lib/career/templates';
@@ -25,6 +25,21 @@ export function MasterExportModal({
   const [pickedIds, setPickedIds] = useState<Set<string>>(() => new Set(visible.map((f) => f.id)));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (open) {
+      setPickedIds(new Set(visible.map((f) => f.id)));
+      setError('');
+      try {
+        const preferred = localStorage.getItem('cw_preferred_template');
+        if (preferred && ALL_TEMPLATES.some((t) => t.id === preferred)) {
+          setTemplate(preferred);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [open, visible]);
 
   const sections = useMemo(() => {
     const map = new Map<string, Fact[]>();
@@ -68,12 +83,17 @@ export function MasterExportModal({
     setBusy(true);
     setError('');
     try {
-      const fileName = await downloadMasterResume({
+      try {
+        localStorage.setItem('cw_preferred_template', template);
+      } catch {
+        // ignore storage errors
+      }
+      const { fileName, openedFolder } = await downloadMasterResume({
         format,
         template,
         ...(mode === 'select' ? { factIds: Array.from(pickedIds) } : {}),
       });
-      onDone?.(`已导出 ${fileName}`);
+      onDone?.(openedFolder ? `已导出 ${fileName}，并已自动打开所在文件夹` : `已导出 ${fileName}`);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '导出失败');
@@ -239,25 +259,40 @@ export function MasterExportModal({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-zinc-200 px-5 py-3 dark:border-zinc-800">
-          <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={busy}>
-            取消
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            disabled={busy || (mode === 'select' && selectableCount === 0)}
-            onClick={() => void handleExport()}
-          >
-            {busy ? (
-              '正在生成导出文件…'
-            ) : (
-              <>
-                <Download className="mr-1.5 h-3.5 w-3.5" />
-                {mode === 'all' ? `一键导出 (${format.toUpperCase()})` : `导出已选 ${selectableCount} 条`}
-              </>
+        <div className="flex items-center justify-between gap-2 border-t border-zinc-200 px-5 py-3 dark:border-zinc-800">
+          <div>
+            {typeof window !== 'undefined' && window.jade?.openExportsDir && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => void window.jade?.openExportsDir?.()}
+                disabled={busy}
+              >
+                打开导出文件夹
+              </Button>
             )}
-          </Button>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={busy}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy || (mode === 'select' && selectableCount === 0)}
+              onClick={() => void handleExport()}
+            >
+              {busy ? (
+                '正在生成导出文件…'
+              ) : (
+                <>
+                  <Download className="mr-1.5 h-3.5 w-3.5" />
+                  {mode === 'all' ? `一键导出 (${format.toUpperCase()})` : `导出已选 ${selectableCount} 条`}
+                </>
+              )}
+            </Button>
+          </div>
         </div>
       </div>
     </div>

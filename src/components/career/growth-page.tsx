@@ -234,12 +234,20 @@ export function GrowthPage() {
             汇总目标岗位 JD 与面试复盘暴露的短板，按岗位命中率推荐最值得先学的技能；学完导入成果后，AI 可生成包括过往经历融合在内的改写提案供你把关。
           </p>
         </div>
-        <Link
-          href="/career/applications"
-          className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-sm text-zinc-700 hover:bg-zinc-50"
-        >
-          查看投递台账 →
-        </Link>
+        <div className="flex items-center gap-2">
+          <Link
+            href="/career/materials"
+            className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-sm text-zinc-700 hover:bg-zinc-50"
+          >
+            方向与公司素材池 →
+          </Link>
+          <Link
+            href="/career/applications"
+            className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-sm text-zinc-700 hover:bg-zinc-50"
+          >
+            查看投递台账 →
+          </Link>
+        </div>
       </div>
 
       {error && (
@@ -550,7 +558,7 @@ export function GrowthPage() {
                         </span>
                       </span>
                       <Link
-                        href={`/career/drafts/${draft.id}`}
+                        href={`/career/jobs/${draft.id}`}
                         className="text-xs text-zinc-500 underline hover:text-zinc-900"
                       >
                         打开
@@ -572,7 +580,7 @@ export function GrowthPage() {
                         {draft ? `${draft.company} · ${draft.jobTitle}` : r.draftId}：{r.note}
                       </span>
                       <Link
-                        href={`/career/drafts/${r.draftId}`}
+                        href={`/career/jobs/${r.draftId}`}
                         className="font-medium underline"
                       >
                         去工作台确认 →

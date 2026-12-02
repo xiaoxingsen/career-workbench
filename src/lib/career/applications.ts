@@ -4,6 +4,9 @@ import { careerApplications, careerDrafts, careerFinals, careerJobs } from '@/li
 
 export type ApplicationStatus =
   | 'pending'
+  | 'greeted'
+  | 'platform_resume'
+  | 'attachment_sent'
   | 'applied'
   | 'screening'
   | 'interview_1'
@@ -14,14 +17,28 @@ export type ApplicationStatus =
 
 export const APPLICATION_STATUSES: Array<{ value: ApplicationStatus; label: string }> = [
   { value: 'pending', label: '待投递' },
-  { value: 'applied', label: '已投递' },
+  { value: 'greeted', label: '已打招呼' },
+  { value: 'platform_resume', label: '已发平台简历' },
+  { value: 'attachment_sent', label: '已发附件' },
   { value: 'screening', label: '筛选 / 测评' },
   { value: 'interview_1', label: '一面' },
   { value: 'interview_2', label: '二面 / 复试' },
   { value: 'hr', label: 'HR 面' },
   { value: 'offer', label: '已获 Offer' },
-  { value: 'closed', label: '暂未通过 / 已结束' },
+  { value: 'closed', label: '已结束' },
 ];
+
+/** Only these statuses represent an actual résumé submission (greeted / pending / closed do NOT). */
+export const RESUME_SUBMITTED_STATUSES = new Set<ApplicationStatus>([
+  'platform_resume',
+  'attachment_sent',
+  'applied',
+  'screening',
+  'interview_1',
+  'interview_2',
+  'hr',
+  'offer',
+]);
 
 export interface ApplicationDebrief {
   weakPoints: string[];
@@ -43,13 +60,14 @@ export interface ApplicationView {
   debrief: ApplicationDebrief;
   latestDraftId: string | null;
   finalVersion: number | null;
+  availableFinals: Array<{ id: string; version: number }>;
   createdAt: string;
   updatedAt: string;
 }
 
 export type ApplicationFunnel = Record<ApplicationStatus, number> & { total: number };
 
-const VALID_STATUSES = new Set<ApplicationStatus>(APPLICATION_STATUSES.map((s) => s.value));
+const VALID_STATUSES = new Set<ApplicationStatus>([...APPLICATION_STATUSES.map((s) => s.value), 'applied']);
 
 function parseStatus(raw: unknown): ApplicationStatus {
   if (typeof raw === 'string' && VALID_STATUSES.has(raw as ApplicationStatus)) {
@@ -83,6 +101,9 @@ export function normalizeDebrief(raw: unknown): ApplicationDebrief {
 export function computeFunnel(items: Array<{ status: ApplicationStatus }>): ApplicationFunnel {
   const funnel: ApplicationFunnel = {
     pending: 0,
+    greeted: 0,
+    platform_resume: 0,
+    attachment_sent: 0,
     applied: 0,
     screening: 0,
     interview_1: 0,
@@ -148,6 +169,9 @@ export async function listApplications(userId: string) {
       debrief: normalizeDebrief(row.debrief),
       latestDraftId: latestDraftByJob.get(String(row.jobId)) ?? null,
       finalVersion: finalRow?.version ?? null,
+      availableFinals: (finals as Array<{ id: string; jobId: string; version: number }>)
+        .filter((f) => f.jobId === String(row.jobId))
+        .map((f) => ({ id: f.id, version: f.version })),
       createdAt: toIso(row.createdAt) ?? new Date().toISOString(),
       updatedAt: toIso(row.updatedAt) ?? new Date().toISOString(),
     };
@@ -177,6 +201,7 @@ export async function createApplication(
   input: {
     jobId: string;
     finalId?: string | null;
+    confirmAttachmentSent?: boolean;
     status?: ApplicationStatus;
     appliedAt?: string | null;
     notes?: string;
@@ -193,7 +218,10 @@ export async function createApplication(
     throw Object.assign(new Error('找不到对应的目标岗位'), { status: 404 });
   }
 
-  let finalId: string | null = input.finalId ?? null;
+  const now = new Date();
+  const status = parseStatus(input.status);
+  const canBindFinal = Boolean(input.finalId) && (status === 'attachment_sent' || input.confirmAttachmentSent === true);
+  let finalId: string | null = canBindFinal ? (input.finalId ?? null) : null;
   if (finalId) {
     const [finalRow] = await db
       .select()
@@ -203,11 +231,10 @@ export async function createApplication(
     if (!finalRow) finalId = null;
   }
 
-  const now = new Date();
-  const status = parseStatus(input.status);
+  // Only fill appliedAt when a résumé was actually submitted (never for pending, greeted, or closed without applying)
   const appliedAtDate = input.appliedAt
     ? new Date(input.appliedAt)
-    : status !== 'pending'
+    : RESUME_SUBMITTED_STATUSES.has(status)
       ? now
       : null;
 
@@ -239,6 +266,7 @@ export async function updateApplication(
   id: string,
   patch: {
     finalId?: string | null;
+    confirmAttachmentSent?: boolean;
     status?: ApplicationStatus;
     appliedAt?: string | null;
     notes?: string;
@@ -264,7 +292,7 @@ export async function updateApplication(
       const parsed = new Date(patch.appliedAt);
       if (Number.isFinite(parsed.getTime())) nextAppliedAt = parsed;
     }
-  } else if (patch.status !== undefined && patch.status !== 'pending' && !nextAppliedAt) {
+  } else if (patch.status !== undefined && RESUME_SUBMITTED_STATUSES.has(nextStatus) && !nextAppliedAt) {
     nextAppliedAt = new Date();
   }
 
@@ -272,7 +300,7 @@ export async function updateApplication(
   if (patch.finalId !== undefined) {
     if (!patch.finalId) {
       nextFinalId = null;
-    } else {
+    } else if (nextStatus === 'attachment_sent' || patch.confirmAttachmentSent === true) {
       const [finalRow] = await db
         .select()
         .from(careerFinals)
@@ -280,6 +308,8 @@ export async function updateApplication(
         .limit(1);
       nextFinalId = finalRow ? finalRow.id : null;
     }
+  } else if ((nextStatus === 'pending' || nextStatus === 'greeted' || nextStatus === 'platform_resume') && patch.confirmAttachmentSent !== true) {
+    nextFinalId = null;
   }
 
   const prevDebrief = normalizeDebrief(existing.debrief);

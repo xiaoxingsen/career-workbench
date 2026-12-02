@@ -25,15 +25,18 @@ interface ApplicationsResponse {
   jobs: JobOption[];
 }
 
-const STATUS_META: Array<{ value: ApplicationStatus; label: string; badge: string }> = [
-  { value: 'pending', label: '待投递', badge: 'bg-zinc-100 text-zinc-700' },
-  { value: 'applied', label: '已投递', badge: 'bg-sky-50 text-sky-700' },
-  { value: 'screening', label: '筛选 / 测评', badge: 'bg-indigo-50 text-indigo-700' },
-  { value: 'interview_1', label: '一面', badge: 'bg-amber-50 text-amber-800' },
-  { value: 'interview_2', label: '二面 / 复试', badge: 'bg-orange-50 text-orange-800' },
-  { value: 'hr', label: 'HR 面', badge: 'bg-purple-50 text-purple-800' },
-  { value: 'offer', label: '已获 Offer', badge: 'bg-emerald-50 text-emerald-700' },
-  { value: 'closed', label: '暂未通过 / 已结束', badge: 'bg-rose-50 text-rose-700' },
+const STATUS_META: Array<{ value: ApplicationStatus; label: string; badge: string; showInFunnel?: boolean }> = [
+  { value: 'pending', label: '待投递', badge: 'bg-zinc-100 text-zinc-700', showInFunnel: true },
+  { value: 'greeted', label: '已打招呼', badge: 'bg-cyan-50 text-cyan-700', showInFunnel: true },
+  { value: 'platform_resume', label: '已发平台简历', badge: 'bg-sky-50 text-sky-700', showInFunnel: true },
+  { value: 'attachment_sent', label: '已发附件', badge: 'bg-blue-50 text-blue-800', showInFunnel: true },
+  { value: 'applied', label: '已投递（历史）', badge: 'bg-sky-50 text-sky-700', showInFunnel: false },
+  { value: 'screening', label: '筛选 / 测评', badge: 'bg-indigo-50 text-indigo-700', showInFunnel: true },
+  { value: 'interview_1', label: '一面', badge: 'bg-amber-50 text-amber-800', showInFunnel: true },
+  { value: 'interview_2', label: '二面 / 复试', badge: 'bg-orange-50 text-orange-800', showInFunnel: true },
+  { value: 'hr', label: 'HR 面', badge: 'bg-purple-50 text-purple-800', showInFunnel: true },
+  { value: 'offer', label: '已获 Offer', badge: 'bg-emerald-50 text-emerald-700', showInFunnel: true },
+  { value: 'closed', label: '已结束', badge: 'bg-rose-50 text-rose-700', showInFunnel: true },
 ];
 
 export function ApplicationsPage() {
@@ -41,7 +44,8 @@ export function ApplicationsPage() {
   const [statusFilter, setStatusFilter] = useState<ApplicationStatus | 'all'>('all');
   const [selectedJobId, setSelectedJobId] = useState('');
   const [selectedFinalId, setSelectedFinalId] = useState('');
-  const [newStatus, setNewStatus] = useState<ApplicationStatus>('applied');
+  const [confirmFinalAttachment, setConfirmFinalAttachment] = useState(false);
+  const [newStatus, setNewStatus] = useState<ApplicationStatus>('greeted');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -52,7 +56,8 @@ export function ApplicationsPage() {
       setData(res);
       if (!selectedJobId && res.jobs.length > 0) {
         setSelectedJobId(res.jobs[0].jobId);
-        setSelectedFinalId(res.jobs[0].latestFinalId ?? '');
+        // Never auto-select latestFinalId unless the user explicitly chooses/confirms attachment
+        setSelectedFinalId('');
       }
       setError(null);
     } catch (err) {
@@ -72,21 +77,32 @@ export function ApplicationsPage() {
   const visibleItems = useMemo(() => {
     const items = data?.items ?? [];
     if (statusFilter === 'all') return items;
+    if (statusFilter === 'platform_resume') {
+      return items.filter((item) => item.status === 'platform_resume' || item.status === 'applied');
+    }
     return items.filter((item) => item.status === statusFilter);
   }, [data?.items, statusFilter]);
 
   async function addApplication() {
     if (!selectedJobId) return;
+    if (selectedFinalId && newStatus !== 'attachment_sent' && !confirmFinalAttachment) {
+      setError('若要关联定稿附件，请将状态选为「已发附件」或勾选「确认实际发送了该附件」');
+      return;
+    }
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
+      const canAttach = Boolean(selectedFinalId) && (newStatus === 'attachment_sent' || confirmFinalAttachment);
       await post('/api/career/applications', {
         jobId: selectedJobId,
-        finalId: selectedFinalId || null,
+        finalId: canAttach ? selectedFinalId : null,
+        confirmAttachmentSent: canAttach,
         status: newStatus,
       });
       setNotice('已加入投递台账');
+      setSelectedFinalId('');
+      setConfirmFinalAttachment(false);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : '创建投递记录失败');
@@ -170,7 +186,7 @@ export function ApplicationsPage() {
       )}
 
       {/* Funnel cards */}
-      <div className="grid grid-cols-3 gap-2 sm:grid-cols-5 lg:grid-cols-9">
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-6 lg:grid-cols-11">
         <button
           type="button"
           onClick={() => setStatusFilter('all')}
@@ -181,8 +197,12 @@ export function ApplicationsPage() {
           <div className="text-[11px] opacity-75">全部</div>
           <div className="mt-0.5 text-lg font-semibold">{data?.funnel.total ?? 0}</div>
         </button>
-        {STATUS_META.map((item) => {
+        {STATUS_META.filter((item) => item.showInFunnel !== false).map((item) => {
           const active = statusFilter === item.value;
+          const count =
+            item.value === 'platform_resume'
+              ? (data?.funnel.platform_resume ?? 0) + (data?.funnel.applied ?? 0)
+              : (data?.funnel[item.value] ?? 0);
           return (
             <button
               key={item.value}
@@ -193,7 +213,7 @@ export function ApplicationsPage() {
               }`}
             >
               <div className="truncate text-[11px] opacity-75">{item.label}</div>
-              <div className="mt-0.5 text-lg font-semibold">{data?.funnel[item.value] ?? 0}</div>
+              <div className="mt-0.5 text-lg font-semibold">{count}</div>
             </button>
           );
         })}
@@ -201,15 +221,15 @@ export function ApplicationsPage() {
 
       {/* Add new application record */}
       <div className="rounded-xl border border-zinc-200 bg-white p-4">
-        <div className="mb-3 text-sm font-medium text-zinc-900">登记一次投递</div>
+        <div className="mb-3 text-sm font-medium text-zinc-900">登记一条求职进展</div>
         <div className="flex flex-wrap items-center gap-3">
           <select
             value={selectedJobId}
             onChange={(e) => {
               const id = e.target.value;
               setSelectedJobId(id);
-              const job = data?.jobs.find((j) => j.jobId === id);
-              setSelectedFinalId(job?.latestFinalId ?? '');
+              setSelectedFinalId('');
+              setConfirmFinalAttachment(false);
             }}
             className="min-w-[220px] flex-1 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900"
           >
@@ -222,13 +242,31 @@ export function ApplicationsPage() {
           </select>
 
           <select
+            value={newStatus}
+            onChange={(e) => {
+              const next = e.target.value as ApplicationStatus;
+              setNewStatus(next);
+              if (next === 'attachment_sent') {
+                setConfirmFinalAttachment(true);
+              }
+            }}
+            className="rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900"
+          >
+            {STATUS_META.filter((item) => item.value !== 'applied').map((item) => (
+              <option key={item.value} value={item.value}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+
+          <select
             value={selectedFinalId}
             onChange={(e) => setSelectedFinalId(e.target.value)}
-            disabled={!currentJobOption || currentJobOption.finals.length === 0}
+            disabled={!currentJobOption || currentJobOption.finals.length === 0 || (newStatus === 'pending' || newStatus === 'greeted' || newStatus === 'closed')}
             className="rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900 disabled:bg-zinc-50 disabled:text-zinc-400"
           >
             <option value="">
-              {currentJobOption && currentJobOption.finals.length > 0 ? '关联定稿版本（可选）' : '暂无定稿版本'}
+              {currentJobOption && currentJobOption.finals.length > 0 ? '未关联附件（仅确认已发附件后绑定）' : '暂无定稿版本'}
             </option>
             {(currentJobOption?.finals ?? []).map((f) => (
               <option key={f.id} value={f.id}>
@@ -237,17 +275,16 @@ export function ApplicationsPage() {
             ))}
           </select>
 
-          <select
-            value={newStatus}
-            onChange={(e) => setNewStatus(e.target.value as ApplicationStatus)}
-            className="rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900"
-          >
-            {STATUS_META.map((item) => (
-              <option key={item.value} value={item.value}>
-                {item.label}
-              </option>
-            ))}
-          </select>
+          {selectedFinalId && newStatus !== 'attachment_sent' && (
+            <label className="flex items-center gap-1.5 text-xs text-zinc-700">
+              <input
+                type="checkbox"
+                checked={confirmFinalAttachment}
+                onChange={(e) => setConfirmFinalAttachment(e.target.checked)}
+              />
+              确认实际发送了此附件
+            </label>
+          )}
 
           <button
             type="button"
@@ -352,7 +389,7 @@ function ApplicationCard({
           <div className="mt-1 text-xs text-zinc-500">
             {item.appliedAt
               ? `投递时间：${new Date(item.appliedAt).toLocaleDateString('zh-CN')}`
-              : '尚未标记投递日期'}
+              : '尚未发送简历（无投递日期）'}
             {' · '}
             最近更新：{new Date(item.updatedAt).toLocaleString('zh-CN')}
           </div>
@@ -364,12 +401,37 @@ function ApplicationCard({
             onChange={(e) => void onUpdate(item.id, { status: e.target.value }, '已更新投递阶段')}
             className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-800"
           >
-            {STATUS_META.map((s) => (
+            {STATUS_META.filter((s) => s.value !== 'applied' || item.status === 'applied').map((s) => (
               <option key={s.value} value={s.value}>
                 {s.label}
               </option>
             ))}
           </select>
+
+          {!item.finalId && item.availableFinals.length > 0 && item.status !== 'pending' && item.status !== 'closed' && (
+            <select
+              value=""
+              onChange={(e) => {
+                const chosen = e.target.value;
+                if (!chosen) return;
+                const nextStatus =
+                  item.status === 'greeted' || item.status === 'platform_resume' ? 'attachment_sent' : item.status;
+                void onUpdate(
+                  item.id,
+                  { finalId: chosen, confirmAttachmentSent: true, status: nextStatus },
+                  '已确认关联实际发送的附件版本',
+                );
+              }}
+              className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs text-blue-800"
+            >
+              <option value="">确认已发定稿附件…</option>
+              {item.availableFinals.map((f) => (
+                <option key={f.id} value={f.id}>
+                  确认已发定稿 v{f.version}
+                </option>
+              ))}
+            </select>
+          )}
 
           {item.jobLink && (
             <a
@@ -381,12 +443,19 @@ function ApplicationCard({
               打开原岗位
             </a>
           )}
-          {item.latestDraftId && (
+          {item.latestDraftId ? (
             <Link
-              href={`/career/drafts/${item.latestDraftId}`}
+              href={`/career/jobs/${item.latestDraftId}`}
               className="rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs text-zinc-700 hover:bg-zinc-50"
             >
               打开岗位工作台
+            </Link>
+          ) : (
+            <Link
+              href={`/career/new?jobId=${item.jobId}`}
+              className="rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs text-zinc-700 hover:bg-zinc-50"
+            >
+              编辑岗位 / 生成简历
             </Link>
           )}
           {item.finalId && (

@@ -1,6 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const handlers = new Map<string, (...args: unknown[]) => unknown>();
+const mockExistsSync = vi.fn((_path?: unknown) => false);
+const mockMkdirSync = vi.fn((_path?: unknown, _opts?: unknown) => undefined);
+
+vi.mock('node:fs', () => ({
+  existsSync: (path: unknown) => mockExistsSync(path),
+  mkdirSync: (path: unknown, opts?: unknown) => mockMkdirSync(path, opts),
+}));
 
 vi.mock('electron', () => ({
   ipcMain: {
@@ -8,7 +15,10 @@ vi.mock('electron', () => ({
       handlers.set(channel, handler);
     },
   },
-  shell: { openPath: vi.fn().mockResolvedValue('') },
+  shell: {
+    openPath: vi.fn().mockResolvedValue(''),
+    showItemInFolder: vi.fn(),
+  },
 }));
 
 vi.mock('../data-path', () => ({
@@ -110,5 +120,23 @@ describe('registerSettingsIpc', () => {
 
     expect(shell.openPath).toHaveBeenCalledWith(getCanonicalUserDataPath());
     expect(shell.openPath).toHaveBeenCalledWith('/tmp/jade-userdata');
+  });
+
+  it('jade:shell:reveal-export sanitizes filename and calls showItemInFolder when present', async () => {
+    const store = makeFakeStore();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    registerSettingsIpc(store as any);
+
+    const handler = handlers.get('jade:shell:reveal-export');
+    expect(handler).toBeDefined();
+
+    mockExistsSync.mockReturnValueOnce(true);
+    await handler!({}, '../../母简历.pdf');
+    expect(shell.showItemInFolder).toHaveBeenCalledWith(expect.stringMatching(/career-exports[/\\]母简历\.pdf$/));
+    expect(shell.openPath).not.toHaveBeenCalled();
+
+    mockExistsSync.mockReturnValueOnce(false);
+    await handler!({}, 'missing.pdf');
+    expect(shell.openPath).toHaveBeenCalledWith(expect.stringMatching(/career-exports$/));
   });
 });

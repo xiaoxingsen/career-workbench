@@ -52,7 +52,8 @@ export function matchSectionTitle(text: string): string | null {
   return null;
 }
 
-const BULLET_PREFIX = /^\s*(?:[⚫•·▪■●◆◦‣＊*＋+]|[（(]?\d{1,2}[）).、]|[-–—]\s)/;
+const BULLET_PREFIX = /^\s*(?:[⚫•·▪■●◆◦‣▶▸＊*＋+①-⑳]|[（(]?\d{1,2}[）)、]|\d{1,2}\.(?!\d)|[-–—]\s)/;
+const LABELLED_BULLET = /^[^\s：:|｜]{2,14}[：:]\s*\S/;
 const TERMINAL = /[。；;！？!?]$/;
 
 export interface DraftFact {
@@ -176,6 +177,7 @@ function isHeaderLine(line: DocLine, text: string, section: string): boolean {
   if (line.listItem || TERMINAL.test(text) || BULLET_PREFIX.test(line.text)) return false;
   if (parseDateRange(text)) return true;
   if (line.bold || line.headingLevel || (line.cells?.length ?? 0) >= 2) return true;
+  if (LABELLED_BULLET.test(text)) return false;
   const compact = normalize(text);
   if (compact.length <= 36 && !/[，,]/.test(text)) return true;
   // An English title is a heading however long it is.
@@ -237,7 +239,7 @@ export function structureLines(lines: DocLine[], file: string): StructureResult 
     // its value thrown away. A real heading never has a value glued behind a
     // colon, so the label check comes first.
     const labelledTitle = splitLabelled(text);
-    const title = matchSectionTitle(text);
+    const title = !line.listItem && !LABELLED_BULLET.test(text) ? matchSectionTitle(text) : null;
     if (title && !line.cells && labelledTitle.length === 0) {
       section = title;
       group = title;
@@ -340,19 +342,56 @@ export function structureLines(lines: DocLine[], file: string): StructureResult 
   return { facts, warnings };
 }
 
+function stripMarkdownBold(text: string): { clean: string; wholeBold: boolean } {
+  const trimmed = text.trim();
+  const whole = /^\*\*([^*\n]+)\*\*$/.exec(trimmed);
+  if (whole) return { clean: whole[1].trim(), wholeBold: true };
+  return { clean: trimmed.replace(/\*\*([^*\n]+)\*\*/g, '$1'), wholeBold: false };
+}
+
+function joinIndentedText(previous: string, next: string): string {
+  const space = /[A-Za-z0-9)]$/.test(previous) && /^[A-Za-z0-9(]/.test(next) ? ' ' : '';
+  return squash(`${previous}${space}${next}`);
+}
+
+const TEXT_LIST_MARKER = /^\s*(?:[-*+•●▪■·◆◦‣▶▸]\s+|[①-⑳]\s*|[（(]\d{1,2}[）)]\s*|\d{1,2}[)）、]\s*|\d{1,2}\.(?!\d)\s*)(.+)$/;
+
 /** Text pasted by the user, or a Markdown note: `#` marks a section, `##` an experience, `-` a bullet. */
 export function linesFromText(text: string, file: string): DocLine[] {
   const lines: DocLine[] = [];
   text.split(/\r?\n/).forEach((raw, index) => {
     const body = raw.trim();
     if (!body) return;
-    const heading = /^(#{1,3})\s+(.*)$/.exec(body);
+    const heading = /^(#{1,4})\s+(.*)$/.exec(body);
     if (heading) {
-      lines.push({ text: squash(heading[2]), location: `第 ${index + 1} 行`, bold: true, headingLevel: heading[1].length });
+      const { clean } = stripMarkdownBold(heading[2]);
+      lines.push({
+        text: squash(clean),
+        location: `第 ${index + 1} 行`,
+        bold: true,
+        headingLevel: Math.min(heading[1].length, 3),
+      });
       return;
     }
-    const bullet = /^\s*[-*+]\s+(.*)$/.exec(raw);
-    lines.push({ text: squash(bullet ? bullet[1] : body), location: `第 ${index + 1} 行`, listItem: Boolean(bullet) });
+    const bullet = TEXT_LIST_MARKER.exec(raw);
+    if (bullet) {
+      const { clean } = stripMarkdownBold(bullet[1]);
+      if (!clean) return;
+      lines.push({ text: squash(clean), location: `第 ${index + 1} 行`, listItem: true });
+      return;
+    }
+    const { clean, wholeBold } = stripMarkdownBold(body);
+    if (!clean) return;
+    const prev = lines.at(-1);
+    const indented = /^(?:\t| {2,})\S/.test(raw);
+    const prevContinues =
+      prev &&
+      (prev.listItem || (LABELLED_BULLET.test(prev.text) && !TERMINAL.test(prev.text)));
+    if (indented && prevContinues && !wholeBold && !LABELLED_BULLET.test(clean) && !matchSectionTitle(clean) && !parseDateRange(clean)) {
+      prev.text = joinIndentedText(prev.text, clean);
+      return;
+    }
+    lines.push({ text: squash(clean), location: `第 ${index + 1} 行`, ...(wholeBold ? { bold: true } : {}), listItem: false });
   });
   return lines;
 }

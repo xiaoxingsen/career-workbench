@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useTranslations } from 'next-intl';
-import { ArrowLeft, Eye, Loader2 } from 'lucide-react';
+import { ArrowLeft, Eye, FileText, Loader2, Sparkles } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -219,7 +219,54 @@ function buildMockResume(template: string): Resume {
     ],
     createdAt: MOCK_DATE,
     updatedAt: MOCK_DATE,
-  }) as Resume;
+  }) as unknown as Resume;
+}
+
+interface MasterTemplatePreview {
+  hasMaster: boolean;
+  title: string;
+  template: string;
+  themeConfig: Resume['themeConfig'];
+  sections: Array<{
+    type: string;
+    title: string;
+    visible: boolean;
+    content: Record<string, unknown>;
+  }>;
+  factCount: number;
+}
+
+function buildMasterPreviewResume(template: string, preview: MasterTemplatePreview): Resume {
+  return ({
+    id: 'master-preview',
+    userId: 'master-preview',
+    title: preview.title || '母简历',
+    template,
+    themeConfig: preview.themeConfig ?? {
+      primaryColor: '#1a1a1a',
+      accentColor: '#3b82f6',
+      fontFamily: 'Microsoft YaHei',
+      fontSize: 'small',
+      lineSpacing: 1.4,
+      margin: { top: 18, right: 18, bottom: 18, left: 18 },
+      sectionSpacing: 14,
+    },
+    isDefault: false,
+    language: 'zh',
+    sections: preview.sections.map((s, idx) => ({
+      id: `mp-${idx}`,
+      resumeId: 'master-preview',
+      type: s.type,
+      title: s.title,
+      sortOrder: idx,
+      visible: s.visible !== false,
+      content: s.content,
+      createdAt: MOCK_DATE,
+      updatedAt: MOCK_DATE,
+    })),
+    createdAt: MOCK_DATE,
+    updatedAt: MOCK_DATE,
+  }) as unknown as Resume;
 }
 
 export default function TemplatesPage() {
@@ -229,7 +276,24 @@ export default function TemplatesPage() {
   const { fingerprint } = useFingerprint();
   const [previewTemplate, setPreviewTemplate] = useState<string | null>(null);
   const [creatingTemplate, setCreatingTemplate] = useState<string | null>(null);
+  const [masterPreview, setMasterPreview] = useState<MasterTemplatePreview | null>(null);
+  const [useMasterContent, setUseMasterContent] = useState(true);
   const startTour = useTourStore((s) => s.startTour);
+
+  useEffect(() => {
+    const fp = fingerprint || (typeof window !== 'undefined' ? localStorage.getItem('jade_fingerprint') : null);
+    fetch('/api/career/master/preview-resume', {
+      headers: fp ? { 'x-fingerprint': fp } : {},
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: MasterTemplatePreview | null) => {
+        if (data?.hasMaster && data.sections.length > 0) {
+          setMasterPreview(data);
+          setUseMasterContent(true);
+        }
+      })
+      .catch(() => undefined);
+  }, [fingerprint]);
 
   useEffect(() => {
     if (hasCompletedTour('templates')) return;
@@ -241,7 +305,15 @@ export default function TemplatesPage() {
   const handleUseTemplate = async (template: string) => {
     setCreatingTemplate(template);
     try {
-      const resume = await createResume({ template });
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('cw_preferred_template', template);
+      }
+      const applyMaster = Boolean(masterPreview?.hasMaster && useMasterContent);
+      const resume = await createResume({
+        template,
+        language: applyMaster ? 'zh' : undefined,
+        fromMaster: applyMaster,
+      });
       if (resume) {
         router.push(`/editor/${resume.id}`);
       }
@@ -250,27 +322,61 @@ export default function TemplatesPage() {
     }
   };
 
+  const canUseMaster = Boolean(masterPreview?.hasMaster && masterPreview.sections.length > 0);
+  const getPreviewResume = (template: string) =>
+    canUseMaster && useMasterContent && masterPreview
+      ? buildMasterPreviewResume(template, masterPreview)
+      : buildMockResume(template);
+
   return (
     <div>
-      <div className="mb-8">
-        <Link
-          href="/dashboard"
-          className="mb-4 inline-flex items-center gap-1.5 text-sm text-zinc-500 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          {t('common.back')}
-        </Link>
-        <h1 className="text-2xl font-bold text-zinc-900 dark:text-foreground">
-          {t('templates.title')}
-        </h1>
-        <p className="mt-1 text-sm text-zinc-500">
-          {t('templates.subtitle')}
-        </p>
+      <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <Link
+            href="/career/master"
+            className="mb-4 inline-flex items-center gap-1.5 text-sm text-zinc-500 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            返回工作台
+          </Link>
+          <h1 className="text-2xl font-bold text-zinc-900 dark:text-foreground">
+            {t('templates.title')}
+          </h1>
+          <p className="mt-1 text-sm text-zinc-500">
+            {t('templates.subtitle')}
+          </p>
+        </div>
+
+        {canUseMaster && masterPreview ? (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2 text-xs text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
+            <Sparkles className="h-4 w-4 shrink-0 text-emerald-600" />
+            <span>
+              {useMasterContent
+                ? `已载入母简历（共 ${masterPreview.factCount} 条），选择模板后将直接填入你的真实经历`
+                : '当前使用示例模板（新建为空白模板）'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setUseMasterContent((prev) => !prev)}
+              className="rounded-md border border-emerald-300 bg-white px-2.5 py-1 font-medium text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-zinc-900 dark:text-emerald-200"
+            >
+              {useMasterContent ? '改用空白示例' : '切换为母简历内容'}
+            </button>
+          </div>
+        ) : (
+          <Link
+            href="/career/master"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-600 hover:bg-zinc-50"
+          >
+            <FileText className="h-3.5 w-3.5" />
+            先导入母简历即可一键套用模板
+          </Link>
+        )}
       </div>
 
       <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {TEMPLATES.map((template, idx) => {
-          const mockResume = buildMockResume(template);
+          const previewResume = getPreviewResume(template);
           const label = t(templateLabelKeys[template]);
           const isCreating = creatingTemplate === template;
           const isFirst = idx === 0;
@@ -296,7 +402,7 @@ export default function TemplatesPage() {
                     transform: 'translateX(-50%) scale(0.28)',
                   }}
                 >
-                  <ResumePreview resume={mockResume} />
+                  <ResumePreview resume={previewResume} />
                 </div>
               </div>
 
@@ -325,7 +431,7 @@ export default function TemplatesPage() {
                       {t('templates.creating')}
                     </>
                   ) : (
-                    t('templates.useTemplate')
+                    canUseMaster && useMasterContent ? '使用母简历套用' : t('templates.useTemplate')
                   )}
                 </Button>
               </div>
@@ -345,18 +451,25 @@ export default function TemplatesPage() {
           <DialogHeader className="shrink-0 border-b border-zinc-100 px-6 py-4 dark:border-zinc-800">
             <DialogTitle>
               {previewTemplate && t(templateLabelKeys[previewTemplate])}
+              {canUseMaster && useMasterContent ? ' · 母简历真实预览' : ''}
             </DialogTitle>
           </DialogHeader>
           <div className="flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {previewTemplate && (
               <div className="mx-auto w-full max-w-[794px] p-6">
-                <ResumePreview resume={buildMockResume(previewTemplate)} />
+                <ResumePreview resume={getPreviewResume(previewTemplate)} />
               </div>
             )}
           </div>
-          <div className="sticky bottom-0 border-t bg-white p-3 dark:bg-background sm:hidden">
+          <div className="sticky bottom-0 flex items-center justify-end gap-2 border-t bg-white px-6 py-3 dark:bg-background">
             <Button
-              className="w-full cursor-pointer bg-brand hover:bg-brand-hover"
+              variant="outline"
+              onClick={() => setPreviewTemplate(null)}
+            >
+              关闭
+            </Button>
+            <Button
+              className="cursor-pointer bg-brand hover:bg-brand-hover"
               disabled={creatingTemplate === previewTemplate}
               onClick={() => previewTemplate && handleUseTemplate(previewTemplate)}
             >
@@ -366,7 +479,7 @@ export default function TemplatesPage() {
                   {t('templates.creating')}
                 </>
               ) : (
-                t('templates.useTemplate')
+                canUseMaster && useMasterContent ? '使用此模板（带入母简历内容）' : t('templates.useTemplate')
               )}
             </Button>
           </div>

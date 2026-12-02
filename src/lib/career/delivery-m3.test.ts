@@ -162,10 +162,11 @@ describe('M3 Controlled Delivery Queue & Safety Guards', () => {
     expect(okPreflight.allowed).toBe(true);
     expect(okPreflight.task.status).toBe('running');
 
-    // Record sent -> updates queue, discovered job, AND creates synced application record
+    // Record BOSS greeting -> updates queue, sets discovered job to greeted, and creates greeted application WITHOUT false appliedAt or auto-bound finalId
     const outcome = await recordDeliveryOutcome(TEST_USER_ID, bossTask.id, {
       status: 'sent',
       mode: 'auto',
+      deliveryAction: 'greeted',
       resultMessage: '已确认消息气泡发出',
     });
     expect(outcome.task.status).toBe('sent');
@@ -174,12 +175,29 @@ describe('M3 Controlled Delivery Queue & Safety Guards', () => {
 
     const apps = await listApplications(TEST_USER_ID);
     const syncedApp = apps.items.find((a) => a.id === outcome.applicationId);
-    expect(syncedApp?.status).toBe('applied');
+    expect(syncedApp?.status).toBe('greeted');
+    expect(syncedApp?.appliedAt).toBeNull();
+    expect(syncedApp?.finalId).toBeNull();
     expect(syncedApp?.company).toBe('正常企业甲');
     expect(syncedApp?.jobLink).toBe('https://www.zhipin.com/job_detail/m3boss1.html');
 
     const discoveredAfter = await listDiscoveredJobs(TEST_USER_ID);
-    expect(discoveredAfter.items.find((i) => i.id === bossJob.id)?.status).toBe('applied');
+    expect(discoveredAfter.items.find((i) => i.id === bossJob.id)?.status).toBe('greeted');
+
+    // Confirming platform_resume updates application to platform_resume with appliedAt but still no finalId
+    const resumeOutcome = await recordDeliveryOutcome(TEST_USER_ID, bossTask.id, {
+      status: 'sent',
+      mode: 'semi_auto',
+      deliveryAction: 'platform_resume',
+      resultMessage: '确认已发平台简历',
+    });
+    const appsAfterResume = await listApplications(TEST_USER_ID);
+    const updatedApp = appsAfterResume.items.find((a) => a.id === resumeOutcome.applicationId);
+    expect(updatedApp?.status).toBe('platform_resume');
+    expect(updatedApp?.appliedAt).not.toBeNull();
+    expect(updatedApp?.finalId).toBeNull();
+    const discoveredAfterResume = await listDiscoveredJobs(TEST_USER_ID);
+    expect(discoveredAfterResume.items.find((i) => i.id === bossJob.id)?.status).toBe('applied');
 
     // 30-day dedup prevents re-queuing the sent job without forceRequeue
     const dedupRes = await enqueueDeliveryTasks(TEST_USER_ID, {
@@ -240,6 +258,8 @@ describe('M3 Controlled Delivery Queue & Safety Guards', () => {
       greetingPolicy: 'app_preset',
     });
     expect(liepinAuto).toContain('聊一聊');
+    expect(liepinAuto).toContain("deliveryAction: 'greeted'");
+    expect(liepinAuto).toContain("deliveryAction: 'platform_resume'");
 
     const genericSemi = buildDeliveryScript({
       platform: 'yupao',

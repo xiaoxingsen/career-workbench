@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { resolveUser, getUserIdFromRequest } from '@/lib/auth/helpers';
 import type { ImportInput } from './service';
 import { TransferError } from './transfer';
+import type { Fact } from './types';
 
 /** The one local user in desktop mode, resolved the same way every other route does. */
 export async function requireUser(request: NextRequest): Promise<string | null> {
@@ -75,6 +76,14 @@ export async function readImport(request: NextRequest): Promise<ImportInput> {
     provisionalLatest: body.provisionalLatest === true,
     ...contextOf(body.context, body.contextSections),
   };
+  if (Array.isArray(body.facts)) {
+    return {
+      name: String(body.name ?? '预览导入'),
+      facts: body.facts as Fact[],
+      ...(typeof body.modifiedAt === 'string' && body.modifiedAt ? { modifiedAt: body.modifiedAt } : {}),
+      ...common,
+    };
+  }
   if (typeof body.text === 'string') return { name: String(body.name ?? '手工粘贴'), text: body.text, ...common };
   if (body.json) return { name: String(body.name ?? '结构化简历'), json: body.json, ...common };
   throw new Error('没有收到可导入的内容');

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { extractAIConfig, getModel } from '@/lib/ai/provider';
+import { extractAIConfig, getModel, isLocalBaseURL } from '@/lib/ai/provider';
 import { failure, requireUser, unauthorized } from '@/lib/career/http';
 import * as service from '@/lib/career/service';
 
@@ -13,11 +13,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       mode?: 'batch' | 'single' | 'skill_fusion';
       factId?: string;
       style?: 'clear' | 'quantify' | 'star' | 'jd';
+      deepReview?: boolean;
       skillName?: string;
       learnedText?: string;
     };
     const config = extractAIConfig(request);
-    const model = config.apiKey ? getModel(config) : undefined;
+    const model = config.apiKey || isLocalBaseURL(config.baseURL) ? getModel(config) : undefined;
     const result = await service.generateDraftProposals(
       userId,
       id,
@@ -25,6 +26,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         mode: body.mode ?? 'batch',
         factId: body.factId,
         style: body.style,
+        deepReview: body.deepReview === true,
         skillName: body.skillName,
         learnedText: body.learnedText,
       },

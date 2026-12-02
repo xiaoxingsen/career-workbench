@@ -55,3 +55,8 @@ release-next/
 # 交付物（导出的简历稿等）：留在项目内便于查看，但二进制不入库
 交付/
 .tmp/
+
+# Local exported resumes & scratch notes (never commit to git)
+简历导出/
+docs/task-reports/
+待优化功能.txt

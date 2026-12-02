@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { AlertTriangle, Check, MessageSquareText, Pencil, X } from 'lucide-react';
+import { AlertTriangle, Check, MessageSquareText, Pencil, ShieldAlert, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import type { RewriteProposal } from '@/lib/career/types';
@@ -87,6 +87,23 @@ export function ProposalCard({ proposal, busy, onDecide, onPracticeSentence }: P
       </div>
 
       <p className="mt-1.5 text-zinc-500">理由：{proposal.reason}</p>
+
+      {proposal.reviewerCritique && (
+        <div className="mt-1.5 flex items-start gap-1.5 rounded border border-amber-200/80 bg-amber-50/70 px-2 py-1 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+          <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <div>
+            <span className="font-semibold">招聘官审稿：</span>
+            <span>{proposal.reviewerCritique}</span>
+          </div>
+        </div>
+      )}
+
+      {proposal.interviewQuestion && (
+        <div className="mt-1.5 rounded bg-sky-50/70 px-2 py-1 text-sky-900 dark:bg-sky-950/30 dark:text-sky-200">
+          <span className="font-semibold">面试可能追问：</span>
+          <span>{proposal.interviewQuestion}</span>
+        </div>
+      )}
 
       {editing ? (
         <div className="mt-2 space-y-2">

@@ -32,6 +32,7 @@ const jade = {
   patchSettings: (patch: unknown) => ipcRenderer.invoke('jade:settings:patch', patch),
   openDataDir: () => ipcRenderer.invoke('jade:shell:open-data-dir'),
   openExportsDir: () => ipcRenderer.invoke('jade:shell:open-exports-dir'),
+  revealExport: (fileName?: string): Promise<boolean> => ipcRenderer.invoke('jade:shell:reveal-export', fileName),
   retryStartup: () => ipcRenderer.send('jade:startup:retry'),
 
   getUpdateStatus: (): Promise<UpdateStatus> => ipcRenderer.invoke('jade:update:status'),

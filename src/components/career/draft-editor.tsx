@@ -101,6 +101,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   // Middle column state
   const [expandedReq, setExpandedReq] = useState<string | null>(null);
   const [showAllProposals, setShowAllProposals] = useState(false);
+  const [deepReviewSingle, setDeepReviewSingle] = useState(false);
 
   // Right column state
   const [selectiveOpen, setSelectiveOpen] = useState(false);
@@ -276,7 +277,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     try {
       const res = await post<{ draft: DraftView; note: string }>(
         `/api/career/drafts/${draftId}/proposals`,
-        { mode, factId, style },
+        { mode, factId, style, ...(mode === 'single' && deepReviewSingle ? { deepReview: true } : {}) },
         modelHeaders(),
       );
       if (res.draft) setDraft(res.draft);
@@ -544,8 +545,22 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                                       AI改写
                                     </Button>
                                   </DropdownMenuTrigger>
-                                  <DropdownMenuContent align="start" className="w-52">
+                                  <DropdownMenuContent align="start" className="w-56">
                                     <DropdownMenuLabel className="text-[11px]">生成改写提案卡（先审后用）</DropdownMenuLabel>
+                                    <div
+                                      className="flex cursor-pointer items-center gap-1.5 border-b border-zinc-100 px-2 py-1.5 text-[11px] text-amber-800 dark:border-zinc-800 dark:text-amber-300"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setDeepReviewSingle((v) => !v);
+                                      }}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={deepReviewSingle}
+                                        onChange={(e) => setDeepReviewSingle(e.target.checked)}
+                                      />
+                                      <span>开启招聘官双轮审稿</span>
+                                    </div>
                                     {REWRITE_STYLES.map((item) => (
                                       <DropdownMenuItem
                                         key={item.style}

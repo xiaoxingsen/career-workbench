@@ -34,6 +34,7 @@ export const careerJobs = sqliteTable('career_jobs', {
   jd: text('jd').notNull(),
   link: text('link').notNull().default(''),
   requirements: text('requirements', { mode: 'json' }).notNull().default([]),
+  jdRevisions: text('jd_revisions', { mode: 'json' }).notNull().default([]),
   research: text('research', { mode: 'json' }).notNull().default({}),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
@@ -91,7 +92,19 @@ export const careerApplications = sqliteTable('career_applications', {
   jobId: text('job_id').notNull().references(() => careerJobs.id, { onDelete: 'cascade' }),
   finalId: text('final_id').references(() => careerFinals.id, { onDelete: 'set null' }),
   status: text('status', {
-    enum: ['pending', 'applied', 'screening', 'interview_1', 'interview_2', 'hr', 'offer', 'closed'],
+    enum: [
+      'pending',
+      'greeted',
+      'platform_resume',
+      'attachment_sent',
+      'applied',
+      'screening',
+      'interview_1',
+      'interview_2',
+      'hr',
+      'offer',
+      'closed',
+    ],
   }).notNull().default('pending'),
   appliedAt: integer('applied_at', { mode: 'timestamp' }),
   notes: text('notes').notNull().default(''),
@@ -138,9 +151,11 @@ export const careerDiscoveredJobs = sqliteTable('career_discovered_jobs', {
   }).notNull().default('unknown'),
   missingSkills: text('missing_skills', { mode: 'json' }).notNull().default([]),
   highlights: text('highlights', { mode: 'json' }).notNull().default([]),
+  matchBreakdown: text('match_breakdown', { mode: 'json' }).notNull().default([]),
+  scoredMasterRevision: integer('scored_master_revision').notNull().default(0),
   greetingDraft: text('greeting_draft').notNull().default(''),
   status: text('status', {
-    enum: ['new', 'shortlisted', 'imported', 'applied', 'ignored'],
+    enum: ['new', 'shortlisted', 'imported', 'greeted', 'applied', 'ignored'],
   }).notNull().default('new'),
   filterReasons: text('filter_reasons', { mode: 'json' }).notNull().default([]),
   linkedJobId: text('linked_job_id').references(() => careerJobs.id, { onDelete: 'set null' }),
@@ -196,6 +211,54 @@ export const careerDeliveryQueue = sqliteTable('career_delivery_queue', {
   faultCode: text('fault_code').notNull().default(''),
   attempts: integer('attempts').notNull().default(0),
   sentAt: integer('sent_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const careerTargetDirections = sqliteTable('career_target_directions', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  userId: text('user_id').notNull().references(() => users.id),
+  key: text('key').notNull(),
+  name: text('name').notNull(),
+  builtin: integer('builtin', { mode: 'boolean' }).notNull().default(false),
+  enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+  confirmed: integer('confirmed', { mode: 'boolean' }).notNull().default(false),
+  focusKeywords: text('focus_keywords', { mode: 'json' }).notNull().default([]),
+  prioritySkills: text('priority_skills', { mode: 'json' }).notNull().default([]),
+  pitchHint: text('pitch_hint').notNull().default(''),
+  sortOrder: integer('sort_order').notNull().default(0),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const careerReferenceMaterials = sqliteTable('career_reference_materials', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  userId: text('user_id').notNull().references(() => users.id),
+  externalId: text('external_id').notNull().default(''),
+  sourceGroup: text('source_group').notNull().default(''),
+  category: text('category').notNull().default(''),
+  title: text('title').notNull(),
+  summary: text('summary').notNull().default(''),
+  org: text('org').notNull().default(''),
+  materialDate: text('material_date').notNull().default(''),
+  pmTracks: text('pm_tracks', { mode: 'json' }).notNull().default([]),
+  domains: text('domains', { mode: 'json' }).notNull().default([]),
+  valueScore: integer('value_score').notNull().default(50),
+  relPath: text('rel_path').notNull().default(''),
+  contentSnippet: text('content_snippet').notNull().default(''),
+  status: text('status', {
+    enum: ['pool', 'shortlisted', 'learning', 'internalized', 'archived'],
+  })
+    .notNull()
+    .default('pool'),
+  learningNotes: text('learning_notes').notNull().default(''),
+  positioning: text('positioning', {
+    enum: ['unassigned', 'portfolio_case', 'domain_study', 'verified_work'],
+  })
+    .notNull()
+    .default('unassigned'),
+  linkedSkillId: text('linked_skill_id').references(() => careerSkillsGrowth.id, { onDelete: 'set null' }),
+  linkedFactId: text('linked_fact_id').notNull().default(''),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });

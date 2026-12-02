@@ -25,6 +25,9 @@ import {
   type DiscoveryPlatformConfig,
   type DiscoverySettingsView,
   type DiscoveryStats,
+  type MatchBreakdownItem,
+  type MatchEvidenceRef,
+  type MatchSignal,
   type RawDiscoveredJob,
 } from './discovery-types';
 import { extractNamedSkills } from './growth';
@@ -325,6 +328,198 @@ export function evaluateDiscoveryFilters(
   return reasons;
 }
 
+const CN_DIGIT: Record<string, number> = {
+  零: 0,
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+  十: 10,
+};
+
+function parseNumberToken(raw: string): number {
+  const trimmed = raw.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (trimmed in CN_DIGIT) return CN_DIGIT[trimmed];
+  if (trimmed.startsWith('十') && trimmed.length === 2 && trimmed[1] in CN_DIGIT) {
+    return 10 + CN_DIGIT[trimmed[1]];
+  }
+  if (trimmed.endsWith('十') && trimmed.length === 2 && trimmed[0] in CN_DIGIT) {
+    return CN_DIGIT[trimmed[0]] * 10;
+  }
+  if (trimmed.length === 3 && trimmed[1] === '十' && trimmed[0] in CN_DIGIT && trimmed[2] in CN_DIGIT) {
+    return CN_DIGIT[trimmed[0]] * 10 + CN_DIGIT[trimmed[2]];
+  }
+  return 0;
+}
+
+function parseYm(token: string): { year: number; month: number } | null {
+  const m = /^(\d{4})[./-](\d{1,2})/.exec(token.trim());
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  if (!Number.isFinite(year) || month < 1 || month > 12) return null;
+  return { year, month };
+}
+
+function durationYearsOfHeader(fact: Fact, now: Date = new Date()): number {
+  const entry = fact.entry;
+  if (!entry || !entry.start) return 0;
+  const start = parseYm(entry.start);
+  if (!start) return 0;
+  const end = entry.current || /至今|present/i.test(entry.end)
+    ? { year: now.getFullYear(), month: now.getMonth() + 1 }
+    : parseYm(entry.end);
+  if (!end) return 0;
+  const months = (end.year - start.year) * 12 + (end.month - start.month + 1);
+  return months > 0 ? months / 12 : 0;
+}
+
+interface ExtractedThreshold {
+  kind: 'years' | 'degree' | 'scale';
+  label: string;
+  yearsRequired?: number;
+  degreeRank?: number;
+  rawText: string;
+}
+
+const DEGREE_RANK: Record<string, number> = {
+  大专: 1,
+  专科: 1,
+  本科: 2,
+  硕士: 3,
+  研究生: 3,
+  博士: 4,
+};
+
+function extractThresholds(text: string): ExtractedThreshold[] {
+  const out: ExtractedThreshold[] = [];
+  const seen = new Set<string>();
+
+  const yearRe = /([0-9]+|[一二两三四五六七八九十]{1,3})\s*(?:[-~至到]\s*(?:[0-9]+|[一二两三四五六七八九十]{1,3})\s*)?年(?:以上|及以上)?(?:\s*[A-Za-z0-9+#._-\u4e00-\u9fff]{0,12}?)(?:工作)?经验|([0-9]+|[一二两三四五六七八九十]{1,3})\s*年以上/g;
+  let m: RegExpExecArray | null;
+  while ((m = yearRe.exec(text)) !== null) {
+    const token = (m[1] ?? m[2] ?? '').trim();
+    const years = parseNumberToken(token);
+    if (years > 0) {
+      const label = `${token}年经验`;
+      if (!seen.has(label)) {
+        seen.add(label);
+        out.push({ kind: 'years', label, yearsRequired: years, rawText: m[0] });
+      }
+    }
+  }
+
+  if (/博士/.test(text)) {
+    out.push({ kind: 'degree', label: '博士学历', degreeRank: 4, rawText: '博士' });
+  } else if (/硕士|研究生/.test(text)) {
+    out.push({ kind: 'degree', label: '硕士学历', degreeRank: 3, rawText: '硕士' });
+  } else if (/统招?本科|本科学历/.test(text)) {
+    out.push({ kind: 'degree', label: '本科学历', degreeRank: 2, rawText: '本科' });
+  }
+
+  const teamRe = /(?:带领|管理|带队)\s*([0-9]+|[一二两三四五六七八九十]{1,3})\s*人以上/;
+  const tm = teamRe.exec(text);
+  if (tm) {
+    const label = `${tm[1]}人以上管理规模`;
+    if (!seen.has(label)) {
+      seen.add(label);
+      out.push({ kind: 'scale', label, rawText: tm[0] });
+    }
+  }
+
+  return out;
+}
+
+function toEvidenceRef(f: Fact): MatchEvidenceRef {
+  return {
+    factId: f.id,
+    section: f.section,
+    group: f.group,
+    text: f.text,
+  };
+}
+
+function highestDegreeInFacts(facts: Fact[]): number {
+  let maxRank = 0;
+  for (const f of facts) {
+    if (f.section !== '教育背景' && !/学历|本科|硕士|研究生|博士/.test(f.text)) continue;
+    for (const [k, rank] of Object.entries(DEGREE_RANK)) {
+      if (f.text.includes(k) && rank > maxRank) maxRank = rank;
+    }
+  }
+  return maxRank;
+}
+
+function verifyThreshold(
+  t: ExtractedThreshold,
+  matchedFacts: Fact[],
+  allEligible: Fact[],
+): { verified: boolean; evidenceFacts: MatchEvidenceRef[] } {
+  if (t.kind === 'years' && t.yearsRequired) {
+    const reqYears = t.yearsRequired;
+    // Check explicit mention of >= reqYears in matched facts
+    for (const f of matchedFacts) {
+      const explicitRe = /([0-9]+|[一二两三四五六七八九十]{1,3})\s*年(?:以上|.*?(?:经验|开发|使用|实施|管理))?/g;
+      let em: RegExpExecArray | null;
+      while ((em = explicitRe.exec(f.text)) !== null) {
+        const val = parseNumberToken(em[1]);
+        if (val >= reqYears) {
+          return { verified: true, evidenceFacts: [toEvidenceRef(f)] };
+        }
+      }
+    }
+    // Check dated headers: if requirement named specific skills/concepts, sum only durations of matched groups;
+    // otherwise (generic work experience requirement), sum all dated work experience headers.
+    const headers = allEligible.filter((f) => f.kind === 'header' && (f.section === '工作经历' || f.section === '实习经历'));
+    const headerByGroup = new Map<string, { fact: Fact; years: number }>();
+    for (const h of headers) {
+      const yrs = durationYearsOfHeader(h);
+      if (yrs > 0 && !headerByGroup.has(h.group)) {
+        headerByGroup.set(h.group, { fact: h, years: yrs });
+      }
+    }
+    const candidateGroups = new Set(matchedFacts.map((f) => f.group));
+    let totalYears = 0;
+    const refs: MatchEvidenceRef[] = [];
+    for (const [grp, info] of headerByGroup) {
+      if (matchedFacts.length > 0 && !candidateGroups.has(grp)) continue;
+      if (matchedFacts.length === 0 && info.fact.section !== '工作经历') continue;
+      totalYears += info.years;
+      refs.push(toEvidenceRef(info.fact));
+    }
+    if (totalYears >= reqYears - 0.1) {
+      return { verified: true, evidenceFacts: refs };
+    }
+    return { verified: false, evidenceFacts: [] };
+  }
+
+  if (t.kind === 'degree' && t.degreeRank) {
+    const rank = highestDegreeInFacts(allEligible);
+    if (rank >= t.degreeRank) {
+      const eduFacts = allEligible.filter((f) => f.section === '教育背景').slice(0, 2);
+      return { verified: true, evidenceFacts: eduFacts.map(toEvidenceRef) };
+    }
+    return { verified: false, evidenceFacts: [] };
+  }
+
+  // Scale threshold verification
+  const numNeed = parseNumberToken(/([0-9]+|[一二两三四五六七八九十]{1,3})/.exec(t.label)?.[1] ?? '');
+  for (const f of matchedFacts) {
+    const pm = /([0-9]+|[一二两三四五六七八九十]{1,3})\s*(?:人|名)/.exec(f.text);
+    if (pm && parseNumberToken(pm[1]) >= numNeed) {
+      return { verified: true, evidenceFacts: [toEvidenceRef(f)] };
+    }
+  }
+  return { verified: false, evidenceFacts: [] };
+}
+
 export function scoreDiscoveredJob(
   jd: string,
   requirements: Requirement[],
@@ -334,76 +529,214 @@ export function scoreDiscoveredJob(
   fitLevel: DiscoveryFitLevel;
   missingSkills: string[];
   highlights: string[];
+  matchBreakdown: MatchBreakdownItem[];
 } {
-  const usable = eligibleFacts(masterFacts).filter((f) => f.kind === 'bullet' || f.section === '专业技能');
+  const eligible = eligibleFacts(masterFacts);
+  const usable = eligible.filter((f) => f.kind === 'bullet' || f.section === '专业技能');
   if (usable.length === 0 || (!jd.trim() && requirements.length === 0)) {
     return {
       matchScore: 0,
       fitLevel: 'unknown',
       missingSkills: [],
       highlights: [],
+      matchBreakdown: [],
     };
   }
 
-  const masterCorpus = normalize(usable.map((f) => f.text).join(' '));
+  const factCorpusMap = new Map<string, string>();
+  const factConceptsMap = new Map<string, Set<string>>();
   const masterConcepts = new Set<string>();
   for (const f of usable) {
-    for (const c of conceptsOf(f.text)) masterConcepts.add(c);
+    factCorpusMap.set(f.id, normalize(`${f.group} ${f.text} ${f.tags.join(' ')}`));
+    const cs = conceptsOf(`${f.group} ${f.text}`);
+    factConceptsMap.set(f.id, cs);
+    for (const c of cs) masterConcepts.add(c);
   }
+  const masterCorpus = normalize(usable.map((f) => f.text).join(' '));
 
   if (requirements.length === 0) {
     const jdConcepts = conceptsOf(jd);
     const jdSkills = extractNamedSkills(jd);
     const missing = jdSkills.filter((s) => !masterCorpus.includes(normalize(s))).slice(0, 6);
+    const thresholds = extractThresholds(jd);
+    const hasUnverified = thresholds.some((t) => !verifyThreshold(t, usable, eligible).verified);
     if (jdConcepts.size === 0 && jdSkills.length === 0) {
-      return { matchScore: 50, fitLevel: 'match', missingSkills: missing, highlights: [] };
+      const baseScore = hasUnverified ? 45 : 50;
+      return { matchScore: baseScore, fitLevel: hasUnverified ? 'cautious' : 'match', missingSkills: missing, highlights: [], matchBreakdown: [] };
     }
     const conceptHit = [...jdConcepts].filter((c) => masterConcepts.has(c)).length;
     const skillHit = jdSkills.length - missing.length;
     const total = Math.max(1, jdConcepts.size + jdSkills.length);
-    const score = Math.min(100, Math.round(((conceptHit + skillHit) / total) * 100));
+    let score = Math.min(100, Math.round(((conceptHit + skillHit) / total) * 100));
+    if (hasUnverified || missing.length > 0) {
+      score = Math.min(score, 74);
+    }
     const fitLevel: DiscoveryFitLevel =
-      score >= 75 ? 'strong' : score >= 55 ? 'match' : score >= 35 ? 'cautious' : 'unfit';
-    return { matchScore: score, fitLevel, missingSkills: missing, highlights: [] };
+      score >= 75 && !hasUnverified && missing.length === 0
+        ? 'strong'
+        : score >= 55
+          ? 'match'
+          : score >= 35
+            ? 'cautious'
+            : 'unfit';
+    return { matchScore: score, fitLevel, missingSkills: missing, highlights: [], matchBreakdown: [] };
   }
 
   let totalWeight = 0;
   let earnedWeight = 0;
+  let hasMandatoryGapOrUnverified = false;
+  let hasAnyUnverified = false;
   const missingSet = new Map<string, string>();
   const highlights: string[] = [];
+  const matchBreakdown: MatchBreakdownItem[] = [];
 
   for (const req of requirements) {
     const weight = req.kind === '硬性要求' ? 2 : req.kind === '职责' ? 1.2 : 0.8;
     totalWeight += weight;
 
     const reqTools = extractNamedSkills(req.text);
-    const missingTools = reqTools.filter((t) => !masterCorpus.includes(normalize(t)));
-    const matchedConcepts = req.concepts.filter((c) => masterConcepts.has(c));
+    const matchedToolFacts = new Map<string, Fact[]>();
+    const missingTools: string[] = [];
+    for (const tool of reqTools) {
+      const normTool = normalize(tool);
+      const hits = usable.filter((f) => (factCorpusMap.get(f.id) ?? '').includes(normTool));
+      if (hits.length > 0) {
+        matchedToolFacts.set(tool, hits);
+      } else {
+        missingTools.push(tool);
+      }
+    }
+
+    const reqConcepts = req.concepts ?? [];
+    const matchedConcepts = reqConcepts.filter((c) => masterConcepts.has(c));
+    const matchedConceptFacts = new Map<string, Fact[]>();
+    for (const c of matchedConcepts) {
+      const hits = usable.filter((f) => factConceptsMap.get(f.id)?.has(c));
+      if (hits.length > 0) matchedConceptFacts.set(c, hits);
+    }
+
+    // Union of all facts backing skills or concepts for this requirement
+    const allMatchedFactMap = new Map<string, Fact>();
+    for (const hits of matchedToolFacts.values()) {
+      for (const f of hits) allMatchedFactMap.set(f.id, f);
+    }
+    for (const hits of matchedConceptFacts.values()) {
+      for (const f of hits) allMatchedFactMap.set(f.id, f);
+    }
+    const matchedFacts = Array.from(allMatchedFactMap.values());
+
+    // Build granular signals for tools, concepts, and thresholds
+    const signals: MatchSignal[] = [];
+    for (const tool of reqTools) {
+      const hits = matchedToolFacts.get(tool);
+      if (hits && hits.length > 0) {
+        signals.push({
+          label: `${tool} 有证据`,
+          status: 'evidenced',
+          evidenceFacts: hits.slice(0, 4).map(toEvidenceRef),
+        });
+      } else {
+        signals.push({
+          label: `${tool} 缺证据`,
+          status: 'missing',
+          evidenceFacts: [],
+        });
+      }
+    }
+
+    if (reqTools.length === 0) {
+      for (const c of reqConcepts.slice(0, 3)) {
+        const hits = matchedConceptFacts.get(c);
+        if (hits && hits.length > 0) {
+          signals.push({
+            label: `${c} 有证据`,
+            status: 'evidenced',
+            evidenceFacts: hits.slice(0, 3).map(toEvidenceRef),
+          });
+        } else {
+          signals.push({
+            label: `${c} 缺证据`,
+            status: 'missing',
+            evidenceFacts: [],
+          });
+        }
+      }
+    }
+
+    const thresholds = extractThresholds(req.text);
+    const unverifiedLabels: string[] = [];
+    for (const t of thresholds) {
+      const check = verifyThreshold(t, matchedFacts, eligible);
+      if (check.verified) {
+        signals.push({
+          label: `${t.label}已核实`,
+          status: 'evidenced',
+          evidenceFacts: check.evidenceFacts.slice(0, 3),
+        });
+      } else {
+        const label = `${t.label}待核实`;
+        unverifiedLabels.push(label);
+        signals.push({
+          label,
+          status: 'unverified',
+          evidenceFacts: [],
+        });
+      }
+    }
 
     let ratio = 0;
-    if (reqTools.length > 0 && req.concepts.length > 0) {
+    if (reqTools.length > 0 && reqConcepts.length > 0) {
       const toolRatio = (reqTools.length - missingTools.length) / reqTools.length;
-      const conceptRatio = matchedConcepts.length / req.concepts.length;
+      const conceptRatio = matchedConcepts.length / reqConcepts.length;
       ratio = toolRatio * 0.6 + conceptRatio * 0.4;
     } else if (reqTools.length > 0) {
       ratio = (reqTools.length - missingTools.length) / reqTools.length;
-    } else if (req.concepts.length > 0) {
-      ratio = matchedConcepts.length / req.concepts.length;
+    } else if (reqConcepts.length > 0) {
+      ratio = matchedConcepts.length / reqConcepts.length;
     } else {
-      ratio = 0.5;
+      ratio = thresholds.length > 0 && unverifiedLabels.length === 0 ? 0.8 : 0.4;
+    }
+
+    const hasReqUnverified = unverifiedLabels.length > 0;
+    if (hasReqUnverified) {
+      hasAnyUnverified = true;
+      // Never treat a threshold-unverified requirement as 100% satisfied
+      ratio = Math.min(ratio, 0.55);
+    }
+    if (req.kind === '硬性要求' && (hasReqUnverified || missingTools.length > 0 || ratio < 0.6)) {
+      hasMandatoryGapOrUnverified = true;
     }
 
     earnedWeight += weight * ratio;
 
-    if (ratio >= 0.6 && highlights.length < 4) {
+    const evidenceRefs = matchedFacts.slice(0, 4).map(toEvidenceRef);
+    const itemStatus: MatchBreakdownItem['status'] =
+      ratio >= 0.6 && !hasReqUnverified && missingTools.length === 0
+        ? 'evidenced'
+        : matchedFacts.length > 0 || ratio > 0
+          ? 'partial_unverified'
+          : 'gap';
+
+    matchBreakdown.push({
+      requirementId: req.id,
+      kind: req.kind,
+      text: req.text,
+      status: itemStatus,
+      signals,
+      evidenceFacts: evidenceRefs,
+    });
+
+    // Only list full sentence as highlight when not blocked by unverified thresholds or missing named tools
+    if (itemStatus === 'evidenced' && highlights.length < 4) {
       highlights.push(req.text.slice(0, 80));
     }
+
     for (const tool of missingTools) {
       const key = normalize(tool);
       if (key && !missingSet.has(key)) missingSet.set(key, tool);
     }
     if (reqTools.length === 0 && ratio < 0.4) {
-      for (const c of req.concepts) {
+      for (const c of reqConcepts) {
         if (!masterConcepts.has(c)) {
           const key = normalize(c);
           if (key && !missingSet.has(key)) missingSet.set(key, c);
@@ -412,15 +745,25 @@ export function scoreDiscoveredJob(
     }
   }
 
-  const matchScore = Math.min(100, Math.max(0, Math.round((earnedWeight / Math.max(1, totalWeight)) * 100)));
+  let matchScore = Math.min(100, Math.max(0, Math.round((earnedWeight / Math.max(1, totalWeight)) * 100)));
+  if (hasMandatoryGapOrUnverified || hasAnyUnverified) {
+    matchScore = Math.min(matchScore, 74);
+  }
   const fitLevel: DiscoveryFitLevel =
-    matchScore >= 75 ? 'strong' : matchScore >= 55 ? 'match' : matchScore >= 35 ? 'cautious' : 'unfit';
+    matchScore >= 75 && !hasMandatoryGapOrUnverified && !hasAnyUnverified
+      ? 'strong'
+      : matchScore >= 55
+        ? 'match'
+        : matchScore >= 35
+          ? 'cautious'
+          : 'unfit';
 
   return {
     matchScore,
     fitLevel,
     missingSkills: Array.from(missingSet.values()).slice(0, 8),
     highlights,
+    matchBreakdown,
   };
 }
 
@@ -927,7 +1270,7 @@ export async function listDiscoveredJobs(
   },
 ): Promise<DiscoveryListResponse> {
   await dbReady;
-  const [rows, settings, drafts, finals] = await Promise.all([
+  const [rows, settings, drafts, finals, latestMasterRows] = await Promise.all([
     db
       .select()
       .from(careerDiscoveredJobs)
@@ -944,8 +1287,15 @@ export async function listDiscoveredJobs(
       .from(careerFinals)
       .where(eq(careerFinals.userId, userId))
       .orderBy(desc(careerFinals.version)),
+    db
+      .select({ revision: careerMasterRevisions.revision })
+      .from(careerMasterRevisions)
+      .where(eq(careerMasterRevisions.userId, userId))
+      .orderBy(desc(careerMasterRevisions.revision))
+      .limit(1),
   ]);
 
+  const masterRevision = Number(latestMasterRows[0]?.revision ?? 0);
   const latestDraftByJob = new Map<string, string>();
   for (const d of drafts as Array<{ id: string; jobId: string }>) {
     if (!latestDraftByJob.has(d.jobId)) latestDraftByJob.set(d.jobId, d.id);
@@ -964,12 +1314,25 @@ export async function listDiscoveredJobs(
     byPlatform: {},
   };
 
+  let staleCount = 0;
   const allViews: DiscoveredJobView[] = (rows as Array<Record<string, unknown>>).map((row) => {
     const platform = String(row.platform ?? 'boss');
     const filterReasons = Array.isArray(row.filterReasons) ? (row.filterReasons as string[]) : [];
     const status = (row.status as DiscoveryJobStatus) ?? 'new';
     const matchScore = Number(row.matchScore ?? 0);
     const linkedJobId = typeof row.linkedJobId === 'string' && row.linkedJobId ? row.linkedJobId : null;
+    const matchBreakdown = Array.isArray(row.matchBreakdown) ? (row.matchBreakdown as MatchBreakdownItem[]) : [];
+    const scoredMasterRevision = Number(row.scoredMasterRevision ?? 0);
+    if (masterRevision > 0 && scoredMasterRevision !== masterRevision) {
+      staleCount += 1;
+    }
+    const unverifiedThresholds = Array.from(
+      new Set(
+        matchBreakdown.flatMap((item) =>
+          (item.signals ?? []).filter((s) => s.status === 'unverified').map((s) => s.label),
+        ),
+      ),
+    );
 
     stats.total += 1;
     stats.byPlatform[platform] = (stats.byPlatform[platform] ?? 0) + 1;
@@ -1000,6 +1363,9 @@ export async function listDiscoveredJobs(
       fitLevel: (row.fitLevel as DiscoveryFitLevel) ?? 'unknown',
       missingSkills: Array.isArray(row.missingSkills) ? (row.missingSkills as string[]) : [],
       highlights: Array.isArray(row.highlights) ? (row.highlights as string[]) : [],
+      matchBreakdown,
+      unverifiedThresholds,
+      scoredMasterRevision,
       greetingDraft: String(row.greetingDraft ?? ''),
       status,
       filterReasons,
@@ -1026,7 +1392,7 @@ export async function listDiscoveredJobs(
     return true;
   });
 
-  return { items: filtered, stats, settings };
+  return { items: filtered, stats, settings, masterRevision, staleCount };
 }
 
 export interface ImportDiscoveredInput {
@@ -1081,6 +1447,7 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
     .orderBy(desc(careerMasterRevisions.revision))
     .limit(1);
   const masterFacts = (latestMaster?.facts as Fact[] | undefined) ?? [];
+  const masterRevision = Number(latestMaster?.revision ?? 0);
 
   const existingRows = await db
     .select()
@@ -1125,7 +1492,7 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
       if (prev) {
         const id = String(prev.id);
         const preservedStatus =
-          prev.status === 'applied' || prev.status === 'shortlisted' || prev.status === 'imported'
+          prev.status === 'applied' || prev.status === 'shortlisted' || prev.status === 'imported' || prev.status === 'greeted'
             ? (prev.status as DiscoveryJobStatus)
             : raw.status ?? (prev.status as DiscoveryJobStatus) ?? 'new';
         tx.update(careerDiscoveredJobs)
@@ -1147,6 +1514,8 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
             fitLevel: score.fitLevel,
             missingSkills: score.missingSkills,
             highlights: score.highlights,
+            matchBreakdown: score.matchBreakdown,
+            scoredMasterRevision: masterRevision,
             status: preservedStatus,
             filterReasons,
             sourceMeta: raw.sourceMeta ?? prev.sourceMeta ?? {},
@@ -1180,6 +1549,8 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
           fitLevel: score.fitLevel,
           missingSkills: score.missingSkills,
           highlights: score.highlights,
+          matchBreakdown: score.matchBreakdown,
+          scoredMasterRevision: masterRevision,
           greetingDraft: '',
           status: raw.status ?? 'new',
           filterReasons,
@@ -1215,6 +1586,7 @@ export async function updateDiscoveredJob(
     greetingDraft: string;
     jd: string;
     url: string;
+    requirements: Requirement[];
   }>,
 ): Promise<DiscoveredJobView> {
   await dbReady;
@@ -1225,21 +1597,129 @@ export async function updateDiscoveredJob(
     .limit(1);
   if (!existing) throw Object.assign(new Error('找不到该发现岗位'), { status: 404 });
 
+  let nextJd = String(existing.jd ?? '');
+  let nextRequirements = Array.isArray(existing.requirements) ? (existing.requirements as Requirement[]) : [];
+  let needRescore = false;
+
+  if (patch.jd !== undefined) {
+    nextJd = cleanJdNoise(patch.jd);
+    nextRequirements = splitRequirements(nextJd);
+    needRescore = true;
+  }
+  if (patch.requirements !== undefined) {
+    nextRequirements = patch.requirements.map((r) => ({
+      id: r.id,
+      kind: r.kind === '硬性要求' || r.kind === '加分项' ? r.kind : '职责',
+      text: r.text,
+      concepts: Array.isArray(r.concepts) && r.concepts.length > 0 ? r.concepts : [...conceptsOf(r.text)],
+      manualKind: Boolean(r.manualKind),
+    }));
+    needRescore = true;
+  }
+
+  let scorePatch: Record<string, unknown> = {};
+  if (needRescore) {
+    const [latestMaster] = await db
+      .select()
+      .from(careerMasterRevisions)
+      .where(eq(careerMasterRevisions.userId, userId))
+      .orderBy(desc(careerMasterRevisions.revision))
+      .limit(1);
+    const masterFacts = (latestMaster?.facts as Fact[] | undefined) ?? [];
+    const masterRevision = Number(latestMaster?.revision ?? 0);
+    const score = scoreDiscoveredJob(nextJd, nextRequirements, masterFacts);
+    scorePatch = {
+      jd: nextJd,
+      requirements: nextRequirements,
+      matchScore: score.matchScore,
+      fitLevel: score.fitLevel,
+      missingSkills: score.missingSkills,
+      highlights: score.highlights,
+      matchBreakdown: score.matchBreakdown,
+      scoredMasterRevision: masterRevision,
+    };
+  }
+
+  const now = new Date();
   await db
     .update(careerDiscoveredJobs)
     .set({
       ...(patch.status !== undefined ? { status: patch.status } : {}),
       ...(patch.greetingDraft !== undefined ? { greetingDraft: patch.greetingDraft } : {}),
-      ...(patch.jd !== undefined ? { jd: cleanJdNoise(patch.jd), requirements: splitRequirements(patch.jd) } : {}),
       ...(patch.url !== undefined ? { url: canonicalizeJobUrl(patch.url) } : {}),
-      updatedAt: new Date(),
+      ...scorePatch,
+      updatedAt: now,
     })
     .where(and(eq(careerDiscoveredJobs.id, id), eq(careerDiscoveredJobs.userId, userId)));
+
+  if (patch.requirements !== undefined && typeof existing.linkedJobId === 'string' && existing.linkedJobId) {
+    await db
+      .update(careerJobs)
+      .set({ requirements: nextRequirements, updatedAt: now })
+      .where(and(eq(careerJobs.id, existing.linkedJobId), eq(careerJobs.userId, userId)));
+  }
 
   const listing = await listDiscoveredJobs(userId);
   const found = listing.items.find((i) => i.id === id);
   if (!found) throw Object.assign(new Error('找不到该发现岗位'), { status: 404 });
   return found;
+}
+
+/**
+ * Re-evaluates match scores and evidence breakdown for all discovered jobs of a user
+ * using the latest master revision, strictly preserving user bookmarks/statuses,
+ * linked jobs, and application records.
+ */
+export async function rescoreDiscoveredJobs(
+  userId: string,
+): Promise<{ updated: number; masterRevision: number }> {
+  await dbReady;
+  const [latestMasterRows, jobRows] = await Promise.all([
+    db
+      .select()
+      .from(careerMasterRevisions)
+      .where(eq(careerMasterRevisions.userId, userId))
+      .orderBy(desc(careerMasterRevisions.revision))
+      .limit(1),
+    db
+      .select()
+      .from(careerDiscoveredJobs)
+      .where(eq(careerDiscoveredJobs.userId, userId)),
+  ]);
+
+  const latestMaster = latestMasterRows[0];
+  const masterFacts = (latestMaster?.facts as Fact[] | undefined) ?? [];
+  const masterRevision = Number(latestMaster?.revision ?? 0);
+  if (jobRows.length === 0) {
+    return { updated: 0, masterRevision };
+  }
+
+  const now = new Date();
+  let updated = 0;
+  db.transaction((tx: any) => {
+    for (const row of jobRows as Array<Record<string, unknown>>) {
+      const jd = String(row.jd ?? '');
+      const existingReqs = Array.isArray(row.requirements) ? (row.requirements as Requirement[]) : [];
+      const requirements = existingReqs.length > 0 ? existingReqs : jd ? splitRequirements(jd) : [];
+      const score = scoreDiscoveredJob(jd, requirements, masterFacts);
+      tx.update(careerDiscoveredJobs)
+        .set({
+          requirements,
+          matchScore: score.matchScore,
+          fitLevel: score.fitLevel,
+          missingSkills: score.missingSkills,
+          highlights: score.highlights,
+          matchBreakdown: score.matchBreakdown,
+          scoredMasterRevision: masterRevision,
+          updatedAt: now,
+        })
+        .where(eq(careerDiscoveredJobs.id, String(row.id)))
+        .run();
+      updated += 1;
+    }
+  });
+
+  return { updated, masterRevision };
 }
 
 export async function deleteDiscoveredJob(userId: string, id: string): Promise<void> {
@@ -1281,9 +1761,13 @@ export async function promoteDiscoveredJobToJob(
       link: String(row.url ?? ''),
     });
     jobId = created.id;
+    const savedReqs = Array.isArray(row.requirements) ? (row.requirements as Requirement[]) : [];
+    if (savedReqs.some((r) => r.manualKind)) {
+      await db.update(careerJobs).set({ requirements: savedReqs }).where(eq(careerJobs.id, jobId));
+    }
   }
 
-  const nextStatus = row.status === 'applied' ? 'applied' : 'imported';
+  const nextStatus = row.status === 'applied' ? 'applied' : row.status === 'greeted' ? 'greeted' : 'imported';
   await db
     .update(careerDiscoveredJobs)
     .set({ linkedJobId: jobId, status: nextStatus, updatedAt: new Date() })
@@ -1316,24 +1800,32 @@ export async function promoteDiscoveredJobToJob(
   return { jobId, draftId, draftNote, item };
 }
 
+export type DiscoveredApplyStage = 'greeted' | 'platform_resume' | 'attachment_sent';
+
 export async function markDiscoveredJobApplied(
   userId: string,
   discoveredId: string,
-  options: { notes?: string; finalId?: string | null } = {},
+  options: {
+    notes?: string;
+    finalId?: string | null;
+    stage?: DiscoveredApplyStage;
+    confirmAttachmentSent?: boolean;
+  } = {},
 ): Promise<{ applicationId: string; jobId: string; item: DiscoveredJobView }> {
   await dbReady;
   const promoted = await promoteDiscoveredJobToJob(userId, discoveredId);
   const jobId = promoted.jobId;
+  const stage: DiscoveredApplyStage = options.stage ?? 'platform_resume';
 
-  let finalId = options.finalId ?? null;
-  if (!finalId) {
-    const [latestFinal] = await db
+  // Never auto-bind the latest final! Only bind when the user explicitly confirmed sending an attachment.
+  let finalId: string | null = null;
+  if (stage === 'attachment_sent' && options.confirmAttachmentSent === true && options.finalId) {
+    const [finalRow] = await db
       .select({ id: careerFinals.id })
       .from(careerFinals)
-      .where(and(eq(careerFinals.jobId, jobId), eq(careerFinals.userId, userId)))
-      .orderBy(desc(careerFinals.version))
+      .where(and(eq(careerFinals.id, options.finalId), eq(careerFinals.jobId, jobId), eq(careerFinals.userId, userId)))
       .limit(1);
-    finalId = latestFinal?.id ?? null;
+    finalId = finalRow?.id ?? null;
   }
 
   const [existingApp] = await db
@@ -1343,14 +1835,29 @@ export async function markDiscoveredJobApplied(
     .limit(1);
 
   const now = new Date();
+  const isResumeSent = stage === 'platform_resume' || stage === 'attachment_sent';
   let applicationId: string;
   if (existingApp) {
     applicationId = existingApp.id;
+    const curStatus = String(existingApp.status ?? 'pending');
+    const nextStatus =
+      stage === 'greeted'
+        ? curStatus === 'pending'
+          ? 'greeted'
+          : curStatus
+        : stage === 'attachment_sent'
+          ? curStatus === 'pending' || curStatus === 'greeted' || curStatus === 'platform_resume' || curStatus === 'applied'
+            ? 'attachment_sent'
+            : curStatus
+          : curStatus === 'pending' || curStatus === 'greeted'
+            ? 'platform_resume'
+            : curStatus;
+    const nextAppliedAt = existingApp.appliedAt ?? (isResumeSent ? now : null);
     await db
       .update(careerApplications)
       .set({
-        status: existingApp.status === 'pending' ? 'applied' : existingApp.status,
-        appliedAt: existingApp.appliedAt ?? now,
+        status: nextStatus,
+        appliedAt: nextAppliedAt,
         finalId: finalId ?? existingApp.finalId,
         notes: options.notes !== undefined ? options.notes : existingApp.notes,
         updatedAt: now,
@@ -1364,8 +1871,8 @@ export async function markDiscoveredJobApplied(
       userId,
       jobId,
       finalId,
-      status: 'applied',
-      appliedAt: now,
+      status: stage,
+      appliedAt: isResumeSent ? now : null,
       notes: defaultNote,
       debrief: { weakPoints: [], missingSkills: [], reflections: '' },
       createdAt: now,
@@ -1373,9 +1880,11 @@ export async function markDiscoveredJobApplied(
     });
   }
 
+  const nextDiscoveredStatus: DiscoveryJobStatus =
+    stage === 'greeted' ? (promoted.item.status === 'applied' ? 'applied' : 'greeted') : 'applied';
   await db
     .update(careerDiscoveredJobs)
-    .set({ status: 'applied', updatedAt: now })
+    .set({ status: nextDiscoveredStatus, updatedAt: now })
     .where(eq(careerDiscoveredJobs.id, discoveredId));
 
   const listing = await listDiscoveredJobs(userId);

@@ -30,13 +30,20 @@ export function useResume() {
     }
   }, []);
 
-  const createResume = useCallback(async (data: { title?: string; template?: string; language?: string }) => {
-    try {
-      const res = await fetch('/api/resume', {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify(data),
-      });
+  const createResume = useCallback(
+    async (data: {
+      title?: string;
+      template?: string;
+      language?: string;
+      fromMaster?: boolean;
+      themeConfig?: Record<string, unknown>;
+    }) => {
+      try {
+        const res = await fetch('/api/resume', {
+          method: 'POST',
+          headers: getHeaders(),
+          body: JSON.stringify(data),
+        });
       if (res.ok) {
         const resume = await res.json();
         setResumes((prev) => [resume, ...prev]);

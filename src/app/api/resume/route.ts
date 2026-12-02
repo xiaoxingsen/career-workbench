@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { resumeRepository } from '@/lib/db/repositories/resume.repository';
 import { resolveUser, getUserIdFromRequest } from '@/lib/auth/helpers';
 import { DEFAULT_SECTIONS } from '@/lib/constants';
+import { getMasterResumePreview } from '@/lib/career/service';
 
 export async function GET(request: NextRequest) {
   try {
@@ -28,21 +29,34 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { title, template, language, sections, themeConfig } = body;
+    const { title, template, language, sections, themeConfig, fromMaster } = body;
+
+    let resolvedTitle = typeof title === 'string' && title.trim() ? title.trim() : '';
+    let resolvedTheme = themeConfig;
+    let resolvedSections = Array.isArray(sections) && sections.length > 0 ? sections : null;
+
+    if (!resolvedSections && fromMaster === true) {
+      const masterPreview = await getMasterResumePreview(user.id, typeof template === 'string' ? template : undefined);
+      if (masterPreview.hasMaster && masterPreview.sections.length > 0) {
+        resolvedSections = masterPreview.sections;
+        if (!resolvedTitle) resolvedTitle = masterPreview.title;
+        if (!resolvedTheme) resolvedTheme = masterPreview.themeConfig;
+      }
+    }
 
     const resume = await resumeRepository.create({
       userId: user.id,
-      title: title || '未命名简历',
+      title: resolvedTitle || '未命名简历',
       template: template || 'classic',
       language: language || 'zh',
-      ...(themeConfig ? { themeConfig } : {}),
+      ...(resolvedTheme ? { themeConfig: resolvedTheme } : {}),
     });
 
     if (resume) {
-      if (Array.isArray(sections) && sections.length > 0) {
-        // Import mode: use provided sections, ignore original ids
-        for (let i = 0; i < sections.length; i++) {
-          const s = sections[i];
+      if (resolvedSections && resolvedSections.length > 0) {
+        // Import / from-master mode: use provided sections, ignore original ids
+        for (let i = 0; i < resolvedSections.length; i++) {
+          const s = resolvedSections[i];
           await resumeRepository.createSection({
             resumeId: resume.id,
             type: s.type,

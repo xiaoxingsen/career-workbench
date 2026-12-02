@@ -9,6 +9,7 @@ export type ElectronDeliveryOutcome =
   | 'failed';
 
 export type DeliveryFaultScope = 'queue' | 'platform' | 'task';
+export type DeliveryActionKind = 'greeted' | 'platform_resume' | 'attachment_sent';
 
 export interface ElectronDeliveryRequest {
   platform: string;
@@ -21,6 +22,7 @@ export interface ElectronDeliveryRequest {
 
 export interface ElectronDeliveryResult {
   outcome: ElectronDeliveryOutcome;
+  deliveryAction?: DeliveryActionKind;
   message: string;
   faultCode?: string;
   faultScope: DeliveryFaultScope;
@@ -100,7 +102,7 @@ export function buildBossDeliveryScript(req: {
       }
       const afterText = clean(chatBtn.innerText);
       if (/继续沟通/.test(afterText)) {
-        return { outcome: 'sent', message: '已发起沟通并确认状态变为「继续沟通」' };
+        return { outcome: 'sent', deliveryAction: 'greeted', message: '已发起 BOSS 沟通（状态变为「继续沟通」，记为已打招呼，未记为已发附件或简历）' };
       }
       return { outcome: 'awaiting_confirm', message: '已打开沟通流程但未检测到文本输入框，请在浏览窗核对是否已发出' };
     }
@@ -135,9 +137,9 @@ export function buildBossDeliveryScript(req: {
     const chatBubbles = Array.from(document.querySelectorAll('.chat-record .text, .message-item, .im-chat-record, .chat-message')).map((el) => clean(el.innerText));
     const verifiedBubble = snippet && chatBubbles.some((t) => t.includes(snippet));
     if (verifiedBubble) {
-      return { outcome: 'sent', message: '已发送打招呼语并在聊天区确认消息气泡' };
+      return { outcome: 'sent', deliveryAction: 'greeted', message: '已发送打招呼语并在聊天区确认消息气泡（记为已打招呼，未关联定稿附件）' };
     }
-    return { outcome: 'awaiting_confirm', message: '已点击发送，但未能确认文字气泡（受控面板可能校验真实输入），请在浏览窗确认后点「人工确认已投递」' };
+    return { outcome: 'awaiting_confirm', message: '已点击发送，但未能确认文字气泡（受控面板可能校验真实输入），请在浏览窗确认后点「确认已打招呼」或「确认已发平台简历」' };
   })()`;
 }
 
@@ -192,10 +194,16 @@ export function buildLiepinDeliveryScript(req: {
     await sleep(1600);
     const updatedText = clean(actionBtn.innerText);
     const imOpen = Boolean(document.querySelector('[class*="im-"], .chat-window, [data-selector="im-panel"]'));
-    if (/继续聊|已投递/.test(updatedText) || imOpen) {
-      return { outcome: 'sent', message: '已触发猎聘「' + btnText + '」并确认聊天/投递状态就绪' };
+    if (updatedText === '已投递' && /投递/.test(btnText)) {
+      return { outcome: 'sent', deliveryAction: 'platform_resume', message: '已确认猎聘平台简历投递（按钮变为「已投递」，未自动关联本地定稿附件）' };
     }
-    return { outcome: 'awaiting_confirm', message: '已点击猎聘入口，请在浏览窗确认最终是否投递成功' };
+    if (/继续聊/.test(updatedText) || imOpen) {
+      return { outcome: 'sent', deliveryAction: 'greeted', message: '已触发猎聘「' + btnText + '」（仅进入聊天打招呼状态，未记为已发简历）' };
+    }
+    if (/已投递/.test(updatedText)) {
+      return { outcome: 'awaiting_confirm', message: '猎聘按钮状态为「已投递」，请在浏览窗确认是否实际发出了简历或附件' };
+    }
+    return { outcome: 'awaiting_confirm', message: '已点击猎聘入口，请在浏览窗确认是仅打招呼还是已投递简历' };
   })()`;
 }
 

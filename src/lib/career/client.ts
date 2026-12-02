@@ -59,6 +59,17 @@ export function hasModel(): boolean {
   return Boolean(headers['x-api-key'] || isLocal);
 }
 
+function triggerBlobDownload(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
 /** Saves a final's Word, PDF, or image file under the name the app gives it. */
 export async function downloadFinal(finalId: string, format: 'docx' | 'pdf' | 'png' | 'jpg', sectionIds?: string[]): Promise<string> {
   const query = new URLSearchParams({ format });
@@ -69,21 +80,14 @@ export async function downloadFinal(finalId: string, format: 'docx' | 'pdf' | 'p
     throw new Error(data.error || '下载失败');
   }
   const disposition = res.headers.get('content-disposition') ?? '';
-  const encoded = /filename="?([^";]+)"?/.exec(disposition)?.[1];
+  const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1] ?? /filename="?([^";]+)"?/.exec(disposition)?.[1];
   const name = encoded ? decodeURIComponent(encoded) : `简历.${format}`;
-  const url = URL.createObjectURL(await res.blob());
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = name;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
+  triggerBlobDownload(await res.blob(), name);
   return name;
 }
 
-/** Saves either the unified portable bundle (v2) or master-only backup (v1) as one JSON file. */
-export async function downloadMasterBackup(scope: 'bundle' | 'master' = 'bundle'): Promise<string> {
+/** Saves either the unified portable bundle (v3) or master-only backup (v1) as one JSON file. */
+export async function downloadMasterBackup(scope: 'bundle' | 'master' = 'bundle'): Promise<{ fileName: string; summary: Record<string, unknown> | null }> {
   const res = await fetch(`/api/career/master/export?scope=${scope}`, { headers: localHeaders() });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
@@ -92,24 +96,29 @@ export async function downloadMasterBackup(scope: 'bundle' | 'master' = 'bundle'
   const disposition = res.headers.get('content-disposition') ?? '';
   const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1] ?? /filename="?([^";]+)"?/.exec(disposition)?.[1];
   const name = encoded ? decodeURIComponent(encoded) : scope === 'bundle' ? '工作台全量备份.json' : '母简历备份.json';
-  const url = URL.createObjectURL(await res.blob());
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = name;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
-  return name;
+  let summary: Record<string, unknown> | null = null;
+  const rawSummary = res.headers.get('x-backup-summary');
+  if (rawSummary) {
+    try {
+      summary = JSON.parse(decodeURIComponent(rawSummary)) as Record<string, unknown>;
+    } catch {
+      summary = null;
+    }
+  }
+  triggerBlobDownload(await res.blob(), name);
+  return { fileName: name, summary };
 }
 
-/** Downloads whole or section/item-selected master résumé as PDF, Word, or Markdown. */
+/**
+ * Exports whole or section/item-selected master résumé as PDF, Word, or Markdown.
+ * In Electron desktop, opens/reveals the saved file in Explorer automatically; in web browsers, triggers blob download.
+ */
 export async function downloadMasterResume(options: {
   format: 'pdf' | 'docx' | 'md';
   sections?: string[];
   factIds?: string[];
   template?: string;
-}): Promise<string> {
+}): Promise<{ fileName: string; openedFolder: boolean }> {
   const res = await fetch('/api/career/master/export-resume', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...localHeaders() },
@@ -119,19 +128,20 @@ export async function downloadMasterResume(options: {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(data.error || '导出简历失败');
   }
+  const headerName = res.headers.get('x-export-file-name');
   const disposition = res.headers.get('content-disposition') ?? '';
   const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1] ?? /filename="?([^";]+)"?/.exec(disposition)?.[1];
   const fallback = `母简历.${options.format}`;
-  const name = encoded ? decodeURIComponent(encoded) : fallback;
-  const url = URL.createObjectURL(await res.blob());
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = name;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
-  return name;
+  const name = headerName ? decodeURIComponent(headerName) : encoded ? decodeURIComponent(encoded) : fallback;
+
+  if (typeof window !== 'undefined' && typeof window.jade?.revealExport === 'function') {
+    await res.arrayBuffer();
+    await window.jade.revealExport(name);
+    return { fileName: name, openedFolder: true };
+  }
+
+  triggerBlobDownload(await res.blob(), name);
+  return { fileName: name, openedFolder: false };
 }
 
 /** Downloads a live draft directly (whole or section-filtered) before/without finalizing. */
@@ -150,14 +160,7 @@ export async function downloadDraftResume(
   const disposition = res.headers.get('content-disposition') ?? '';
   const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1] ?? /filename="?([^";]+)"?/.exec(disposition)?.[1];
   const name = encoded ? decodeURIComponent(encoded) : `岗位简历草稿.${format}`;
-  const url = URL.createObjectURL(await res.blob());
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = name;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
+  triggerBlobDownload(await res.blob(), name);
   return name;
 }
 

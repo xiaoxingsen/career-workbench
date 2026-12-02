@@ -1,18 +1,19 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Notice } from './notice';
 import { DraftEditor } from './draft-editor';
-import { hasModel, modelHeaders, post, request } from '@/lib/career/client';
-import type { CompanyResearch, CompanySource, Job } from '@/lib/career/types';
+import { hasModel, modelHeaders, patch, post, request } from '@/lib/career/client';
+import type { CompanyResearch, CompanySource, Job, Requirement } from '@/lib/career/types';
 
 /**
- * 新建岗位: paste what the recruiter wrote, look at the company, choose how
- * the résumé is made, and read the first version right here.
+ * 新建 / 编辑岗位: paste what the recruiter wrote, update in place (never duplicating),
+ * refine requirement classification manually, and generate/edit drafts right here.
  */
 
 interface GenerateResult {
@@ -29,7 +30,12 @@ const RESEARCH_STATUS: Record<CompanyResearch['status'], { label: string; tone: 
   skipped: { label: '没有提供链接，未查询公司背景', tone: 'info' },
 };
 
+const REQ_KINDS: Requirement['kind'][] = ['硬性要求', '职责', '加分项'];
+
 export function NewJobPage() {
+  const searchParams = useSearchParams();
+  const initialJobId = searchParams.get('jobId');
+
   const [company, setCompany] = useState('');
   const [title, setTitle] = useState('');
   const [link, setLink] = useState('');
@@ -53,11 +59,31 @@ export function NewJobPage() {
       .catch(() => undefined);
   }, []);
 
+  useEffect(() => {
+    if (!initialJobId) return;
+    request<Job>(`/api/career/jobs/${initialJobId}`)
+      .then((loaded) => {
+        if (!loaded) return;
+        setJob(loaded);
+        setCompany(loaded.company);
+        setTitle(loaded.title);
+        setLink(loaded.link ?? '');
+        setJd(loaded.jd);
+        setError('');
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : '读取岗位失败');
+      });
+  }, [initialJobId]);
+
   const research = async (target: Job, officialLink?: string) => {
     setBusy('research');
     setError('');
     try {
-      const researchResult = await post<CompanyResearch>(`/api/career/jobs/${target.id}/research`, officialLink ? { officialLink } : {});
+      const researchResult = await post<CompanyResearch>(
+        `/api/career/jobs/${target.id}/research`,
+        officialLink ? { officialLink } : {},
+      );
       setJob({ ...target, research: researchResult });
     } catch (err) {
       setError(err instanceof Error ? err.message : '查询公司背景失败');
@@ -66,15 +92,46 @@ export function NewJobPage() {
     }
   };
 
+  const resetForNew = () => {
+    setJob(null);
+    setCompany('');
+    setTitle('');
+    setLink('');
+    setJd('');
+    setResult(null);
+    setNotice('');
+    setError('');
+    if (typeof window !== 'undefined') {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  };
+
   const save = async () => {
     setBusy('save');
     setError('');
     setNotice('');
     try {
-      const created = await post<Job>('/api/career/jobs', { company, title, jd, link });
-      setJob(created);
-      setResult(null);
-      await research(created);
+      if (job) {
+        const companyOrLinkChanged = company.trim() !== job.company || link.trim() !== (job.link ?? '');
+        const updated = await patch<Job>(`/api/career/jobs/${job.id}`, { company, title, jd, link });
+        setJob(updated);
+        const revCount = updated.jdRevisions?.length ?? 1;
+        setNotice(
+          `已更新岗位「${updated.company} · ${updated.title}」（未新建重复岗位，当前 JD 修订第 ${revCount} 版；已投定稿仍对应原 JD）。`,
+        );
+        if (companyOrLinkChanged) {
+          await research(updated);
+        }
+      } else {
+        const created = await post<Job>('/api/career/jobs', { company, title, jd, link });
+        setJob(created);
+        setResult(null);
+        if (typeof window !== 'undefined') {
+          window.history.replaceState(null, '', `${window.location.pathname}?jobId=${created.id}`);
+        }
+        setNotice('已保存岗位，可在上方继续修改 JD 或在下方生成简历草稿。');
+        await research(created);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存岗位失败');
     } finally {
@@ -82,17 +139,37 @@ export function NewJobPage() {
     }
   };
 
+  const updateRequirementKind = async (reqId: string, nextKind: Requirement['kind']) => {
+    if (!job) return;
+    const nextReqs = job.requirements.map((req) =>
+      req.id === reqId ? { ...req, kind: nextKind, manualKind: true } : req,
+    );
+    setJob({ ...job, requirements: nextReqs });
+    try {
+      const updated = await patch<Job>(`/api/career/jobs/${job.id}`, { requirements: nextReqs });
+      setJob(updated);
+      setNotice(`已更新该条要求分类为「${nextKind}」，后续匹配与选段将按修正结果执行。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更新要求分类失败');
+    }
+  };
+
   const generate = async () => {
     if (!job) return;
     if (busy === 'generate') return;
-    if (useModel && !window.confirm('将把这批段落和招聘要求发送给你配置的模型，请它提出改写建议；每句建议都会与原文核对，数字、时间、否定词或交付状态不同的一律不采用。公司名称、岗位名称也会一并发送。继续吗？')) return;
+    if (
+      useModel &&
+      !window.confirm(
+        '将把这批段落和招聘要求发送给你配置的模型，请它提出改写建议；每句建议都会与原文核对，数字、时间、否定词或交付状态不同的一律不采用。公司名称、岗位名称也会一并发送。继续吗？',
+      )
+    ) {
+      return;
+    }
     setBusy('generate');
     setError('');
     setNotice('');
     setResult(null);
     try {
-      // `/drafts` is the route that creates a version; `/generate` never existed,
-      // so this button 404'd in every build up to 714b19e.
       const made = await post<GenerateResult>(
         `/api/career/jobs/${job.id}/drafts`,
         { pages, allowModel: useModel, allowProvisional },
@@ -108,10 +185,20 @@ export function NewJobPage() {
   };
 
   const status = job ? RESEARCH_STATUS[job.research.status] : null;
+  const revisions = job?.jdRevisions ?? [];
 
   return (
     <div className="space-y-5">
-      <h1 className="text-2xl font-bold text-zinc-900 dark:text-foreground">新建岗位</h1>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-2xl font-bold text-zinc-900 dark:text-foreground">
+          {job ? `编辑岗位 · ${job.company}` : '新建岗位'}
+        </h1>
+        {job && (
+          <Button variant="outline" size="sm" onClick={resetForNew} disabled={busy !== ''}>
+            新建另一个岗位
+          </Button>
+        )}
+      </div>
 
       <section className="space-y-3 rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
         <div className="grid gap-3 sm:grid-cols-2">
@@ -139,13 +226,18 @@ export function NewJobPage() {
         </div>
         {job && (
           <p className="text-xs text-zinc-500">
-            已拆成 {job.requirements.length} 句：职责 {job.requirements.filter((item) => item.kind === '职责').length}，硬性要求 {job.requirements.filter((item) => item.kind === '硬性要求').length}，加分项{' '}
-            {job.requirements.filter((item) => item.kind === '加分项').length}。改了原文请再点一次保存。
+            已拆成 {job.requirements.length} 句：硬性要求{' '}
+            {job.requirements.filter((item) => item.kind === '硬性要求').length}，职责{' '}
+            {job.requirements.filter((item) => item.kind === '职责').length}，加分项{' '}
+            {job.requirements.filter((item) => item.kind === '加分项').length}。修改后点击「保存更新」将原地更新并保留 JD 修订。
           </p>
         )}
         <div className="flex gap-2">
-          <Button disabled={!company.trim() || !title.trim() || jd.trim().length < 10 || busy !== ''} onClick={() => void save()}>
-            保存岗位
+          <Button
+            disabled={!company.trim() || !title.trim() || jd.trim().length < 10 || busy !== ''}
+            onClick={() => void save()}
+          >
+            {job ? '保存更新' : '保存岗位'}
           </Button>
           {job && (
             <Button variant="outline" disabled={busy !== ''} onClick={() => void research(job)}>
@@ -153,6 +245,67 @@ export function NewJobPage() {
             </Button>
           )}
         </div>
+
+        {job && job.requirements.length > 0 && (
+          <details className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-900/50">
+            <summary className="cursor-pointer text-xs font-medium text-zinc-700 dark:text-zinc-300">
+              JD 要求拆分与分类（点击可手动调整「硬性要求 / 职责 / 加分项」）
+            </summary>
+            <div className="mt-2.5 space-y-1.5">
+              {job.requirements.map((req) => (
+                <div
+                  key={req.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                >
+                  <span className="flex-1 text-zinc-800 dark:text-zinc-200">
+                    {req.text}
+                    {req.manualKind && <span className="ml-1.5 text-[10px] text-sky-600">（已人工修正）</span>}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {REQ_KINDS.map((kind) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => void updateRequirementKind(req.id, kind)}
+                        className={`rounded px-2 py-0.5 text-[11px] transition ${
+                          req.kind === kind
+                            ? kind === '硬性要求'
+                              ? 'bg-rose-600 text-white'
+                              : kind === '职责'
+                                ? 'bg-zinc-900 text-white'
+                                : 'bg-sky-600 text-white'
+                            : 'border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100'
+                        }`}
+                      >
+                        {kind}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+
+        {revisions.length > 1 && (
+          <details className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-900/50">
+            <summary className="cursor-pointer text-xs font-medium text-zinc-700 dark:text-zinc-300">
+              JD 修订历史（共 {revisions.length} 版 · 已投定稿仍对应当时的 JD）
+            </summary>
+            <div className="mt-2 space-y-2">
+              {revisions.map((rev) => (
+                <div key={rev.version} className="rounded border border-zinc-200 bg-white p-2 text-xs dark:border-zinc-800 dark:bg-zinc-950">
+                  <div className="font-medium text-zinc-700 dark:text-zinc-300">
+                    v{rev.version} · {new Date(rev.savedAt).toLocaleString('zh-CN')}
+                  </div>
+                  <pre className="mt-1 max-h-28 overflow-y-auto whitespace-pre-wrap text-[11px] text-zinc-500">
+                    {rev.jd}
+                  </pre>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
       </section>
 
       {error && <Notice tone="error">{error}</Notice>}
@@ -160,7 +313,14 @@ export function NewJobPage() {
       {job && status && (
         <section className="space-y-2 rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
           <h2 className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">
-            公司背景 <span className={`ml-1 text-xs font-normal ${status.tone === 'error' ? 'text-red-600' : status.tone === 'ok' ? 'text-emerald-700' : 'text-zinc-500'}`}>{status.label}</span>
+            公司背景{' '}
+            <span
+              className={`ml-1 text-xs font-normal ${
+                status.tone === 'error' ? 'text-red-600' : status.tone === 'ok' ? 'text-emerald-700' : 'text-zinc-500'
+              }`}
+            >
+              {status.label}
+            </span>
           </h2>
           {job.research.background && <p className="text-sm leading-6 text-zinc-800 dark:text-zinc-200">{job.research.background}</p>}
           <p className="text-xs text-zinc-500">公司背景只用来调整经历的相关度。每个岗位固定用生成那一刻的招聘原文和公司资料。</p>
@@ -175,7 +335,12 @@ export function NewJobPage() {
             <div className="rounded-md bg-zinc-50 p-2 text-xs dark:bg-zinc-900">
               <p className="mb-1 text-zinc-500">搜到的域名里没能确认哪个是官网。你可以指定，或贴一个官网链接：</p>
               {job.research.candidates.map((candidate) => (
-                <button key={candidate.url} type="button" className="mr-2 rounded bg-white px-2 py-1 text-zinc-700 hover:bg-zinc-200 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800" onClick={() => void research(job, candidate.url)}>
+                <button
+                  key={candidate.url}
+                  type="button"
+                  className="mr-2 rounded bg-white px-2 py-1 text-zinc-700 hover:bg-zinc-200 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  onClick={() => void research(job, candidate.url)}
+                >
                   {candidate.title || candidate.url} · 这是官网
                 </button>
               ))}

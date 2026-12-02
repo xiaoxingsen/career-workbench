@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path';
 import { and, desc, eq } from 'drizzle-orm';
 import { type LanguageModel } from 'ai';
 import { db, dbReady } from '@/lib/db';
-import { careerDrafts, careerFinals, careerJobs, careerMasterRevisions } from '@/lib/db/schema-career';
+import { careerDiscoveredJobs, careerDrafts, careerFinals, careerJobs, careerMasterRevisions } from '@/lib/db/schema-career';
 import { resumes, resumeSections } from '@/lib/db/schema';
 import { interviewSessions } from '@/lib/db/schema';
 import { resumeRepository } from '@/lib/db/repositories/resume.repository';
@@ -20,6 +20,7 @@ import { parseDocx } from './docx';
 import { finalizeFacts, linesFromJson, linesFromText, structureLines } from './structure';
 import { adoptBaseline, canonicalize, eligibleFacts, mergeFacts, reopenDisputed } from './master';
 import { splitRequirements } from './jd';
+import { conceptsOf } from './lexicon';
 import { tailor } from './engine';
 import { buildSections, plainText, type ResumeSection } from './render';
 import { researchCompany } from './research';
@@ -27,7 +28,7 @@ import { inspectRewriteRisks, suggestBatchProposals, suggestSingleProposal, sugg
 import { canonicalSection, parseEntryMeta } from './structure';
 import { parseProjectDoc, looksLikeProjectDoc } from './project-doc';
 import { detectDelivery, extractNumbers, similarity, stableFactId } from './text';
-import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type RewriteProposal } from './types';
+import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type JdRevision, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type RewriteProposal } from './types';
 import type { InterviewerConfig } from '@/types/interview';
 
 /**
@@ -80,6 +81,8 @@ export interface ImportInput {
   text?: string;
   /** A JadeAI résumé export, instead of a file. */
   json?: { title?: string; sections: { type?: string; title?: string; content?: Record<string, unknown> }[] };
+  /** Pre-structured paragraphs adjusted by the user in import preview. */
+  facts?: Fact[];
   /** The user looked at the preview and accepts the undisputed paragraphs as their own wording. */
   adopt?: boolean;
   /** With `adopt`: disputed titles, dates and contact fields take the newest file's wording, marked provisional. */
@@ -99,9 +102,50 @@ export interface ImportPreview {
   warnings: string[];
 }
 
+/** Normalises user-adjusted preview facts so ids, delivery state, numbers, and headers stay consistent. */
+function normalizePreviewFacts(rawFacts: Fact[], fallbackFile: string): Fact[] {
+  const out: Fact[] = [];
+  for (const item of rawFacts) {
+    if (!item || typeof item.text !== 'string') continue;
+    const text = item.text.trim();
+    if (!text) continue;
+    const kind: Fact['kind'] = item.kind === 'field' || item.kind === 'header' ? item.kind : 'bullet';
+    const section = canonicalSection(typeof item.section === 'string' && item.section.trim() ? item.section.trim() : '补充说明');
+    const group = typeof item.group === 'string' && item.group.trim() ? item.group.trim() : kind === 'header' ? text : section;
+    const block = typeof item.block === 'string' && item.block.trim() ? item.block.trim() : group;
+    const sources =
+      Array.isArray(item.sources) && item.sources.length > 0
+        ? item.sources
+            .filter((s) => s && typeof s.file === 'string' && typeof s.location === 'string')
+            .map((s) => ({ file: s.file, location: s.location, ...(s.modifiedAt ? { modifiedAt: s.modifiedAt } : {}) }))
+        : [{ file: fallbackFile, location: '导入预览调整' }];
+    const entry = kind === 'header' ? (parseEntryMeta(text) ?? undefined) : undefined;
+    out.push({
+      id: stableFactId(section, '', kind, text),
+      section,
+      group,
+      block,
+      kind,
+      text,
+      tags: Array.isArray(item.tags) ? item.tags.filter((t): t is string => typeof t === 'string') : [],
+      confirmed: false,
+      delivery: kind === 'bullet' ? detectDelivery(text) : 'unknown',
+      numbers: kind === 'bullet' ? extractNumbers(text) : [],
+      sources: sources.length > 0 ? sources : [{ file: fallbackFile, location: '导入预览调整' }],
+      ...(entry ? { entry } : {}),
+    });
+  }
+  return out;
+}
+
 /** Reads one file (or pasted text, or a structured résumé) into paragraphs with their positions. */
 export async function readSource(input: ImportInput): Promise<ImportPreview> {
   const name = input.name;
+  if (Array.isArray(input.facts)) {
+    const facts = normalizePreviewFacts(input.facts, name);
+    if (facts.length === 0) throw new Error('预览内容为空，至少保留一条有效段落后再导入');
+    return { facts, warnings: [] };
+  }
   if (input.context === 'project') {
     const text = input.text ?? (input.bytes ?? Buffer.alloc(0)).toString('utf8');
     const parsed = parseProjectDoc(text, name, input.contextSections);
@@ -169,6 +213,15 @@ export interface SaveMasterInput {
 }
 
 /** One save, one revision. A save built on a revision that is no longer the latest is refused, not merged. */
+async function triggerDiscoveryRescore(userId: string): Promise<void> {
+  try {
+    const { rescoreDiscoveredJobs } = await import('./discovery');
+    await rescoreDiscoveredJobs(userId);
+  } catch (error) {
+    console.warn(`[career] rescore discovered jobs skipped: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 export async function saveMaster(userId: string, input: SaveMasterInput) {
   await dbReady;
   const latest = await getMaster(userId);
@@ -192,6 +245,7 @@ export async function saveMaster(userId: string, input: SaveMasterInput) {
     createdAt: now(),
   };
   await db.insert(careerMasterRevisions).values(row);
+  await triggerDiscoveryRescore(userId);
   return row;
 }
 
@@ -230,6 +284,7 @@ export async function importIntoMaster(userId: string, input: ImportInput) {
     createdAt: now(),
   };
   await db.insert(careerMasterRevisions).values(row);
+  await triggerDiscoveryRescore(userId);
   return {
     revision: row.revision,
     added: merged.length - existing.length,
@@ -290,6 +345,7 @@ export async function appendParagraph(userId: string, input: AppendInput) {
     createdAt: now(),
   };
   await db.insert(careerMasterRevisions).values(row);
+  await triggerDiscoveryRescore(userId);
   return { revision: row.revision, factId: fact.id };
 }
 
@@ -338,6 +394,7 @@ export async function resolveConflict(userId: string, input: ResolveInput) {
     createdAt: now(),
   };
   await db.insert(careerMasterRevisions).values(row);
+  await triggerDiscoveryRescore(userId);
   return { revision: row.revision };
 }
 
@@ -372,20 +429,154 @@ export async function createJob(userId: string, input: { company: string; title:
     }
   }
   const skipped: CompanyResearch = { status: 'skipped', background: '', sources: [], candidates: [], message: '尚未查询公司背景' };
+  const stamp = now();
+  const jdText = input.jd.trim();
+  const jdRevisions: JdRevision[] = [{ version: 1, jd: jdText, savedAt: stamp.toISOString() }];
   const row = {
     id: crypto.randomUUID(),
     userId,
     company: input.company.trim(),
     title: input.title.trim(),
-    jd: input.jd.trim(),
+    jd: jdText,
     link,
-    requirements: splitRequirements(input.jd),
+    requirements: splitRequirements(jdText),
+    jdRevisions,
     research: skipped,
-    createdAt: now(),
-    updatedAt: now(),
+    createdAt: stamp,
+    updatedAt: stamp,
   };
   await db.insert(careerJobs).values(row);
   return row;
+}
+
+export async function updateJob(
+  userId: string,
+  jobId: string,
+  input: {
+    company?: string;
+    title?: string;
+    jd?: string;
+    link?: string;
+    requirements?: Requirement[];
+  },
+) {
+  await dbReady;
+  const existing = await getJob(userId, jobId);
+  if (!existing) throw Object.assign(new Error('岗位不存在'), { status: 404 });
+
+  const company = input.company !== undefined ? input.company.trim() : existing.company;
+  const title = input.title !== undefined ? input.title.trim() : existing.title;
+  const jd = input.jd !== undefined ? input.jd.trim() : existing.jd;
+  const link = input.link !== undefined ? input.link.trim() : existing.link;
+  if (!company || !title || !jd) {
+    throw new Error('公司、岗位名称和岗位描述都要填写');
+  }
+  if (link) {
+    let parsed: URL;
+    try {
+      parsed = new URL(link);
+    } catch {
+      parsed = new URL('invalid:');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('招聘页链接请粘贴以 http:// 或 https:// 开头的完整网址，不需要可以留空');
+    }
+  }
+
+  const stamp = now();
+  const prevRevs: JdRevision[] =
+    Array.isArray(existing.jdRevisions) && existing.jdRevisions.length > 0
+      ? [...existing.jdRevisions]
+      : [
+          {
+            version: 1,
+            jd: existing.jd,
+            savedAt: existing.createdAt
+              ? new Date(existing.createdAt as unknown as string | number | Date).toISOString()
+              : stamp.toISOString(),
+          },
+        ];
+
+  const jdChanged = jd !== existing.jd;
+  const jdRevisions = jdChanged
+    ? [...prevRevs, { version: prevRevs.length + 1, jd, savedAt: stamp.toISOString() }]
+    : prevRevs;
+
+  let requirements: Requirement[];
+  if (Array.isArray(input.requirements)) {
+    requirements = input.requirements.map((r) => ({
+      id: r.id,
+      kind: r.kind === '硬性要求' || r.kind === '加分项' ? r.kind : '职责',
+      text: r.text,
+      concepts: Array.isArray(r.concepts) && r.concepts.length > 0 ? r.concepts : [...conceptsOf(r.text)],
+      manualKind: Boolean(r.manualKind),
+    }));
+  } else if (jdChanged) {
+    // Preserve user's manual kind classifications on unchanged requirement clauses
+    const manualById = new Map<string, Requirement['kind']>();
+    const manualByText = new Map<string, Requirement['kind']>();
+    for (const prevReq of existing.requirements ?? []) {
+      if (prevReq.manualKind) {
+        manualById.set(prevReq.id, prevReq.kind);
+        manualByText.set(prevReq.text, prevReq.kind);
+      }
+    }
+    requirements = splitRequirements(jd).map((req) => {
+      const override = manualById.get(req.id) ?? manualByText.get(req.text);
+      return override ? { ...req, kind: override, manualKind: true } : req;
+    });
+  } else {
+    requirements = existing.requirements ?? [];
+  }
+
+  await db
+    .update(careerJobs)
+    .set({
+      company,
+      title,
+      jd,
+      link,
+      requirements,
+      jdRevisions,
+      updatedAt: stamp,
+    })
+    .where(and(eq(careerJobs.id, jobId), eq(careerJobs.userId, userId)));
+
+  // Keep any linked discovered job in sync with edited requirements / JD, without touching finals
+  if (jdChanged || Array.isArray(input.requirements)) {
+    try {
+      const linked = await db
+        .select({ id: careerDiscoveredJobs.id })
+        .from(careerDiscoveredJobs)
+        .where(and(eq(careerDiscoveredJobs.linkedJobId, jobId), eq(careerDiscoveredJobs.userId, userId)));
+      if (linked.length > 0) {
+        const [{ scoreDiscoveredJob }, master] = await Promise.all([import('./discovery'), getMaster(userId)]);
+        const masterFacts = (master?.facts as Fact[] | undefined) ?? [];
+        const masterRevision = master?.revision ?? 0;
+        const score = scoreDiscoveredJob(jd, requirements, masterFacts);
+        for (const row of linked as Array<{ id: string }>) {
+          await db
+            .update(careerDiscoveredJobs)
+            .set({
+              jd,
+              requirements,
+              matchScore: score.matchScore,
+              fitLevel: score.fitLevel,
+              missingSkills: score.missingSkills,
+              highlights: score.highlights,
+              matchBreakdown: score.matchBreakdown,
+              scoredMasterRevision: masterRevision,
+              updatedAt: stamp,
+            })
+            .where(eq(careerDiscoveredJobs.id, row.id));
+        }
+      }
+    } catch {
+      // ignore optional sync errors
+    }
+  }
+
+  return await getJob(userId, jobId);
 }
 
 /** Looks the company up. A failure is a status on the job, never an error: the JD alone is enough to go on. */
@@ -874,6 +1065,7 @@ export async function generateDraftProposals(
     mode: 'batch' | 'single' | 'skill_fusion';
     factId?: string;
     style?: Exclude<ProposalStyle, 'batch' | 'skill_fusion'>;
+    deepReview?: boolean;
     skillName?: string;
     learnedText?: string;
   },
@@ -903,13 +1095,27 @@ export async function generateDraftProposals(
       if (!fact) throw new Error('找不到要改写的段落');
       const currentPick = current.picks.find((p) => p.factId === fact.id);
       const effectiveFact = currentPick ? { ...fact, text: currentPick.text } : fact;
-      const proposal = await suggestSingleProposal(model, effectiveFact, params.style ?? 'clear', {
-        company: job.company,
-        title: job.title,
-        jd: job.jd,
-      });
+      const siblingBullets = current.facts
+        .filter((f) => f.kind === 'bullet' && f.id !== fact.id && f.group === fact.group)
+        .map((f) => current.picks.find((p) => p.factId === f.id)?.text ?? f.text);
+      const proposal = await suggestSingleProposal(
+        model,
+        effectiveFact,
+        params.style ?? 'clear',
+        {
+          company: job.company,
+          title: job.title,
+          jd: job.jd,
+        },
+        {
+          deepReview: params.deepReview === true,
+          siblingBullets,
+        },
+      );
       generated = [proposal];
-      note = '已生成单句改写提案，请审阅后决定是否采纳';
+      note = params.deepReview
+        ? '已生成双轮审稿（起草+招聘官挑刺）改写提案，请审阅后决定是否采纳'
+        : '已生成单句改写提案，请审阅后决定是否采纳';
     } else {
       const quoted = current.facts.filter(
         (fact) => fact.kind === 'bullet' && current.picks.some((pick) => pick.factId === fact.id),
@@ -1897,26 +2103,103 @@ function formatMasterMarkdown(selectedFacts: Fact[]): string {
   for (const fact of selectedFacts) {
     if (fact.section !== lastSection) {
       if (lines.length > 0) lines.push('');
-      lines.push(`## ${fact.section}`);
+      lines.push(`# ${fact.section}`);
       lastSection = fact.section;
       lastGroup = '';
     }
     if (fact.kind === 'header') {
       lines.push('');
-      lines.push(`### ${fact.text}`);
+      lines.push(`## ${fact.text}`);
       lastGroup = fact.group;
       continue;
     }
     if (fact.section !== '基本信息' && fact.group && fact.group !== lastGroup && fact.group !== fact.section) {
-      lines.push(`### ${fact.group}`);
+      lines.push(`## ${fact.group}`);
       lastGroup = fact.group;
     }
-    lines.push(fact.kind === 'field' ? `- ${fact.text}` : `- ${fact.text}`);
+    lines.push(fact.kind === 'field' ? fact.text : `- ${fact.text}`);
   }
   return `${lines.join('\n').trim()}\n`;
 }
 
-/** Exports either the full master résumé or user-checked sections/items as PDF, Word, or Markdown. */
+/** Converts master résumé facts into standard JadeAI template sections & theme config. */
+export function buildMasterResumePayload(
+  facts: Fact[],
+  options: { template?: string; title?: string; sections?: string[]; factIds?: string[] } = {},
+): {
+  title: string;
+  template: string;
+  themeConfig: Record<string, unknown>;
+  sections: ResumeSection[];
+  factCount: number;
+} {
+  const selected = filterFactsForExport(facts, {
+    sections: options.sections,
+    factIds: options.factIds,
+  });
+  const picks: Pick[] = selected.map((f) => ({
+    factId: f.id,
+    text: f.text,
+    original: f.text,
+    reason: '母简历套用模板',
+    requirementIds: [],
+  }));
+  const targetRole =
+    facts.find((f) => f.kind === 'field' && f.group === '求职意向')?.text.replace(/^求职意向[：:]\s*/, '').trim() ||
+    '个人简历';
+  const nameFact = facts.find((f) => f.kind === 'field' && f.group === '姓名');
+  const fullName = nameFact ? nameFact.text.replace(/^姓名[：:]\s*/, '').trim() : '';
+  const defaultTitle = `${fullName ? `${fullName}_` : ''}母简历`;
+  const template = options.template?.trim() || DEFAULT_TEMPLATE;
+  const sections = buildSections(selected, picks, targetRole);
+  return {
+    title: options.title?.trim() || defaultTitle,
+    template,
+    themeConfig: { ...THEME_CONFIG },
+    sections,
+    factCount: selected.length,
+  };
+}
+
+/** Returns template-ready sections converted from the user's latest master résumé for live preview and creation. */
+export async function getMasterResumePreview(userId: string, template?: string) {
+  await dbReady;
+  const latest = await getMaster(userId);
+  const facts = (latest?.facts as Fact[] | undefined) ?? [];
+  const activeCount = facts.filter((f) => !f.archived).length;
+  if (!latest || activeCount === 0) {
+    return {
+      hasMaster: false,
+      title: '',
+      template: template?.trim() || DEFAULT_TEMPLATE,
+      themeConfig: { ...THEME_CONFIG },
+      sections: [] as ResumeSection[],
+      factCount: 0,
+    };
+  }
+  return {
+    hasMaster: true,
+    ...buildMasterResumePayload(facts, { template }),
+  };
+}
+
+function saveExportBytesToDir(baseName: string, ext: string, bytes: Buffer): { fileName: string; savedPath: string } {
+  const dir = exportsDir();
+  const preferredName = `${baseName}.${ext}`;
+  const preferredPath = join(dir, preferredName);
+  try {
+    writeFileSync(preferredPath, bytes);
+    return { fileName: preferredName, savedPath: preferredPath };
+  } catch {
+    const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+    const fallbackName = `${baseName}-${stamp}.${ext}`;
+    const fallbackPath = join(dir, fallbackName);
+    writeFileSync(fallbackPath, bytes);
+    return { fileName: fallbackName, savedPath: fallbackPath };
+  }
+}
+
+/** Exports either the full master résumé or user-checked sections/items as PDF, Word, or Markdown, persisting to career-exports. */
 export async function exportMasterResume(
   userId: string,
   options: {
@@ -1925,7 +2208,7 @@ export async function exportMasterResume(
     factIds?: string[];
     template?: string;
   },
-): Promise<{ bytes: Buffer; fileName: string; contentType: string }> {
+): Promise<{ bytes: Buffer; fileName: string; contentType: string; savedPath: string }> {
   await dbReady;
   const latest = await getMaster(userId);
   if (!latest) throw new Error('母简历为空，请先导入或添加内容后再导出');
@@ -1949,22 +2232,23 @@ export async function exportMasterResume(
 
   if (options.format === 'md') {
     const md = formatMasterMarkdown(selected);
+    const bytes = Buffer.from(md, 'utf8');
+    const saved = saveExportBytesToDir(baseName, 'md', bytes);
     return {
-      bytes: Buffer.from(md, 'utf8'),
-      fileName: `${baseName}.md`,
+      bytes,
+      fileName: saved.fileName,
+      savedPath: saved.savedPath,
       contentType: 'text/markdown; charset=utf-8',
     };
   }
 
-  const picks: Pick[] = selected
-    .filter((f) => f.kind !== 'header')
-    .map((f) => ({
-      factId: f.id,
-      text: f.text,
-      original: f.text,
-      reason: '母简历导出',
-      requirementIds: [],
-    }));
+  const picks: Pick[] = selected.map((f) => ({
+    factId: f.id,
+    text: f.text,
+    original: f.text,
+    reason: '母简历导出',
+    requirementIds: [],
+  }));
   const targetRole =
     allFacts.find((f) => f.kind === 'field' && f.group === '求职意向')?.text.replace(/^求职意向[：:]\s*/, '').trim() ||
     '个人简历';
@@ -1990,9 +2274,11 @@ export async function exportMasterResume(
   if (options.format === 'docx') {
     const { generateDocxBuffer } = await import('@/app/api/resume/[id]/export/docx');
     const bytes = await generateDocxBuffer(resumeObj);
+    const saved = saveExportBytesToDir(baseName, 'docx', bytes);
     return {
       bytes,
-      fileName: `${baseName}.docx`,
+      fileName: saved.fileName,
+      savedPath: saved.savedPath,
       contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     };
   }
@@ -2002,9 +2288,11 @@ export async function exportMasterResume(
     import('@/lib/pdf/generate-pdf'),
   ]);
   const bytes = await generatePdf(await generateHtml(resumeObj, true));
+  const saved = saveExportBytesToDir(baseName, 'pdf', bytes);
   return {
     bytes,
-    fileName: `${baseName}.pdf`,
+    fileName: saved.fileName,
+    savedPath: saved.savedPath,
     contentType: 'application/pdf',
   };
 }

@@ -1,9 +1,31 @@
 import type { Requirement } from './types';
 
 export type DiscoveryFitLevel = 'strong' | 'match' | 'cautious' | 'unfit' | 'unknown';
-export type DiscoveryJobStatus = 'new' | 'shortlisted' | 'imported' | 'applied' | 'ignored';
+export type DiscoveryJobStatus = 'new' | 'shortlisted' | 'imported' | 'greeted' | 'applied' | 'ignored';
 export type DiscoveryInterviewMode = 'any' | 'online' | 'onsite';
 export type DiscoveryGreetingPolicy = 'custom_message' | 'app_preset' | 'manual_only';
+
+export interface MatchEvidenceRef {
+  factId: string;
+  section: string;
+  group: string;
+  text: string;
+}
+
+export interface MatchSignal {
+  label: string;
+  status: 'evidenced' | 'unverified' | 'missing';
+  evidenceFacts: MatchEvidenceRef[];
+}
+
+export interface MatchBreakdownItem {
+  requirementId: string;
+  kind: Requirement['kind'];
+  text: string;
+  status: 'evidenced' | 'partial_unverified' | 'gap';
+  signals: MatchSignal[];
+  evidenceFacts: MatchEvidenceRef[];
+}
 
 export interface DiscoveryPlatformConfig {
   id: string;
@@ -134,6 +156,9 @@ export interface DiscoveredJobView {
   fitLevel: DiscoveryFitLevel;
   missingSkills: string[];
   highlights: string[];
+  matchBreakdown: MatchBreakdownItem[];
+  unverifiedThresholds: string[];
+  scoredMasterRevision: number;
   greetingDraft: string;
   status: DiscoveryJobStatus;
   filterReasons: string[];
@@ -158,6 +183,8 @@ export interface DiscoveryListResponse {
   items: DiscoveredJobView[];
   stats: DiscoveryStats;
   settings: DiscoverySettingsView;
+  masterRevision: number;
+  staleCount: number;
 }
 
 export interface RawDiscoveredJob {
@@ -191,6 +218,7 @@ export const DISCOVERY_STATUS_META: Record<DiscoveryJobStatus, { label: string; 
   new: { label: '待筛选', badge: 'bg-zinc-100 text-zinc-700' },
   shortlisted: { label: '已收藏', badge: 'bg-sky-50 text-sky-700' },
   imported: { label: '已转入改简历', badge: 'bg-indigo-50 text-indigo-700' },
+  greeted: { label: '已打招呼', badge: 'bg-cyan-50 text-cyan-700' },
   applied: { label: '已投递', badge: 'bg-emerald-50 text-emerald-700' },
   ignored: { label: '已忽略', badge: 'bg-zinc-100 text-zinc-400' },
 };
