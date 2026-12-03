@@ -17,6 +17,8 @@ import {
   type MatchEvidenceRef,
 } from '@/lib/career/discovery-types';
 import { DeliveryQueuePanel } from './delivery-queue-panel';
+import { CareerProfileDrawer } from './career-profile-drawer';
+import { DiscoveryVisualBoard } from './discovery-visual-board';
 
 type ImportTab = 'text' | 'file' | 'getjobs_db' | 'single';
 
@@ -27,6 +29,12 @@ export function DiscoverPage() {
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [includeFiltered, setIncludeFiltered] = useState(true);
+  const [activeLensId, setActiveLensId] = useState<string>('');
+  const [directionFilter, setDirectionFilter] = useState<string>('all');
+  const [quadrantFilter, setQuadrantFilter] = useState<string>('all');
+  const [tierFilter, setTierFilter] = useState<string>('all');
+  const [viewMode, setViewMode] = useState<'list' | 'cards'>('list');
+  const [showProfileDrawer, setShowProfileDrawer] = useState(false);
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -94,12 +102,19 @@ export function DiscoverPage() {
       if (statusFilter !== 'all') params.set('status', statusFilter);
       if (searchQuery.trim()) params.set('search', searchQuery.trim());
       if (!includeFiltered) params.set('includeFiltered', '0');
+      if (activeLensId) params.set('lensId', activeLensId);
+      if (directionFilter !== 'all') params.set('directionKey', directionFilter);
+      if (quadrantFilter !== 'all') params.set('quadrant', quadrantFilter);
+      if (tierFilter !== 'all') params.set('tier', tierFilter);
       const qs = params.toString() ? `?${params.toString()}` : '';
       const [res, queueRes] = await Promise.all([
         request<DiscoveryListResponse>(`/api/career/discovery${qs}`),
         request<DeliveryQueueResponse>('/api/career/delivery').catch(() => null),
       ]);
       setData(res);
+      if (!activeLensId && res.activeLensId) {
+        setActiveLensId(res.activeLensId);
+      }
       if (queueRes) setQueueData(queueRes);
       setError(null);
       setSelectedId((prev) => {
@@ -109,7 +124,7 @@ export function DiscoverPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载岗位发现池失败');
     }
-  }, [platformFilter, statusFilter, searchQuery, includeFiltered]);
+  }, [platformFilter, statusFilter, searchQuery, includeFiltered, activeLensId, directionFilter, quadrantFilter, tierFilter]);
 
   useEffect(() => {
     void load();
@@ -408,6 +423,34 @@ export function DiscoverPage() {
     }
   }
 
+  async function runSemanticReview(job: DiscoveredJobView) {
+    setBusyKey(`review:${job.id}`);
+    setError(null);
+    try {
+      const res = await post<{ mode: 'model' | 'local' }>(
+        `/api/career/discovery/${job.id}/review`,
+        { lensId: activeLensId || undefined },
+        hasModel() ? modelHeaders() : undefined,
+      );
+      setNotice(
+        res.mode === 'model'
+          ? `已完成「${job.title}」的 AI 深度语义匹配点评`
+          : `已按本地多维度规则完成「${job.title}」深度评估（配置 AI 模型后可获得模型级语义点评）`,
+      );
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'AI 语义点评失败');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function openJobInBuiltInBrowser(job: DiscoveredJobView) {
+    const api = window.jade?.discovery;
+    if (!api || !job.url) return;
+    await api.openLoginWindow({ platform: job.platform, url: job.url });
+  }
+
   async function saveGreetingDraft(id: string) {
     setBusyKey(`save-greeting:${id}`);
     try {
@@ -602,6 +645,13 @@ export function DiscoverPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowProfileDrawer(true)}
+            className="rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-sm font-medium text-indigo-800 hover:bg-indigo-100"
+          >
+            职业画像与评分视角
+          </button>
           <button
             type="button"
             onClick={() => setShowQueue((v) => !v)}
@@ -849,6 +899,37 @@ export function DiscoverPage() {
         </div>
       )}
 
+      {/* Visual Career Workbench Board */}
+      <DiscoveryVisualBoard
+        lenses={data?.lenses ?? []}
+        activeLensId={activeLensId || data?.activeLensId}
+        onSelectLens={(id) => setActiveLensId(id)}
+        summary={data?.visualSummary ?? null}
+        selectedDirection={directionFilter}
+        onSelectDirection={setDirectionFilter}
+        selectedQuadrant={quadrantFilter}
+        onSelectQuadrant={setQuadrantFilter}
+        selectedTier={tierFilter}
+        onSelectTier={setTierFilter}
+        selectedJobId={selectedId}
+        onSelectJob={(id) => setSelectedId(id)}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        onOpenProfileDrawer={() => setShowProfileDrawer(true)}
+        profileHeadline={data?.careerProfile?.stored.headline}
+        onSearchByDirection={(directionName) => {
+          setLiveKeyword(directionName);
+          if (data?.careerProfile?.stored.preferredCities[0]) {
+            setLiveCity(data.careerProfile.stored.preferredCities[0]);
+          }
+          setNotice(
+            hasDesktopDiscovery
+              ? `已将「${directionName}」填入桌面端实时采集搜索框，可直接点击「开始实时采集」。`
+              : `当前为浏览器预览模式，可按「${directionName}」筛选或导入对应岗位。`,
+          );
+        }}
+      />
+
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center gap-3 rounded-xl border border-zinc-200 bg-white p-3.5">
         <select
@@ -959,8 +1040,18 @@ export function DiscoverPage() {
                           {job.platformName}
                         </span>
                         <span className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${fit.badge}`}>
-                          {fit.label} {job.matchScore > 0 ? `${job.matchScore}分` : ''}
+                          {fit.label} {job.matchScore > 0 ? `实证 ${job.matchScore}` : ''}
                         </span>
+                        {job.lensEvaluation && (
+                          <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-800">
+                            综合 {job.lensEvaluation.compositeScore}
+                          </span>
+                        )}
+                        {job.lensEvaluation?.bestDirectionName && (
+                          <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] text-sky-800">
+                            {job.lensEvaluation.bestDirectionName}
+                          </span>
+                        )}
                         <span className={`rounded-full px-2 py-0.5 text-[11px] ${st.badge}`}>
                           {st.label}
                         </span>
@@ -976,6 +1067,35 @@ export function DiscoverPage() {
                       </div>
                     </div>
                   </div>
+
+                  {viewMode === 'cards' && job.lensEvaluation && (
+                    <div className="mt-2.5 grid grid-cols-4 gap-1.5 rounded-lg bg-zinc-50 p-2">
+                      {job.lensEvaluation.dimensions.map((d) => (
+                        <div key={d.id} className="space-y-1">
+                          <div className="flex items-center justify-between text-[10px] text-zinc-500">
+                            <span className="truncate">
+                              {d.id === 'resume_evidence'
+                                ? '实证'
+                                : d.id === 'direction_fit'
+                                  ? '方向'
+                                  : d.id === 'material_potential'
+                                    ? '潜力'
+                                    : '偏好'}
+                            </span>
+                            <span className="font-mono font-medium text-zinc-800">{d.score}</span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200">
+                            <div
+                              className={`h-full rounded-full ${
+                                d.isPotentialOnly ? 'bg-amber-500' : 'bg-zinc-900'
+                              }`}
+                              style={{ width: `${d.score}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   {job.filterReasons.length > 0 && (
                     <div className="mt-2 flex flex-wrap gap-1">
@@ -1063,6 +1183,119 @@ export function DiscoverPage() {
                     </button>
                   </div>
                 </div>
+
+                {/* Multi-Dimension Evaluation & AI Semantic Review */}
+                {selectedJob.lensEvaluation && (
+                  <div className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-semibold text-zinc-900">
+                          4 维评分拆解（{selectedJob.lensEvaluation.lensName}）
+                        </span>
+                        <span className="rounded-full bg-zinc-900 px-2.5 py-0.5 text-[11px] font-semibold text-white">
+                          综合 {selectedJob.lensEvaluation.compositeScore} 分
+                        </span>
+                        <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-800">
+                          母简历硬凭证 {selectedJob.lensEvaluation.resumeEvidenceScore} 分
+                        </span>
+                        <span className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] text-sky-800">
+                          方向：{selectedJob.lensEvaluation.bestDirectionName}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busyKey === `review:${selectedJob.id}`}
+                        onClick={() => void runSemanticReview(selectedJob)}
+                        className="rounded-lg border border-indigo-300 bg-white px-2.5 py-1 text-xs font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+                      >
+                        {busyKey === `review:${selectedJob.id}`
+                          ? 'AI 点评中…'
+                          : selectedJob.lensEvaluation.aiReview
+                            ? '重新 AI 语义点评'
+                            : '运行 AI 语义点评'}
+                      </button>
+                    </div>
+
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {selectedJob.lensEvaluation.dimensions.map((dim) => (
+                        <div
+                          key={dim.id}
+                          className="rounded-lg border border-zinc-200 bg-white p-2.5 text-xs space-y-1"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-medium text-zinc-800">
+                              {dim.label}
+                              {dim.isPotentialOnly && (
+                                <span className="ml-1 rounded bg-amber-100 px-1 py-0.5 text-[10px] text-amber-800">
+                                  仅潜力参考
+                                </span>
+                              )}
+                            </span>
+                            <span className="font-mono font-semibold text-zinc-900">
+                              {dim.score}（权重 {dim.weight}）
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
+                            <div
+                              className={`h-full rounded-full ${
+                                dim.isPotentialOnly ? 'bg-amber-500' : 'bg-zinc-900'
+                              }`}
+                              style={{ width: `${dim.score}%` }}
+                            />
+                          </div>
+                          <div className="text-[11px] text-zinc-500">{dim.summary}</div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {selectedJob.lensEvaluation.aiReview && (
+                      <div className="rounded-lg border border-indigo-200 bg-white p-3 text-xs space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-indigo-900">
+                            AI 深度语义点评：{selectedJob.lensEvaluation.aiReview.verdictLabel}
+                          </span>
+                          <span className="text-[11px] text-zinc-400">
+                            评分微调 {selectedJob.lensEvaluation.aiReview.scoreAdjustment >= 0 ? '+' : ''}
+                            {selectedJob.lensEvaluation.aiReview.scoreAdjustment} ·{' '}
+                            {selectedJob.lensEvaluation.aiReview.modelUsed}
+                          </span>
+                        </div>
+                        <p className="text-zinc-700 leading-relaxed">
+                          {selectedJob.lensEvaluation.aiReview.rationale}
+                        </p>
+                        {selectedJob.lensEvaluation.aiReview.suggestedAngle && (
+                          <div className="rounded bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-indigo-900">
+                            <strong>切入策略：</strong>
+                            {selectedJob.lensEvaluation.aiReview.suggestedAngle}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {selectedJob.lensEvaluation.recommendedMaterials.length > 0 && (
+                      <div className="rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-xs space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="font-medium text-amber-900">
+                            可补缺口的公司/行业参考素材（严格隔离：仅作准备参考，不冒充实绩）
+                          </span>
+                          <Link
+                            href="/career/materials"
+                            className="text-[11px] text-amber-800 underline hover:text-amber-950"
+                          >
+                            打开素材库 →
+                          </Link>
+                        </div>
+                        <ul className="space-y-1 text-[11px] text-amber-950">
+                          {selectedJob.lensEvaluation.recommendedMaterials.map((mat) => (
+                            <li key={mat.id}>
+                              • <strong>{mat.title}</strong>（{mat.reason}）
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Match & Skill Gap */}
                 {selectedJob.unverifiedThresholds.length > 0 && (
@@ -1201,14 +1434,25 @@ export function DiscoverPage() {
                     <div className="text-sm font-semibold text-zinc-900">手动投递辅助区</div>
                     <div className="flex flex-wrap gap-2">
                       {selectedJob.url ? (
-                        <a
-                          href={selectedJob.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50"
-                        >
-                          1. 打开原岗位页 ↗
-                        </a>
+                        <>
+                          {hasDesktopDiscovery && (
+                            <button
+                              type="button"
+                              onClick={() => void openJobInBuiltInBrowser(selectedJob)}
+                              className="rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-900 hover:bg-sky-100"
+                            >
+                              在内置浏览窗打开 ↗
+                            </button>
+                          )}
+                          <a
+                            href={selectedJob.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50"
+                          >
+                            1. 打开原岗位页 ↗
+                          </a>
+                        </>
                       ) : (
                         <span className="self-center text-xs text-zinc-400">（暂无原链接）</span>
                       )}
@@ -1801,6 +2045,16 @@ export function DiscoverPage() {
           </div>
         </div>
       )}
+
+      <CareerProfileDrawer
+        open={showProfileDrawer}
+        onClose={() => setShowProfileDrawer(false)}
+        profile={data?.careerProfile ?? null}
+        lenses={data?.lenses ?? []}
+        activeLensId={activeLensId || data?.activeLensId}
+        onSelectLens={(id) => setActiveLensId(id)}
+        onRefresh={load}
+      />
     </div>
   );
 }

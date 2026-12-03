@@ -374,7 +374,7 @@ export async function suggestBatchProposals(
   }
 }
 
-const STYLE_INSTRUCTIONS: Record<Exclude<ProposalStyle, 'batch' | 'skill_fusion'>, string> = {
+const STYLE_INSTRUCTIONS: Record<Exclude<ProposalStyle, 'batch' | 'skill_fusion' | 'investigate'>, string> = {
   clear: '精炼去冗余，保留核心动作、范围和数字，使其更干脆利落',
   quantify: '突出已有数字、规模、频次或效率结果（绝对不能编造新数字；若原句无数字则强化客观范围与交付物）',
   star: '按 STAR（情境/任务-行动-结果）逻辑梳理因果链，不新增虚构细节',
@@ -385,7 +385,7 @@ const STYLE_INSTRUCTIONS: Record<Exclude<ProposalStyle, 'batch' | 'skill_fusion'
 export async function suggestSingleProposal(
   model: LanguageModel,
   fact: Fact,
-  style: Exclude<ProposalStyle, 'batch' | 'skill_fusion'>,
+  style: Exclude<ProposalStyle, 'batch' | 'skill_fusion' | 'investigate'>,
   jobContext: { company: string; title: string; jd: string },
   options: { deepReview?: boolean; direction?: DirectionContext; siblingBullets?: string[] } = {},
 ): Promise<RewriteProposal> {

@@ -1,4 +1,10 @@
 import type { Requirement } from './types';
+import type {
+  CareerProfileView,
+  DiscoveryVisualSummary,
+  JobLensEvaluation,
+  MatchLensView,
+} from './matching/types';
 
 export type DiscoveryFitLevel = 'strong' | 'match' | 'cautious' | 'unfit' | 'unknown';
 export type DiscoveryJobStatus = 'new' | 'shortlisted' | 'imported' | 'greeted' | 'applied' | 'ignored';
@@ -166,6 +172,8 @@ export interface DiscoveredJobView {
   latestDraftId: string | null;
   latestFinalId: string | null;
   sourceMeta: Record<string, unknown>;
+  /** Active lens evaluation (multi-dimensional score + potential + quadrant); optional additive field. */
+  lensEvaluation?: JobLensEvaluation;
   createdAt: string;
   updatedAt: string;
 }
@@ -185,6 +193,11 @@ export interface DiscoveryListResponse {
   settings: DiscoverySettingsView;
   masterRevision: number;
   staleCount: number;
+  /** Pluggable scoring lenses & visual workbench summary (v0.10.0). */
+  activeLensId?: string;
+  lenses?: MatchLensView[];
+  visualSummary?: DiscoveryVisualSummary;
+  careerProfile?: CareerProfileView;
 }
 
 export interface RawDiscoveredJob {

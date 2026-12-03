@@ -1,6 +1,6 @@
 # CareerWorkbench（岗位简历工作台）— AGENTS.md
 
-面向求职者的桌面端个人岗位简历工作台（Electron 43.3.0 + Next.js 16.1.6 Standalone + SQLite WAL），当前版本 **`v0.8.1`**。核心闭环：**母简历卡片库（分点/预览微调/协同优化/套用模板与导出自动打开文件夹） → 求职方向与外部素材池（物理隔离+学习反哺） → 岗位自动发现与采集（子句拆解+证据化匹配+自动重算） → JD 原地修订与双轮审稿提案 → 零乱码导出 → 事实对齐投递队列与台账 → 技能成长反哺简历**。
+面向求职者的桌面端个人岗位简历工作台（Electron 43.3.0 + Next.js 16.1.6 Standalone + SQLite WAL），当前版本 **`v0.10.2`**。核心闭环：**母简历卡片库（分点/预览微调/各板块内联新增+AI一键转格式/协同优化/套用模板与导出自动打开文件夹） → 求职方向与外部素材池（物理隔离+学习反哺） → 统一职业画像 + 可插拔 4 维评分视角与可视化搜岗工作台（BossClaw 象限/漏斗/AI 语义点评） → 统一 AI 提示词中心与「优化表达 / 按岗补经历」双路径查证（主张级出处+防外部指标偷渡+口径防越界） → 零乱码导出 → 事实对齐投递队列与台账 → 技能成长反哺简历**。
 
 ---
 
@@ -11,19 +11,19 @@
   * 本地数据目录位于 `%APPDATA%\CareerWorkbench`（`jade.db` SQLite WAL + `jade-settings.json` + `career-exports/`），覆盖安装时自动保留用户数据。
   * **本地岗位采集与半自动投递（`electron/main/discovery/` + [electron/main/ipc/discovery.ts](electron/main/ipc/discovery.ts)）**：[manager.ts](electron/main/discovery/manager.ts)、[delivery-scripts.ts](electron/main/discovery/delivery-scripts.ts) 与插件化渠道适配器（[registry.ts](electron/main/discovery/adapters/registry.ts)、[boss.ts](electron/main/discovery/adapters/boss.ts)、[liepin.ts](electron/main/discovery/adapters/liepin.ts)、[generic.ts](electron/main/discovery/adapters/generic.ts)），通过独立登录态浏览器窗口采集岗位并支持“逐条核准/手动验证闸门”投递与打招呼。
 * **核心领域逻辑（`src/lib/career/`）**：
-  * **母简历解析与合并**：[structure.ts](src/lib/career/structure.ts)（支持 `#`–`####`、多种列表符、缩进续行与无前缀 `小标题：正文` 识别）、[master.ts](src/lib/career/master.ts)（多版本合并、出处追踪、数字/职称/日期/联系方式冲突裁决）、[docx.ts](src/lib/career/docx.ts) / [pdf.ts](src/lib/career/pdf.ts)。
+  * **母简历解析与合并**：[structure.ts](src/lib/career/structure.ts)（支持 `#`–`####`、多种列表符、缩进续行与无前缀 `小标题：正文` 识别）、[section-schemas.ts](src/lib/career/section-schemas.ts) / [section-schema-meta.ts](src/lib/career/section-schema-meta.ts)（分章节字段/经历/扁平 3 模式预设 + AI 一键转规范格式）、[master.ts](src/lib/career/master.ts)（多版本合并、出处追踪、数字/职称/日期/联系方式冲突裁决）、[docx.ts](src/lib/career/docx.ts) / [pdf.ts](src/lib/career/pdf.ts)。
   * **求职方向与参考素材池**：[materials-types.ts](src/lib/career/materials-types.ts)、[materials.ts](src/lib/career/materials.ts) —— 5 类内置 PM 方向预设 + 用户自定义方向增删；公司/行业资料（如 `company_materials_index.json`）物理隔离存储，支持确定性推荐及 `学习记录 → 技能成长 → 内化到母简历（可选） → 岗位稿 skill_fusion 重构` 闭环。
-  * **岗位发现与投递台账**：[discovery.ts](src/lib/career/discovery.ts)、[discovery-types.ts](src/lib/career/discovery-types.ts)、[greeting.ts](src/lib/career/greeting.ts)、[delivery.ts](src/lib/career/delivery.ts)、[delivery-types.ts](src/lib/career/delivery-types.ts)（预检、排队、结果回填）、[applications.ts](src/lib/career/applications.ts)（严格区分 `greeted` 已打招呼、`platform_resume` 已发平台简历、`attachment_sent` 已发附件与 `closed` 已结束，未发简历不填投递日期、未确认不自动绑定定稿附件）、[growth.ts](src/lib/career/growth.ts)。
-  * **JD 匹配与 AI 去味引擎**：[jd.ts](src/lib/career/jd.ts)（逐子句分别判断硬性要求/职责/加分项 + 支持手工改分类）、[discovery.ts](src/lib/career/discovery.ts)（证据化 `matchBreakdown`：区分有证据技能与待核实年限/学历门槛，母简历更新自动/一键重算匹配分）、[engine.ts](src/lib/career/engine.ts)、[model.ts](src/lib/career/model.ts) —— 含 `DE_AI_WRITING_RULES`（禁 AI 套话）、方向画像联动改写、可选 `Drafter → Reviewer` 招聘官双轮审稿与面试追问预测、整段经历协同优化（`optimizeExperienceGroup`）、外部 JD `<untrusted_jd_data>` 防注入隔离，以及含 `jd_verbatim_copy`（疑似照搬 JD 原句）在内的 9 类风控红标检查。
-  * **渲染、服务与迁移备份**：[render.ts](src/lib/career/render.ts)、[templates.ts](src/lib/career/templates.ts)、[service.ts](src/lib/career/service.ts)（支持岗位原地更新与 `jdRevisions` 修订历史且定稿永久冻结原 JD、预编辑 `facts` 预览直导、双编辑器修订同步、整份/多选分段导出）、[http.ts](src/lib/career/http.ts)、[transfer.ts](src/lib/career/transfer.ts)（`v3 career-workbench/bundle` 全量包覆盖全部 11 张 `career_*` 业务表并逐类展示数量，兼容 v1/v2）、[file-check.ts](src/lib/career/file-check.ts) / [export-text.ts](src/lib/career/export-text.ts)（ToUnicode 康熙部首检测）。
+  * **岗位发现与投递台账**：[discovery.ts](src/lib/career/discovery.ts)、[discovery-types.ts](src/lib/career/discovery-types.ts)、[matching/](src/lib/career/matching/evaluator.ts)（统一职业画像、4 套内置评分视角预设 + 自定义扩展、4 维独立计分与素材隔离、可视化象限/漏斗与单岗 AI 语义点评）、[greeting.ts](src/lib/career/greeting.ts)、[delivery.ts](src/lib/career/delivery.ts)、[delivery-types.ts](src/lib/career/delivery-types.ts)（预检、排队、结果回填）、[applications.ts](src/lib/career/applications.ts)（严格区分 `greeted` 已打招呼、`platform_resume` 已发平台简历、`attachment_sent` 已发附件与 `closed` 已结束，未发简历不填投递日期、未确认不自动绑定定稿附件）、[growth.ts](src/lib/career/growth.ts)。
+  * **JD 匹配与 AI 去味引擎**：[jd.ts](src/lib/career/jd.ts)（逐子句分别判断硬性要求/职责/加分项 + 支持手工改分类）、[discovery.ts](src/lib/career/discovery.ts)（证据化 `matchBreakdown`：区分有证据技能与待核实年限/学历门槛，母简历更新自动/一键重算匹配分）、[duplicate-check.ts](src/lib/career/duplicate-check.ts)（工作经历 vs 项目经历跨栏重合检测）、[engine.ts](src/lib/career/engine.ts)、[model.ts](src/lib/career/model.ts)、[optimizer/](src/lib/career/optimizer/runner.ts)（含 6 套内置 PM 提示词包与自定义扩展、6 条口径与分母归因规则、3 类业务/场站转产品追问链、双库分开召回 + 案例术语反查、`优化表达`快路径与`按岗补经历`3 步查证状态机、11 类风控红标含 `external_metric_leak` 与 `ungrounded_claim`、以及严重红标自动纠偏回炉）。
+  * **渲染、服务与迁移备份**：[render.ts](src/lib/career/render.ts)、[templates.ts](src/lib/career/templates.ts)、[service.ts](src/lib/career/service.ts)（支持岗位原地更新与 `jdRevisions` 修订历史且定稿永久冻结原 JD、预编辑 `facts` 预览直导、双编辑器修订同步、整份/多选分段导出）、[http.ts](src/lib/career/http.ts)、[transfer.ts](src/lib/career/transfer.ts)（`v3 career-workbench/bundle` 全量包覆盖全部 13 张 `career_*` 业务表含提示词库、职业画像与评分视角并逐类展示数量，兼容 v1/v2）、[file-check.ts](src/lib/career/file-check.ts) / [export-text.ts](src/lib/career/export-text.ts)（ToUnicode 康熙部首检测）。
 * **工作台页面（`src/app/[locale]/career/` 与 `src/components/career/`）**：
   * **7 个主导航页签**（定义于 [career-tabs.tsx](src/components/career/career-tabs.tsx)）：`母简历`（`/career/master`）、`方向与素材`（`/career/materials`）、`岗位发现`（`/career/discover`）、`新建岗位`（`/career/new`）、`岗位版本`（`/career/jobs`）、`投递台账`（`/career/applications`）、`技能成长`（`/career/growth`）。
-  * **母简历工作区**：[master-page.tsx](src/components/career/master-page.tsx)（导入前树状结构核对与 `并入上条/改标题/排除` 微调、经历分组卡片、小标题加粗、单条/整段优化）、[experience-optimizer.tsx](src/components/career/experience-optimizer.tsx)（5 种内置风格 + 规则查看/复制/编辑与 JSON 导入导出 + 目标方向视角 + 双轮审稿）。
-  * **岗位精修工作区**：[draft-page.tsx](src/components/career/draft-page.tsx)、[draft-editor.tsx](src/components/career/draft-editor.tsx)（三栏布局：母简历素材 | JD 要求与提案 | 实时预览导出）、[delivery-queue-panel.tsx](src/components/career/delivery-queue-panel.tsx)。
-* **可扩展 AI 设置**：[settings-store.ts](src/stores/settings-store.ts)、[settings-dialog.tsx](src/components/settings/settings-dialog.tsx)、[provider.ts](src/lib/ai/provider.ts)
+  * **母简历工作区**：[master-page.tsx](src/components/career/master-page.tsx)（导入前树状结构核对与 `并入上条/改标题/排除` 微调、全板块行内 `+ 新增` 与 [section-adder.tsx](src/components/career/section-adder.tsx) AI 一键格式转换、经历分组卡片、小标题加粗、单条/整段优化）、[experience-optimizer.tsx](src/components/career/experience-optimizer.tsx)（接入提示词库方案、共用「本次用料」抽屉、Prompt 预览、目标方向视角与双轮审稿）。
+  * **岗位精修工作区**：[draft-page.tsx](src/components/career/draft-page.tsx)、[draft-editor.tsx](src/components/career/draft-editor.tsx)（三栏布局：母简历素材 | JD 要求「按岗补经历」单点追问与主张级提案 | 实时预览导出）、[delivery-queue-panel.tsx](src/components/career/delivery-queue-panel.tsx)。
+* **可扩展 AI 设置**：[settings-store.ts](src/stores/settings-store.ts)、[settings-dialog.tsx](src/components/settings/settings-dialog.tsx)（含「AI 提示词库」Tab）、[provider.ts](src/lib/ai/provider.ts)
   * 采用 **内置预设（OpenAI / DeepSeek / Anthropic / Google Gemini）+ 用户自定义添加供应商** 架构，支持自定义协议、Base URL、API Key、模型列表及 `localhost` 免 Key 本地模型。
 * **数据库（`src/lib/db/` 与 `drizzle/migrations/`）**：
-  * SQLite Schema 在 [schema.ts](src/lib/db/schema.ts) 与 [schema-career.ts](src/lib/db/schema-career.ts)（含 11 张 `career_*` 业务表），最新迁移为 [0014_career_job_revisions_and_match.sql](drizzle/migrations/0014_career_job_revisions_and_match.sql)（需同步维护 [drizzle/migrations/meta/_journal.json](drizzle/migrations/meta/_journal.json)）；[pg-schema.ts](src/lib/db/pg-schema.ts) 仅用于 `drizzle:pg`，SQLite 运行时不引用。
+  * SQLite Schema 在 [schema.ts](src/lib/db/schema.ts) 与 [schema-career.ts](src/lib/db/schema-career.ts)（含 13 张 `career_*` 业务表），最新迁移为 [0016_career_profile_and_lenses.sql](drizzle/migrations/0016_career_profile_and_lenses.sql)（需同步维护 [drizzle/migrations/meta/_journal.json](drizzle/migrations/meta/_journal.json)）；[pg-schema.ts](src/lib/db/pg-schema.ts) 仅用于 `drizzle:pg`，SQLite 运行时不引用。
 
 ---
 
@@ -32,7 +32,7 @@
 1. **功能拓展优先采用“内置预设 + 自定义扩展/插件化”**：
    * 新增模型供应商、优化风格、求职方向、招聘平台适配器或导出模板时，统一设计为“内置预设 + 用户可扩展/配置”，避免硬编码单一固定选项。
 2. **每次功能迭代同步递增版本号**：
-   * 哪怕小改动或补丁修复，提交前都必须递增 [package.json](package.json) 的 `version`（当前 `0.8.1`；同步反映在窗口标题栏与安装包文件名）。
+   * 哪怕小改动或补丁修复，提交前都必须递增 [package.json](package.json) 的 `version`（当前 `0.10.2`；同步反映在窗口标题栏与安装包文件名）。
 3. **构建与样式严格保持离线可用**：
    * [layout.tsx](src/app/layout.tsx) 严禁重新引入 `next/font/google` 等构建期外网字体抓取；界面字体栈统一由 [globals.css](src/app/globals.css) 中本地系统字体变量定义。
 4. **PDF 中文字体防乱码不可退化**：

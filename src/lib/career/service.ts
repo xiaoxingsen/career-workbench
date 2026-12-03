@@ -24,11 +24,13 @@ import { conceptsOf } from './lexicon';
 import { tailor } from './engine';
 import { buildSections, plainText, type ResumeSection } from './render';
 import { researchCompany } from './research';
-import { inspectRewriteRisks, suggestBatchProposals, suggestSingleProposal, suggestSkillFusionProposals } from './model';
+import { inspectRewriteRisks, suggestBatchProposals, suggestSkillFusionProposals } from './model';
+import { runFastOptimize, prepareInvestigate, executeInvestigateRun } from './optimizer/runner';
+import { listTargetDirections } from './materials';
 import { canonicalSection, parseEntryMeta } from './structure';
 import { parseProjectDoc, looksLikeProjectDoc } from './project-doc';
 import { detectDelivery, extractNumbers, similarity, stableFactId } from './text';
-import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type JdRevision, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type RewriteProposal } from './types';
+import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type DraftClarification, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type JdRevision, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type RewriteProposal } from './types';
 import type { InterviewerConfig } from '@/types/interview';
 
 /**
@@ -304,22 +306,37 @@ export interface AppendInput {
   group: string;
   text: string;
   /** `header` when the text is a new experience heading ("岗位｜单位　2026.01—至今"). */
-  kind?: 'bullet' | 'header';
+  kind?: 'bullet' | 'header' | 'field';
 }
 
-/** Adds one paragraph the user typed. It is theirs, so it is confirmed, and marked as not from a file. */
-export async function appendParagraph(userId: string, input: AppendInput) {
-  await dbReady;
-  const text = input.text.trim();
-  if (!text) throw new Error('段落内容不能为空');
-  const latest = await getMaster(userId);
-  const current = latest?.revision ?? 0;
-  if (input.baseRevision !== current) throw revisionConflict(current);
-  const existing = (latest?.facts as Fact[]) ?? [];
-  const kind = input.kind ?? 'bullet';
-  const section = canonicalSection(input.section.trim());
-  const group = input.group.trim() || section;
-  const fact: Fact = {
+export interface AppendBatchItem {
+  section: string;
+  group?: string;
+  text: string;
+  kind?: 'bullet' | 'header' | 'field';
+}
+
+function buildManualFact(item: AppendBatchItem, fallbackGroup: string): Fact {
+  const section = canonicalSection(item.section.trim());
+  const rawText = item.text.trim();
+  const isBasic = section === '基本信息';
+  const kind: Fact['kind'] = item.kind ?? (isBasic ? 'field' : 'bullet');
+  let group = (item.group ?? '').trim();
+  let text = rawText;
+
+  if (kind === 'field') {
+    const m = /^([^：:]{1,12})[：:]\s*(.+)$/.exec(rawText);
+    if (!group) {
+      group = m ? m[1].trim() : '基本信息';
+    }
+    if (!m && group && group !== '基本信息') {
+      text = `${group}：${rawText}`;
+    }
+  } else {
+    group = group || fallbackGroup || section;
+  }
+
+  return {
     id: stableFactId(section, group, kind, text),
     section,
     group,
@@ -334,19 +351,69 @@ export async function appendParagraph(userId: string, input: AppendInput) {
     sources: [{ file: '手工添加', location: '母简历页' }],
     ...(kind === 'header' ? { entry: parseEntryMeta(text) ?? undefined } : {}),
   };
-  const canonical = canonicalize([...existing.map((item) => ({ ...item })), fact]);
+}
+
+/** Batch-adds formatted paragraphs/fields for a section into one revision. */
+export async function appendParagraphs(
+  userId: string,
+  input: { baseRevision: number; items: AppendBatchItem[] },
+) {
+  await dbReady;
+  const cleaned = input.items
+    .map((item) => ({ ...item, section: item.section.trim(), text: item.text.trim() }))
+    .filter((item) => item.section && item.text);
+  if (cleaned.length === 0) throw new Error('段落内容不能为空');
+
+  const latest = await getMaster(userId);
+  const current = latest?.revision ?? 0;
+  if (input.baseRevision !== current) throw revisionConflict(current);
+  const existing = (latest?.facts as Fact[]) ?? [];
+
+  let activeGroupBySection = '';
+  let activeSection = '';
+  const newFacts: Fact[] = [];
+
+  for (const item of cleaned) {
+    const sec = canonicalSection(item.section);
+    if (sec !== activeSection) {
+      activeSection = sec;
+      activeGroupBySection = '';
+    }
+    const fact = buildManualFact(item, activeGroupBySection);
+    if (fact.kind === 'header') {
+      activeGroupBySection = fact.text;
+    }
+    newFacts.push(fact);
+  }
+
+  const canonical = canonicalize([...existing.map((item) => ({ ...item })), ...newFacts]);
+  const summaryLabel = newFacts[0]?.text.slice(0, 30) ?? '';
+  const note =
+    newFacts.length === 1
+      ? `新增段落：${summaryLabel}`
+      : `新增 ${newFacts.length} 条（${newFacts[0]?.section ?? ''}：${summaryLabel}）`;
+
   const row = {
     id: crypto.randomUUID(),
     userId,
     revision: current + 1,
     facts: canonical.facts,
     conflicts: canonical.conflicts,
-    note: `新增段落：${text.slice(0, 30)}`,
+    note,
     createdAt: now(),
   };
   await db.insert(careerMasterRevisions).values(row);
   await triggerDiscoveryRescore(userId);
-  return { revision: row.revision, factId: fact.id };
+  return { revision: row.revision, factIds: newFacts.map((f) => f.id) };
+}
+
+/** Adds one paragraph the user typed. It is theirs, so it is confirmed, and marked as not from a file. */
+export async function appendParagraph(userId: string, input: AppendInput) {
+  const res = await appendParagraphs(userId, {
+    baseRevision: input.baseRevision,
+    items: [input],
+  });
+  return { revision: res.revision, factId: res.factIds[0] };
 }
 
 function revisionConflict(serverRevision: number) {
@@ -1064,10 +1131,18 @@ export async function generateDraftProposals(
   params: {
     mode: 'batch' | 'single' | 'skill_fusion';
     factId?: string;
-    style?: Exclude<ProposalStyle, 'batch' | 'skill_fusion'>;
+    style?: Exclude<ProposalStyle, 'batch' | 'skill_fusion' | 'investigate'>;
     deepReview?: boolean;
     skillName?: string;
     learnedText?: string;
+    promptPackId?: string;
+    customInstruction?: string;
+    directionId?: string;
+    contextFactIds?: string[];
+    materialIds?: string[];
+    includeGlobalSkeleton?: boolean;
+    autoRetryOnSevereRisk?: boolean;
+    previewPromptOnly?: boolean;
   },
   model?: LanguageModel,
 ) {
@@ -1080,6 +1155,20 @@ export async function generateDraftProposals(
   let generated: RewriteProposal[] = [];
   let note = '';
 
+  const directions = params.directionId ? await listTargetDirections(userId) : [];
+  const chosenDir = params.directionId
+    ? directions.find((d) => d.id === params.directionId || d.key === params.directionId)
+    : undefined;
+  const directionCtx = chosenDir
+    ? {
+        key: chosenDir.key,
+        name: chosenDir.name,
+        focusKeywords: chosenDir.focusKeywords,
+        prioritySkills: chosenDir.prioritySkills,
+        pitchHint: chosenDir.pitchHint,
+      }
+    : undefined;
+
   if (params.mode === 'skill_fusion') {
     generated = await suggestSkillFusionProposals(model, {
       skillName: params.skillName || '新学技能',
@@ -1088,42 +1177,90 @@ export async function generateDraftProposals(
       job: { company: job.company, title: job.title, jd: job.jd, requirements: job.requirements },
     });
     note = generated.length > 0 ? `已生成 ${generated.length} 条技能融合提案` : '暂无可融合的提案';
-  } else {
-    if (!model) throw new Error('请先在右上角「设置」中配置模型密钥后再生成改写提案');
-    if (params.mode === 'single') {
-      const fact = current.facts.find((f) => f.id === params.factId);
-      if (!fact) throw new Error('找不到要改写的段落');
-      const currentPick = current.picks.find((p) => p.factId === fact.id);
-      const effectiveFact = currentPick ? { ...fact, text: currentPick.text } : fact;
-      const siblingBullets = current.facts
-        .filter((f) => f.kind === 'bullet' && f.id !== fact.id && f.group === fact.group)
-        .map((f) => current.picks.find((p) => p.factId === f.id)?.text ?? f.text);
-      const proposal = await suggestSingleProposal(
-        model,
-        effectiveFact,
-        params.style ?? 'clear',
-        {
-          company: job.company,
-          title: job.title,
-          jd: job.jd,
-        },
-        {
-          deepReview: params.deepReview === true,
-          siblingBullets,
-        },
-      );
-      generated = [proposal];
-      note = params.deepReview
+  } else if (params.mode === 'single') {
+    const fact = current.facts.find((f) => f.id === params.factId);
+    if (!fact) throw new Error('找不到要改写的段落');
+    const currentPick = current.picks.find((p) => p.factId === fact.id);
+    const effectiveFact = currentPick ? { ...fact, text: currentPick.text } : fact;
+    const siblingBullets = current.facts
+      .filter((f) => f.kind === 'bullet' && f.id !== fact.id && f.group === fact.group)
+      .map((f) => current.picks.find((p) => p.factId === f.id)?.text ?? f.text);
+
+    const STYLE_HINTS: Record<'clear' | 'quantify' | 'star' | 'jd', string> = {
+      clear: '精炼去冗余，保留核心动作、范围和数字，使其更干脆利落',
+      quantify: '突出已有数字、规模、频次或效率结果（绝对不能编造新数字；若原句无数字则强化客观范围与交付物）',
+      star: '按 STAR（情境/任务-行动-结果）逻辑梳理因果链，不新增虚构细节',
+      jd: '贴合目标岗位 JD 用词与考察重点调整表述，不夸大职责边界',
+    };
+    const fastOut = await runFastOptimize({
+      userId,
+      model,
+      targetFact: effectiveFact,
+      allFacts: current.facts,
+      siblingBullets,
+      contextFactIds: params.contextFactIds,
+      materialIds: params.materialIds,
+      clarifications: current.overrides.clarifications,
+      promptPackId: params.promptPackId,
+      direction: directionCtx,
+      jdText: job.jd,
+      jobLabel: `${job.company} · ${job.title}`,
+      styleHint: params.style ? STYLE_HINTS[params.style] : undefined,
+      customInstruction: params.customInstruction,
+      deepReview: params.deepReview,
+      includeGlobalSkeleton: params.includeGlobalSkeleton,
+      autoRetryOnSevereRisk: params.autoRetryOnSevereRisk,
+      previewPromptOnly: params.previewPromptOnly,
+    });
+
+    if (params.previewPromptOnly) {
+      return {
+        draft: current,
+        generated: [],
+        note: 'Prompt 预览模式',
+        previewPrompt: fastOut.previewPrompt,
+        estimatedChars: fastOut.estimatedChars,
+        promptPackName: fastOut.promptPackName,
+        usedMaterials: fastOut.usedMaterials,
+      };
+    }
+
+    const proposal: RewriteProposal = {
+      id: crypto.randomUUID(),
+      factId: fact.id,
+      style: params.style ?? 'clear',
+      section: fact.section,
+      group: fact.group,
+      original: effectiveFact.text,
+      suggested: fastOut.suggested,
+      reason: fastOut.reason,
+      ...(fastOut.reviewerCritique ? { reviewerCritique: fastOut.reviewerCritique } : {}),
+      ...(fastOut.interviewQuestion ? { interviewQuestion: fastOut.interviewQuestion } : {}),
+      ...(fastOut.claims ? { claims: fastOut.claims } : {}),
+      usedMaterials: fastOut.usedMaterials,
+      promptPackId: fastOut.promptPackId,
+      ...(fastOut.unresolved ? { unresolved: fastOut.unresolved } : {}),
+      retriedForRisk: fastOut.retriedForRisk,
+      riskFlags: fastOut.riskFlags,
+      status: 'pending',
+    };
+    generated = [proposal];
+    note = fastOut.retriedForRisk
+      ? '已生成改写提案并自动完成风控纠偏，请审阅后决定是否采纳'
+      : params.deepReview
         ? '已生成双轮审稿（起草+招聘官挑刺）改写提案，请审阅后决定是否采纳'
         : '已生成单句改写提案，请审阅后决定是否采纳';
-    } else {
-      const quoted = current.facts.filter(
-        (fact) => fact.kind === 'bullet' && current.picks.some((pick) => pick.factId === fact.id),
-      );
-      const outcome = await suggestBatchProposals(model, quoted, job.requirements);
-      generated = outcome.proposals;
-      note = outcome.note;
-    }
+  } else {
+    if (!model) throw new Error('请先在右上角「设置」中配置模型密钥后再生成改写提案');
+    const quoted = current.facts.filter(
+      (fact) => fact.kind === 'bullet' && current.picks.some((pick) => pick.factId === fact.id),
+    );
+    const outcome = await suggestBatchProposals(model, quoted, job.requirements);
+    generated = outcome.proposals.map((p) => ({
+      ...p,
+      ...(params.promptPackId ? { promptPackId: params.promptPackId } : {}),
+    }));
+    note = outcome.note;
   }
 
   const existing = current.overrides.proposals ?? [];
@@ -1142,6 +1279,189 @@ export async function generateDraftProposals(
     patch: { mode: generated.length > 0 ? 'model' : current.mode },
   });
   return { draft: await getDraft(userId, draftId), generated, note };
+}
+
+/**
+ * Path B: Investigate a JD requirement against ALL confirmed master facts + company materials.
+ * Supports `prepare` (0-token dual recall), `run` (evidence check & single-question clarification),
+ * and `answer` (record clarification, optionally save to master, and generate claim-grounded proposal).
+ */
+export async function investigateDraftRequirement(
+  userId: string,
+  draftId: string,
+  params: {
+    phase: 'prepare' | 'run' | 'answer';
+    requirementId: string;
+    promptPackId?: string;
+    directionId?: string;
+    manualFactIds?: string[];
+    manualMaterialIds?: string[];
+    deepReview?: boolean;
+    targetFactId?: string;
+    clarificationGroup?: string;
+    clarificationQuestion?: string;
+    clarificationAnswer?: string;
+    clarificationScope?: 'draft_only' | 'saved_to_master';
+  },
+  model?: LanguageModel,
+) {
+  await dbReady;
+  const current = await getDraft(userId, draftId);
+  if (!current) throw new Error('稿件不存在');
+  const job = await getJob(userId, current.jobId);
+  if (!job) throw new Error('岗位不存在');
+  const requirement = job.requirements.find((r) => r.id === params.requirementId);
+  if (!requirement) throw new Error('找不到对应的 JD 要求条款');
+
+  const master = await getMaster(userId);
+  let masterFacts = (master?.facts as Fact[] | undefined) ?? [];
+  const directions = params.directionId ? await listTargetDirections(userId) : [];
+  const chosenDir = params.directionId
+    ? directions.find((d) => d.id === params.directionId || d.key === params.directionId)
+    : undefined;
+  const directionCtx = chosenDir
+    ? {
+        id: chosenDir.id,
+        key: chosenDir.key,
+        name: chosenDir.name,
+        focusKeywords: chosenDir.focusKeywords,
+        prioritySkills: chosenDir.prioritySkills,
+        pitchHint: chosenDir.pitchHint,
+      }
+    : undefined;
+
+  if (params.phase === 'prepare') {
+    const prep = await prepareInvestigate(userId, current, requirement, {
+      masterFacts,
+      directionId: chosenDir?.id,
+      directionKey: chosenDir?.key,
+      manualFactIds: params.manualFactIds,
+      manualMaterialIds: params.manualMaterialIds,
+      promptPackId: params.promptPackId,
+    });
+    return { phase: 'prepare' as const, prep, draft: current };
+  }
+
+  if (!model) {
+    throw Object.assign(new Error('请先在右上角「设置」中配置模型密钥'), { status: 400 });
+  }
+
+  let answeredClarification: DraftClarification | undefined;
+  let nextMasterRevision: number | undefined;
+  let updatedFactsForDraft: Fact[] | undefined;
+
+  if (params.phase === 'answer') {
+    const answerText = (params.clarificationAnswer ?? '').trim();
+    if (!answerText) throw Object.assign(new Error('请填写补充事实后再继续'), { status: 400 });
+    const groupName = (params.clarificationGroup ?? '').trim() || '工作经历';
+    const scope = params.clarificationScope === 'saved_to_master' ? 'saved_to_master' : 'draft_only';
+    let savedFactId: string | undefined;
+
+    if (scope === 'saved_to_master' && master) {
+      const targetFact = masterFacts.find((f) => f.id === params.targetFactId);
+      const section = targetFact?.section ?? '工作经历';
+      const group = targetFact?.group ?? groupName;
+      const appended = await appendParagraph(userId, {
+        baseRevision: master.revision,
+        section,
+        group,
+        text: answerText,
+        kind: 'bullet',
+      });
+      nextMasterRevision = appended.revision;
+      const refreshedMaster = await getMaster(userId);
+      masterFacts = (refreshedMaster?.facts as Fact[] | undefined) ?? masterFacts;
+      const createdFact = masterFacts.find((f) => f.text === answerText && f.group === group);
+      savedFactId = createdFact?.id;
+      if (createdFact && !current.facts.some((f) => f.id === createdFact.id)) {
+        updatedFactsForDraft = [...current.facts, createdFact];
+      }
+    }
+
+    answeredClarification = {
+      id: `clar-${crypto.randomUUID().slice(0, 8)}`,
+      requirementId: requirement.id,
+      group: groupName,
+      question: (params.clarificationQuestion ?? '补充本人真实动作与边界').trim(),
+      answer: answerText,
+      scope,
+      ...(savedFactId ? { savedFactId } : {}),
+      answeredAt: new Date().toISOString(),
+    };
+  }
+
+  // Merge any master facts missing from draft.facts so omitted master experiences can be pinned cleanly upon acceptance
+  const existingDraftFactIds = new Set((updatedFactsForDraft ?? current.facts).map((f) => f.id));
+  const extraConfirmed = masterFacts.filter(
+    (f) => (f.confirmed || f.provisional) && !f.archived && !existingDraftFactIds.has(f.id),
+  );
+  const mergedDraftFacts = [...(updatedFactsForDraft ?? current.facts), ...extraConfirmed];
+
+  const runResult = await executeInvestigateRun({
+    userId,
+    model,
+    draft: { ...current, facts: mergedDraftFacts },
+    requirement,
+    masterFacts,
+    direction: directionCtx,
+    promptPackId: params.promptPackId,
+    manualFactIds: params.manualFactIds,
+    manualMaterialIds: params.manualMaterialIds,
+    deepReview: params.deepReview,
+    answeredClarification,
+    forcedTargetFactId: params.targetFactId,
+  });
+
+  const nextClarifications = answeredClarification
+    ? [...(current.overrides.clarifications ?? []), answeredClarification]
+    : current.overrides.clarifications;
+
+  if (runResult.proposal) {
+    const existingProposals = current.overrides.proposals ?? [];
+    const nextProposals = [
+      runResult.proposal,
+      ...existingProposals.filter((p) => !(p.factId === runResult.proposal!.factId && p.status === 'pending')),
+    ];
+    const resume = await resumeRepository.findById(current.resumeId);
+    const nextOverrides: Overrides = {
+      ...current.overrides,
+      proposals: nextProposals,
+      ...(nextClarifications ? { clarifications: nextClarifications } : {}),
+    };
+    await writeDraftState({
+      userId,
+      draft: current,
+      resumeId: current.resumeId,
+      sections: ((resume?.sections ?? []) as ResumeSection[]),
+      overrides: nextOverrides,
+      patch: {
+        mode: 'model',
+        ...(mergedDraftFacts.length > current.facts.length ? { facts: mergedDraftFacts } : {}),
+      },
+    });
+  } else if (answeredClarification) {
+    const resume = await resumeRepository.findById(current.resumeId);
+    await writeDraftState({
+      userId,
+      draft: current,
+      resumeId: current.resumeId,
+      sections: ((resume?.sections ?? []) as ResumeSection[]),
+      overrides: {
+        ...current.overrides,
+        clarifications: nextClarifications,
+      },
+      patch: mergedDraftFacts.length > current.facts.length ? { facts: mergedDraftFacts } : undefined,
+    });
+  }
+
+  return {
+    phase: params.phase,
+    outcome: runResult.outcome,
+    proposal: runResult.proposal,
+    usedMaterials: runResult.usedMaterials,
+    nextMasterRevision,
+    draft: await getDraft(userId, draftId),
+  };
 }
 
 /** Applies or rejects one human-reviewed AI proposal without touching other pending items or master text. */

@@ -69,7 +69,7 @@ export function InterviewCard({ session, onDelete }: InterviewCardProps) {
       <div className="mb-2 flex items-center gap-2">
         <div className={cn('h-2.5 w-2.5 rounded-full', STATUS_DOT[session.status] || 'bg-zinc-400', session.status === 'in_progress' && 'animate-pulse')} />
         <span className="flex-1 truncate text-[15px] font-bold">{session.jobTitle || 'Untitled'}</span>
-        {isCompleted && score != null ? (
+        {isCompleted && score != null && score >= 0 ? (
           <div className="flex items-baseline gap-0.5">
             <span className={cn('text-xl font-extrabold', getGradeColor(score))}>{score}</span>
             <span className="text-[10px] text-zinc-400">/100</span>

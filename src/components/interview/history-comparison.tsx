@@ -34,11 +34,13 @@ export function HistoryComparison({ currentReport }: HistoryComparisonProps) {
 
   if (!stats || stats.sessions.length < 2) return null;
 
-  const trendData = stats.sessions.map((s) => ({
-    date: new Date(s.createdAt).toLocaleDateString(),
-    score: s.overallScore,
-    jobTitle: s.jobTitle,
-  }));
+  const trendData = stats.sessions
+    .filter((s) => s.overallScore >= 0)
+    .map((s) => ({
+      date: new Date(s.createdAt).toLocaleDateString(),
+      score: s.overallScore,
+      jobTitle: s.jobTitle,
+    }));
 
   const lastSession = stats.sessions.find((s) => s.id !== currentReport.sessionId);
   const lastDimensions = lastSession?.dimensionScores as DimensionScore[] | undefined;

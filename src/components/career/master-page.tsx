@@ -3,13 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Layers, Merge, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Notice } from './notice';
 import { CONFLICT_TYPE, Sources, StatusBadge } from './sources';
 import { ExperienceGroupOptimizer, ExperienceOptimizer } from './experience-optimizer';
 import { MasterExportModal } from './master-export-modal';
+import { SectionAdder } from './section-adder';
 import { EDITED_NOTE } from '@/lib/career/types';
 import { downloadMasterBackup, post, put, request } from '@/lib/career/client';
 import type { BundleCounts } from '@/lib/career/transfer';
@@ -122,6 +121,7 @@ export function MasterPage() {
     counts: Partial<BundleCounts>;
   } | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [addingSection, setAddingSection] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const restoreInput = useRef<HTMLInputElement>(null);
   const [pasted, setPasted] = useState('');
@@ -629,9 +629,9 @@ export function MasterPage() {
         )}
       </section>
 
-      {master && (
+      {loaded && (
         <>
-          {(openConflicts.length > 0 || settled.length > 0) && (
+          {master && (openConflicts.length > 0 || settled.length > 0) && (
             <section className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 dark:border-amber-900 dark:bg-amber-950/30">
               <h2 className="text-sm font-semibold text-amber-900 dark:text-amber-200">需要你核准的写法（{openConflicts.length}）</h2>
               <p className="mb-3 text-xs text-amber-800/80 dark:text-amber-300/80">材料里对同一件事有不同说法。核准一次后，之后的岗位稿都用你选的写法；没核准的数字口径不会进入自动稿。</p>
@@ -654,16 +654,47 @@ export function MasterPage() {
           )}
 
           <section className="space-y-6">
-            {SECTIONS.filter((section) => visible.some((fact) => fact.section === section) || !FLAT.has(section)).map((section) => {
+            {SECTIONS.map((section) => {
               const sectionFacts = visible.filter((fact) => fact.section === section);
               const isBasic = section === '基本信息';
               const isFlat = FLAT.has(section);
+              const isAdding = addingSection === section;
+              const existingGroups = Array.from(
+                new Set(sectionFacts.map((fact) => fact.group).filter(Boolean)),
+              );
               return (
                 <div key={section} className="space-y-2.5">
                   <div className="flex items-center justify-between border-b border-zinc-200 pb-1.5 dark:border-zinc-800">
-                    <h2 className="text-sm font-semibold tracking-wide text-zinc-700 dark:text-zinc-300">{section}</h2>
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-sm font-semibold tracking-wide text-zinc-700 dark:text-zinc-300">{section}</h2>
+                      <Button
+                        type="button"
+                        variant={isAdding ? 'secondary' : 'outline'}
+                        size="xs"
+                        disabled={busy}
+                        onClick={() => setAddingSection((cur) => (cur === section ? null : section))}
+                        className="h-6 px-2 text-[11px]"
+                      >
+                        <Plus className="mr-0.5 h-3 w-3" />
+                        {isAdding ? '收起新增' : '新增'}
+                      </Button>
+                    </div>
                     <span className="text-xs text-zinc-400">{sectionFacts.length} 条</span>
                   </div>
+
+                  {isAdding && (
+                    <SectionAdder
+                      section={section}
+                      existingGroups={existingGroups}
+                      revision={master?.revision ?? 0}
+                      disabled={busy}
+                      onAdded={async () => {
+                        setMessage(`已新增到「${section}」`);
+                        await load();
+                      }}
+                      onClose={() => setAddingSection(null)}
+                    />
+                  )}
 
                   {isBasic ? (
                     <BasicInfoGrid
@@ -697,7 +728,7 @@ export function MasterPage() {
                     <ExperienceCardList
                       section={section}
                       facts={sectionFacts}
-                      revision={master.revision}
+                      revision={master?.revision ?? 0}
                       busy={busy}
                       collapsedGroups={collapsedGroups}
                       onToggleCollapse={(key) => setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }))}
@@ -710,7 +741,7 @@ export function MasterPage() {
                         setEdit(null);
                       }}
                       onApplyBatch={async (updates, groupName) => {
-                        if (updates.length === 0) return;
+                        if (!master || updates.length === 0) return;
                         const map = new Map(updates.map((u) => [u.id, u.text]));
                         const nextFacts = master.facts.map((fact) =>
                           map.has(fact.id)
@@ -729,15 +760,6 @@ export function MasterPage() {
               );
             })}
           </section>
-
-          <AddParagraph
-            groups={[...new Set(visible.map((fact) => fact.group))].filter((group) => !FLAT.has(group))}
-            revision={master.revision}
-            disabled={busy}
-            onAdded={async () => {
-              await load();
-            }}
-          />
 
           {hidden.length > 0 && (
             <section>
@@ -1446,102 +1468,5 @@ function FactRow({
         </div>
       )}
     </div>
-  );
-}
-
-function AddParagraph({ groups, revision, disabled, onAdded }: { groups: string[]; revision: number; disabled: boolean; onAdded: () => Promise<void> }) {
-  const [section, setSection] = useState('工作经历');
-  const [group, setGroup] = useState('');
-  const [kind, setKind] = useState<'bullet' | 'header'>('bullet');
-  const [text, setText] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [optimizing, setOptimizing] = useState(false);
-
-  const submit = async () => {
-    setBusy(true);
-    setError('');
-    try {
-      await post('/api/career/master/append', { baseRevision: revision, section, group, kind, text });
-      setText('');
-      setGroup('');
-      setOptimizing(false);
-      await onAdded();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '添加失败');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <section className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
-      <h2 className="mb-3 text-sm font-semibold text-zinc-800 dark:text-zinc-200">新增工作经历 / 段落</h2>
-      <div className="grid gap-3 sm:grid-cols-3">
-        <div>
-          <Label>章节</Label>
-          <Input list="career-sections" value={section} onChange={(event) => setSection(event.target.value)} />
-          <datalist id="career-sections">
-            {SECTIONS.map((name) => (
-              <option key={name} value={name} />
-            ))}
-          </datalist>
-        </div>
-        <div>
-          <Label>所属经历</Label>
-          <Input list="career-groups" value={group} onChange={(event) => setGroup(event.target.value)} placeholder="如：产品经理｜某某公司　2026.01—至今" />
-          <datalist id="career-groups">
-            {groups.map((name) => (
-              <option key={name} value={name} />
-            ))}
-          </datalist>
-        </div>
-        <div>
-          <Label>类型</Label>
-          <div className="flex h-9 items-center gap-3 text-sm">
-            <label className="flex items-center gap-1">
-              <input type="radio" checked={kind === 'bullet'} onChange={() => setKind('bullet')} /> 要点
-            </label>
-            <label className="flex items-center gap-1">
-              <input type="radio" checked={kind === 'header'} onChange={() => setKind('header')} /> 经历标题
-            </label>
-          </div>
-        </div>
-      </div>
-      <Textarea className="mt-3" rows={3} value={text} onChange={(event) => setText(event.target.value)} placeholder="写下真实做过的事、指标或结果，可先点下方「AI 去味优化」调整风格后再存入。" />
-      {optimizing && kind === 'bullet' && (
-        <ExperienceOptimizer
-          text={text}
-          section={section}
-          group={group}
-          onApply={(optimized) => {
-            setText(optimized);
-            setOptimizing(false);
-          }}
-          onClose={() => setOptimizing(false)}
-        />
-      )}
-      {error && (
-        <div className="mt-2">
-          <Notice tone="error">{error}</Notice>
-        </div>
-      )}
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button size="sm" disabled={disabled || busy || !text.trim()} onClick={() => void submit()}>
-          加入母简历
-        </Button>
-        {kind === 'bullet' && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={disabled || busy || !text.trim()}
-            onClick={() => setOptimizing((v) => !v)}
-          >
-            AI 去味优化
-          </Button>
-        )}
-      </div>
-    </section>
   );
 }

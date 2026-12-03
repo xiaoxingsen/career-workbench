@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { AlertTriangle, Check, MessageSquareText, Pencil, ShieldAlert, X } from 'lucide-react';
+import { AlertTriangle, BookOpen, Check, ChevronDown, ChevronRight, MessageSquareText, Pencil, ShieldAlert, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import type { RewriteProposal } from '@/lib/career/types';
@@ -20,15 +20,27 @@ const STYLE_BADGE: Record<RewriteProposal['style'], string> = {
   star: 'STAR 法则',
   jd: '贴合 JD',
   skill_fusion: '新技能融合',
+  investigate: '按岗查证',
+};
+
+const ACTOR_LABEL: Record<'candidate' | 'team' | 'reference_only', string> = {
+  candidate: '本人动作',
+  team: '团队背景',
+  reference_only: '仅参考术语',
 };
 
 export function ProposalCard({ proposal, busy, onDecide, onPracticeSentence }: ProposalCardProps) {
   const [editing, setEditing] = useState(false);
   const [draftText, setDraftText] = useState(proposal.suggested);
   const [confirmingRisk, setConfirmingRisk] = useState(false);
+  const [showProvenance, setShowProvenance] = useState(false);
 
   const hasRisk = proposal.riskFlags.length > 0;
   const isDecided = proposal.status !== 'pending';
+  const hasProvenance =
+    (proposal.claims?.length ?? 0) > 0 ||
+    (proposal.usedMaterials?.length ?? 0) > 0 ||
+    (proposal.unresolved?.length ?? 0) > 0;
 
   return (
     <div
@@ -86,7 +98,60 @@ export function ProposalCard({ proposal, busy, onDecide, onPracticeSentence }: P
         </div>
       </div>
 
-      <p className="mt-1.5 text-zinc-500">理由：{proposal.reason}</p>
+      <p className="mt-1.5 text-zinc-500">
+        理由：{proposal.reason}
+        {proposal.retriedForRisk && (
+          <span className="ml-1.5 rounded bg-sky-100 px-1 py-0.5 text-[10px] text-sky-700 dark:bg-sky-950 dark:text-sky-300">
+            风控已自动纠偏
+          </span>
+        )}
+      </p>
+
+      {hasProvenance && (
+        <div className="mt-1.5 rounded border border-zinc-200/70 bg-zinc-50/70 px-2 py-1 dark:border-zinc-800 dark:bg-zinc-900/40">
+          <button
+            type="button"
+            onClick={() => setShowProvenance((v) => !v)}
+            className="flex w-full items-center gap-1 text-left text-[11px] font-medium text-zinc-700 hover:text-zinc-950 dark:text-zinc-300"
+          >
+            {showProvenance ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+            <BookOpen className="h-3 w-3 text-sky-600" />
+            <span>依据与出处</span>
+            {proposal.claims && proposal.claims.length > 0 && (
+              <span className="text-[10px] text-zinc-400">({proposal.claims.length} 条主张)</span>
+            )}
+          </button>
+          {showProvenance && (
+            <div className="mt-1.5 space-y-1.5 border-t border-zinc-200/70 pt-1.5 text-[11px] dark:border-zinc-800">
+              {proposal.claims?.map((c, idx) => (
+                <div key={idx} className="rounded bg-white p-1.5 dark:bg-zinc-950">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="rounded bg-zinc-100 px-1 text-[10px] font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                      {ACTOR_LABEL[c.actor]}
+                    </span>
+                    <span className="font-medium text-zinc-800 dark:text-zinc-200">{c.text}</span>
+                  </div>
+                  {c.evidenceRefs.map((ref, rIdx) => (
+                    <div key={rIdx} className="mt-0.5 pl-2 text-[10px] text-zinc-500">
+                      · [{ref.label || ref.sourceKind}] {ref.excerpt ? `“${ref.excerpt}”` : ref.sourceId}
+                    </div>
+                  ))}
+                </div>
+              ))}
+              {proposal.usedMaterials && proposal.usedMaterials.length > 0 && (
+                <div className="text-[10px] text-zinc-500">
+                  参考素材：{proposal.usedMaterials.map((m) => `《${m.title}》(${m.positioning})`).join('、')}
+                </div>
+              )}
+              {proposal.unresolved && proposal.unresolved.length > 0 && (
+                <div className="text-[10px] text-amber-700 dark:text-amber-300">
+                  未证实保留缺口：{proposal.unresolved.join('；')}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {proposal.reviewerCritique && (
         <div className="mt-1.5 flex items-start gap-1.5 rounded border border-amber-200/80 bg-amber-50/70 px-2 py-1 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">

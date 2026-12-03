@@ -26,7 +26,9 @@ export function RoundEvaluation({ evaluation }: RoundEvaluationProps) {
         {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
         <span className="font-medium">{evaluation.interviewerName}</span>
         <Badge variant="secondary">{t(`interviewers.${evaluation.interviewerType}`)}</Badge>
-        <span className="ml-auto text-lg font-bold">{evaluation.score}</span>
+        <span className="ml-auto text-lg font-bold">
+          {evaluation.score !== null && evaluation.score >= 0 ? evaluation.score : '未评分'}
+        </span>
       </button>
       {expanded && (
         <div className="space-y-3 p-4">

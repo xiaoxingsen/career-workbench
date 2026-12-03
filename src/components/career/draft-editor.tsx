@@ -36,8 +36,11 @@ import { Sources } from './sources';
 import { FileCheckPanel } from './file-check-panel';
 import { ProposalCard } from './proposal-card';
 import { ProvisionalModal, type UnconfirmedItem } from './provisional-modal';
+import { ContextPickerDrawer } from './context-picker-drawer';
 import { ALL_TEMPLATES, TEMPLATE_GROUPS, templateLabel } from '@/lib/career/templates';
+import { detectCrossSectionDuplicates } from '@/lib/career/duplicate-check';
 import { downloadDraftResume, downloadFinal, formatTime, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
+import type { InvestigatePrepareResult, InvestigateRunResult, PromptPackView } from '@/lib/career/optimizer/types';
 import type { Draft, Evidence, Fact, Overrides, Pick, ProposalStyle, Requirement, RewriteProposal } from '@/lib/career/types';
 
 export interface DraftView extends Draft {
@@ -72,7 +75,7 @@ const SECTION_BADGE_TONE: Record<string, string> = {
   个人简介: 'bg-zinc-200 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200',
 };
 
-const REWRITE_STYLES: Array<{ style: Exclude<ProposalStyle, 'batch' | 'skill_fusion'>; label: string; hint: string }> = [
+const REWRITE_STYLES: Array<{ style: Exclude<ProposalStyle, 'batch' | 'skill_fusion' | 'investigate'>; label: string; hint: string }> = [
   { style: 'clear', label: '更精炼', hint: '压缩冗余，保留关键数字与动词' },
   { style: 'quantify', label: '补量化', hint: '突出已有规模、频次与效果（不编造）' },
   { style: 'star', label: 'STAR 法则', hint: '按情境-行动-结果梳理逻辑' },
@@ -103,11 +106,30 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   const [showAllProposals, setShowAllProposals] = useState(false);
   const [deepReviewSingle, setDeepReviewSingle] = useState(false);
 
+  // Prompt pack & context mounting state
+  const [promptPacks, setPromptPacks] = useState<PromptPackView[]>([]);
+  const [promptPackId, setPromptPackId] = useState<string>('');
+  const [contextFactIds, setContextFactIds] = useState<string[]>([]);
+  const [materialIds, setMaterialIds] = useState<string[]>([]);
+  const [includeGlobalSkeleton, setIncludeGlobalSkeleton] = useState(true);
+  const appliedInitialCtxRef = useRef<string | null>(null);
+
+  // Path B: Investigate requirement state
+  const [investigateReqId, setInvestigateReqId] = useState<string | null>(null);
+  const [investigatePrep, setInvestigatePrep] = useState<InvestigatePrepareResult | null>(null);
+  const [investigateFactIds, setInvestigateFactIds] = useState<string[]>([]);
+  const [investigateMatIds, setInvestigateMatIds] = useState<string[]>([]);
+  const [investigateResult, setInvestigateResult] = useState<InvestigateRunResult | null>(null);
+  const [clarifyAnswer, setClarifyAnswer] = useState('');
+  const [clarifyScope, setClarifyScope] = useState<'draft_only' | 'saved_to_master'>('draft_only');
+  const [investigating, setInvestigating] = useState(false);
+
   // Right column state
   const [selectiveOpen, setSelectiveOpen] = useState(false);
   const [selectedExportSections, setSelectedExportSections] = useState<string[]>([]);
   const [provisionalModalOpen, setProvisionalModalOpen] = useState(false);
   const [provisionalItems, setProvisionalItems] = useState<UnconfirmedItem[]>([]);
+  const [dismissedDupNotice, setDismissedDupNotice] = useState(false);
 
   // Resizable 3-column widths (%)
   const [leftPct, setLeftPct] = useState(28);
@@ -127,6 +149,13 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     } catch {
       // ignore
     }
+    request<{ items: PromptPackView[] }>('/api/career/prompts')
+      .then((res) => {
+        if (Array.isArray(res.items)) setPromptPacks(res.items);
+      })
+      .catch(() => {
+        // ignore
+      });
   }, []);
 
   const startDrag = (which: 'left' | 'mid') => (e: React.MouseEvent) => {
@@ -166,6 +195,17 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     try {
       const loadedDraft = await request<DraftView>(`/api/career/drafts/${draftId}`);
       setDraft(loadedDraft);
+      const initCtx = loadedDraft.overrides?.initialContext;
+      if (initCtx && appliedInitialCtxRef.current !== draftId) {
+        appliedInitialCtxRef.current = draftId;
+        if (initCtx.promptPackId) setPromptPackId(initCtx.promptPackId);
+        if (Array.isArray(initCtx.materialIds) && initCtx.materialIds.length > 0) {
+          setMaterialIds(initCtx.materialIds);
+        }
+        setNotice(
+          `已自动挂载发现岗位推荐的提示词方案${initCtx.materialIds?.length ? `与 ${initCtx.materialIds.length} 份关联参考素材` : ''}（素材仅作思路参考，不直接写为实绩）。`,
+        );
+      }
       const [loadedResume, allFinals] = await Promise.all([
         request<Resume>(`/api/resume/${loadedDraft.resumeId}`).catch(() => null),
         request<FinalView[]>('/api/career/finals'),
@@ -186,8 +226,14 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   }, [draftId]);
 
   useEffect(() => {
+    setDismissedDupNotice(false);
     void load();
   }, [load]);
+
+  const duplicateWarnings = useMemo(
+    () => (draft ? detectCrossSectionDuplicates(draft.picks, draft.facts) : []),
+    [draft],
+  );
 
   const revise = async (patchBody: Overrides, done?: string) => {
     if (!draft) return;
@@ -265,7 +311,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     }
   };
 
-  const generateProposals = async (mode: 'batch' | 'single', factId?: string, style?: Exclude<ProposalStyle, 'batch' | 'skill_fusion'>) => {
+  const generateProposals = async (mode: 'batch' | 'single', factId?: string, style?: Exclude<ProposalStyle, 'batch' | 'skill_fusion' | 'investigate'>) => {
     if (!draft) return;
     if (!hasModel()) {
       setError('请先点击右上角设置图标配置 AI 模型密钥，再生成改写提案。');
@@ -277,7 +323,16 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     try {
       const res = await post<{ draft: DraftView; note: string }>(
         `/api/career/drafts/${draftId}/proposals`,
-        { mode, factId, style, ...(mode === 'single' && deepReviewSingle ? { deepReview: true } : {}) },
+        {
+          mode,
+          factId,
+          style,
+          ...(mode === 'single' && deepReviewSingle ? { deepReview: true } : {}),
+          ...(promptPackId ? { promptPackId } : {}),
+          contextFactIds,
+          materialIds,
+          includeGlobalSkeleton,
+        },
         modelHeaders(),
       );
       if (res.draft) setDraft(res.draft);
@@ -286,6 +341,137 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
       setError(err instanceof Error ? err.message : '生成改写提案失败');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const previewDraftPrompt = async () => {
+    if (!draft) return null;
+    const firstPickedBullet = draft.picks
+      .map((p) => factOf(p.factId))
+      .find((f): f is Fact => Boolean(f && f.kind === 'bullet'));
+    if (!firstPickedBullet) {
+      setError('草稿里暂无可预览的经历要点');
+      return null;
+    }
+    try {
+      return await post<{ previewPrompt?: string; estimatedChars?: number; promptPackName?: string }>(
+        `/api/career/drafts/${draftId}/proposals`,
+        {
+          mode: 'single',
+          factId: firstPickedBullet.id,
+          style: 'jd',
+          ...(promptPackId ? { promptPackId } : {}),
+          contextFactIds,
+          materialIds,
+          includeGlobalSkeleton,
+          previewPromptOnly: true,
+        },
+        modelHeaders(),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Prompt 预览失败');
+      return null;
+    }
+  };
+
+  const prepareInvestigateReq = async (reqId: string) => {
+    if (investigateReqId === reqId) {
+      setInvestigateReqId(null);
+      return;
+    }
+    setInvestigating(true);
+    setError('');
+    setInvestigateResult(null);
+    setClarifyAnswer('');
+    try {
+      const res = await post<{ phase: 'prepare'; prep: InvestigatePrepareResult }>(
+        `/api/career/drafts/${draftId}/investigate`,
+        {
+          phase: 'prepare',
+          requirementId: reqId,
+          ...(promptPackId ? { promptPackId } : {}),
+        },
+      );
+      setInvestigateReqId(reqId);
+      setInvestigatePrep(res.prep);
+      setInvestigateFactIds(res.prep.personalCandidates.slice(0, 4).map((c) => c.factId));
+      setInvestigateMatIds(res.prep.materialCandidates.map((m) => m.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '查证准备失败');
+    } finally {
+      setInvestigating(false);
+    }
+  };
+
+  const runInvestigateReq = async () => {
+    if (!investigateReqId) return;
+    if (!hasModel()) {
+      setError('请先点击右上角设置图标配置 AI 模型密钥，再发起按岗查证。');
+      return;
+    }
+    setInvestigating(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await post<{ outcome: InvestigateRunResult; draft?: DraftView }>(
+        `/api/career/drafts/${draftId}/investigate`,
+        {
+          phase: 'run',
+          requirementId: investigateReqId,
+          ...(promptPackId ? { promptPackId } : {}),
+          manualFactIds: investigateFactIds,
+          manualMaterialIds: investigateMatIds,
+          deepReview: deepReviewSingle,
+        },
+        modelHeaders(),
+      );
+      setInvestigateResult(res.outcome);
+      if (res.draft) setDraft(res.draft);
+      if (res.outcome.status === 'proposal') {
+        setNotice(res.outcome.note);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '按岗查证失败');
+    } finally {
+      setInvestigating(false);
+    }
+  };
+
+  const submitInvestigateAnswer = async () => {
+    if (!investigateReqId || investigateResult?.status !== 'needs_clarify' || !clarifyAnswer.trim()) return;
+    setInvestigating(true);
+    setError('');
+    try {
+      const c = investigateResult.clarification;
+      const res = await post<{ outcome: InvestigateRunResult; draft?: DraftView; nextMasterRevision?: number }>(
+        `/api/career/drafts/${draftId}/investigate`,
+        {
+          phase: 'answer',
+          requirementId: investigateReqId,
+          ...(promptPackId ? { promptPackId } : {}),
+          manualFactIds: investigateFactIds,
+          manualMaterialIds: investigateMatIds,
+          deepReview: deepReviewSingle,
+          targetFactId: c.targetFactId,
+          clarificationGroup: c.group,
+          clarificationQuestion: c.question,
+          clarificationAnswer: clarifyAnswer.trim(),
+          clarificationScope: clarifyScope,
+        },
+        modelHeaders(),
+      );
+      setInvestigateResult(res.outcome);
+      if (res.draft) setDraft(res.draft);
+      setClarifyAnswer('');
+      setNotice(
+        res.nextMasterRevision
+          ? `已存入母简历第 ${res.nextMasterRevision} 版并生成主张级提案`
+          : res.outcome.note,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '提交追问回答失败');
+    } finally {
+      setInvestigating(false);
     }
   };
 
@@ -379,6 +565,22 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {promptPacks.length > 0 && (
+            <select
+              value={promptPackId}
+              onChange={(e) => setPromptPackId(e.target.value)}
+              disabled={busy}
+              className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+              title="选择优化提示词方案（在右上角设置 → AI 提示词库管理）"
+            >
+              <option value="">提示词：跟随默认</option>
+              {promptPacks.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}{p.isDefault ? '（默认）' : ''}
+                </option>
+              ))}
+            </select>
+          )}
           {onRegenerate && (
             <Button variant="outline" size="sm" onClick={onRegenerate}>
               重新生成
@@ -397,6 +599,20 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         </div>
       </div>
 
+      <ContextPickerDrawer
+        compact
+        availableFacts={draft.facts
+          .filter((f) => f.kind === 'bullet' && (f.confirmed || f.provisional) && !f.archived)
+          .map((f) => ({ id: f.id, section: f.section, group: f.group, text: f.text }))}
+        selectedFactIds={contextFactIds}
+        onChangeFactIds={setContextFactIds}
+        selectedMaterialIds={materialIds}
+        onChangeMaterialIds={setMaterialIds}
+        includeGlobalSkeleton={includeGlobalSkeleton}
+        onChangeIncludeGlobalSkeleton={setIncludeGlobalSkeleton}
+        onPreviewPrompt={previewDraftPrompt}
+      />
+
       {draft.provisional && (
         <Notice tone="info">
           这份稿里包含{(draft.unconfirmedItems?.length ?? 0) > 0 ? ` ${draft.unconfirmedItems?.length} 条` : ''}暂用或未确认的内容。点击「定稿」时会弹出清单供你逐条确认或放行。
@@ -406,6 +622,56 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         <Notice tone="info">
           你在完整编辑器中的修改已同步保存，可随时直接导出或定稿。
         </Notice>
+      )}
+      {duplicateWarnings.length > 0 && !dismissedDupNotice && (
+        <div
+          role="status"
+          className="space-y-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2.5 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold">
+              检测到「工作/实习经历」与「项目/科研经历」存在 {duplicateWarnings.length} 处高度重合内容（建议在同一任职时间线下按子系统拆段，避免双栏重复占满一页纸）：
+            </span>
+            <button
+              type="button"
+              onClick={() => setDismissedDupNotice(true)}
+              className="text-amber-700 underline hover:text-amber-950 dark:text-amber-300"
+            >
+              忽略提醒
+            </button>
+          </div>
+          <div className="space-y-1.5">
+            {duplicateWarnings.slice(0, 3).map((dup) => (
+              <div
+                key={`${dup.workFactId}::${dup.projectFactId}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-200/80 bg-white/80 px-2.5 py-1.5 dark:border-amber-900/60 dark:bg-zinc-900/70"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="truncate">
+                    <span className="font-medium">[{dup.workSection} · {dup.workGroup}]</span>{' '}
+                    {dup.workText}
+                  </div>
+                  <div className="truncate text-amber-800 dark:text-amber-300">
+                    <span className="font-medium">[{dup.projectSection} · {dup.projectGroup}]</span>{' '}
+                    {dup.projectText}
+                    {dup.sharedSignals.length > 0 ? `（重合信号：${dup.sharedSignals.join('、')}）` : ''}
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() =>
+                    void revise({ removed: [dup.projectFactId] }, '已从本稿移出重复项目条目')
+                  }
+                >
+                  从本稿移出该项目条
+                </Button>
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* 3-Column Flat Workbench (Layout B) */}
@@ -648,20 +914,184 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                 const activeFact = activePick ? factOf(activePick.factId) : undefined;
                 return (
                   <div key={req.id} className="rounded-lg border border-zinc-200 p-2.5 text-xs dark:border-zinc-800">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${badge.className}`}>
-                        {badge.label}
-                      </span>
-                      <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                        {req.kind}
-                      </span>
-                      {item.backgroundInfluenced && (
-                        <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[11px] text-sky-800 dark:bg-sky-950 dark:text-sky-300">
-                          公司背景加权
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${badge.className}`}>
+                          {badge.label}
                         </span>
-                      )}
+                        <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                          {req.kind}
+                        </span>
+                        {item.backgroundInfluenced && (
+                          <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[11px] text-sky-800 dark:bg-sky-950 dark:text-sky-300">
+                            公司背景加权
+                          </span>
+                        )}
+                      </div>
+                      <Button
+                        size="xs"
+                        variant={investigateReqId === req.id ? 'secondary' : 'outline'}
+                        className="h-6 px-2 text-[11px]"
+                        disabled={busy || investigating}
+                        onClick={() => void prepareInvestigateReq(req.id)}
+                      >
+                        <Search className="mr-1 h-3 w-3" />
+                        {investigateReqId === req.id ? '收起查证' : '按岗补经历'}
+                      </Button>
                     </div>
                     <p className="mt-1.5 font-medium text-zinc-900 dark:text-zinc-100">{req.text}</p>
+                    {investigateReqId === req.id && investigatePrep && (
+                      <div className="mt-2 space-y-2 rounded-lg border border-sky-200 bg-sky-50/40 p-2.5 text-[11px] dark:border-sky-900 dark:bg-sky-950/20">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="font-semibold text-sky-900 dark:text-sky-200">
+                            本次用料（双库分开召回{investigatePrep.expandedTerms.length > 0 ? ` · 反查术语：${investigatePrep.expandedTerms.slice(0, 4).join('、')}` : ''}）
+                          </span>
+                          <Button size="xs" disabled={investigating} onClick={() => void runInvestigateReq()}>
+                            <Sparkles className="mr-1 h-3 w-3" />
+                            {investigating ? '查证中…' : '开始查证并出提案'}
+                          </Button>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2">
+                          <div>
+                            <div className="mb-1 font-medium text-zinc-700 dark:text-zinc-300">
+                              1) 个人库候选（含未入选母简历，已勾 {investigateFactIds.length} 条）
+                            </div>
+                            {investigatePrep.personalCandidates.length === 0 ? (
+                              <p className="rounded bg-white/80 px-2 py-1 text-zinc-500 dark:bg-zinc-950">未命中相关个人经历</p>
+                            ) : (
+                              <div className="max-h-28 space-y-1 overflow-y-auto rounded bg-white/80 p-1.5 dark:bg-zinc-950">
+                                {investigatePrep.personalCandidates.slice(0, 8).map((c) => {
+                                  const checked = investigateFactIds.includes(c.factId);
+                                  return (
+                                    <label key={c.factId} className="flex cursor-pointer items-start gap-1.5">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() =>
+                                          setInvestigateFactIds((prev) =>
+                                            checked ? prev.filter((x) => x !== c.factId) : [...prev, c.factId],
+                                          )
+                                        }
+                                        className="mt-0.5"
+                                      />
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex flex-wrap items-center gap-1">
+                                          {!c.inDraft && (
+                                            <span className="rounded bg-amber-100 px-1 text-[9px] font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                                              漏选补查
+                                            </span>
+                                          )}
+                                          <span className="text-[10px] text-zinc-400">[{c.group.slice(0, 14)}] {c.matchReasons[0]}</span>
+                                        </div>
+                                        <p className="line-clamp-2 text-zinc-800 dark:text-zinc-200">{c.text}</p>
+                                      </div>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+
+                          {investigatePrep.materialCandidates.length > 0 && (
+                            <div>
+                              <div className="mb-1 font-medium text-zinc-700 dark:text-zinc-300">
+                                2) 公司/行业参考素材（仅术语借鉴，不冒充本人业绩）
+                              </div>
+                              <div className="max-h-24 space-y-1 overflow-y-auto rounded bg-white/80 p-1.5 dark:bg-zinc-950">
+                                {investigatePrep.materialCandidates.map((m) => {
+                                  const checked = investigateMatIds.includes(m.id);
+                                  return (
+                                    <label key={m.id} className="flex cursor-pointer items-start gap-1.5">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() =>
+                                          setInvestigateMatIds((prev) =>
+                                            checked ? prev.filter((x) => x !== m.id) : [...prev, m.id],
+                                          )
+                                        }
+                                        className="mt-0.5"
+                                      />
+                                      <div className="min-w-0 flex-1">
+                                        <span className="rounded bg-zinc-100 px-1 text-[9px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                                          {m.positioning}
+                                        </span>
+                                        <span className="ml-1 font-medium text-zinc-800 dark:text-zinc-200">{m.title}</span>
+                                      </div>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {investigateResult?.status === 'needs_clarify' && (
+                          <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50/80 p-2.5 dark:border-amber-800 dark:bg-amber-950/30">
+                            <div className="font-semibold text-amber-900 dark:text-amber-200">
+                              补充确认 1 个事实：{investigateResult.clarification.question}
+                            </div>
+                            <p className="text-[10px] text-amber-800 dark:text-amber-300">
+                              原因：{investigateResult.clarification.reason}
+                              {investigateResult.clarification.suggestedMetrics?.length
+                                ? ` · 可回忆指标：${investigateResult.clarification.suggestedMetrics.join('、')}`
+                                : ''}
+                            </p>
+                            <Textarea
+                              rows={2}
+                              value={clarifyAnswer}
+                              onChange={(e) => setClarifyAnswer(e.target.value)}
+                              placeholder="如实回答本人做过的动作、交付物或边界（如果没参与也可以直接说明）"
+                              className="bg-white text-xs dark:bg-zinc-950"
+                            />
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-3 text-[10px] text-zinc-700 dark:text-zinc-300">
+                                <label className="inline-flex cursor-pointer items-center gap-1">
+                                  <input
+                                    type="radio"
+                                    name={`scope-${req.id}`}
+                                    checked={clarifyScope === 'draft_only'}
+                                    onChange={() => setClarifyScope('draft_only')}
+                                  />
+                                  仅本稿有效
+                                </label>
+                                <label className="inline-flex cursor-pointer items-center gap-1">
+                                  <input
+                                    type="radio"
+                                    name={`scope-${req.id}`}
+                                    checked={clarifyScope === 'saved_to_master'}
+                                    onChange={() => setClarifyScope('saved_to_master')}
+                                  />
+                                  同步记入我的母简历
+                                </label>
+                              </div>
+                              <Button
+                                size="xs"
+                                disabled={investigating || !clarifyAnswer.trim()}
+                                onClick={() => void submitInvestigateAnswer()}
+                              >
+                                {investigating ? '生成中…' : '提交回答并出提案'}
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+
+                        {investigateResult?.status === 'gap' && (
+                          <div className="space-y-1.5 rounded-md border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-950">
+                            <p className="font-medium text-amber-800 dark:text-amber-300">{investigateResult.note}</p>
+                            <div className="flex flex-wrap gap-2">
+                              <Button size="xs" variant="outline" onClick={() => router.push('/career/growth')}>
+                                去技能成长补学
+                              </Button>
+                              <Button size="xs" variant="outline" onClick={() => router.push('/career/materials')}>
+                                去参考素材库内化为专题/作品集
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {item.type === 'gap' ? (
                       <p className="mt-1 rounded bg-amber-50 px-2 py-1 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
                         {item.note}

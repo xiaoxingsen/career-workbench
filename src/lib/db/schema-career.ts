@@ -175,6 +175,7 @@ export const careerDiscoverySettings = sqliteTable('career_discovery_settings', 
   interviewMode: text('interview_mode', { enum: ['any', 'online', 'onsite'] }).notNull().default('any'),
   minSalaryK: integer('min_salary_k').notNull().default(0),
   customGreetingPrompt: text('custom_greeting_prompt').notNull().default(''),
+  careerProfile: text('career_profile', { mode: 'json' }).notNull().default({}),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });
 
@@ -259,6 +260,38 @@ export const careerReferenceMaterials = sqliteTable('career_reference_materials'
     .default('unassigned'),
   linkedSkillId: text('linked_skill_id').references(() => careerSkillsGrowth.id, { onDelete: 'set null' }),
   linkedFactId: text('linked_fact_id').notNull().default(''),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const careerPromptPacks = sqliteTable('career_prompt_packs', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  userId: text('user_id').notNull().references(() => users.id),
+  key: text('key').notNull(),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  builtin: integer('builtin', { mode: 'boolean' }).notNull().default(false),
+  directionKey: text('direction_key').notNull().default(''),
+  stages: text('stages', { mode: 'json' }).notNull().default({}),
+  writingGuard: text('writing_guard', { mode: 'json' }).notNull().default({}),
+  options: text('options', { mode: 'json' }).notNull().default({}),
+  isDefault: integer('is_default', { mode: 'boolean' }).notNull().default(false),
+  sortOrder: integer('sort_order').notNull().default(0),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const careerMatchLenses = sqliteTable('career_match_lenses', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  userId: text('user_id').notNull().references(() => users.id),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  isBuiltin: integer('is_builtin', { mode: 'boolean' }).notNull().default(false),
+  isDefault: integer('is_default', { mode: 'boolean' }).notNull().default(false),
+  weights: text('weights', { mode: 'json' }).notNull().default({}),
+  directionBoost: text('direction_boost', { mode: 'json' }).notNull().default([]),
+  preferenceOverrides: text('preference_overrides', { mode: 'json' }).notNull().default({}),
+  sortOrder: integer('sort_order').notNull().default(0),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });

@@ -7,6 +7,7 @@ import {
   careerMasterRevisions,
 } from '@/lib/db/schema-career';
 import { getDiscoverySettings } from './discovery';
+import { getCareerProfile } from './matching/profile';
 import { eligibleFacts } from './master';
 import { DE_AI_WRITING_RULES } from './model';
 import { conceptsOf } from './lexicon';
@@ -63,6 +64,7 @@ export async function generateJobGreeting(
   }
 
   const settings = await getDiscoverySettings(userId);
+  const profile = await getCareerProfile(userId);
   const platformCfg = settings.platforms.find((p) => p.id === jobRow.platform);
   const platformHint =
     platformCfg?.greetingPolicy === 'app_preset'
@@ -119,6 +121,7 @@ export async function generateJobGreeting(
         '1. 字数控制在 80~150 字之间，一段话，口吻自然真诚、不卑不亢、不要喊口号，不要出现任何括号占位符。',
         '2. 只能引用下方“已核实经历”中明确出现过的业务、项目或数据，绝对不能编造新数字或未做过的事。',
         '3. 点出 1~2 个与目标岗位 JD 最贴近的实战经验，结尾礼貌询问是否方便发简历进一步交流。',
+        profile.stored.headline ? `候选人确认职业定位（仅供语气参考，不替代事实）：${profile.stored.headline}` : '',
         customPrompt ? `求职者个人偏好要求：${customPrompt}` : '',
         '',
         '目标岗位 JD 摘要：',

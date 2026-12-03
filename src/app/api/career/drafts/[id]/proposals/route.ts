@@ -16,6 +16,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       deepReview?: boolean;
       skillName?: string;
       learnedText?: string;
+      promptPackId?: string;
+      customInstruction?: string;
+      directionId?: string;
+      contextFactIds?: string[];
+      materialIds?: string[];
+      includeGlobalSkeleton?: boolean;
+      autoRetryOnSevereRisk?: boolean;
+      previewPromptOnly?: boolean;
     };
     const config = extractAIConfig(request);
     const model = config.apiKey || isLocalBaseURL(config.baseURL) ? getModel(config) : undefined;
@@ -26,9 +34,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         mode: body.mode ?? 'batch',
         factId: body.factId,
         style: body.style,
-        deepReview: body.deepReview === true,
+        deepReview: typeof body.deepReview === 'boolean' ? body.deepReview : undefined,
         skillName: body.skillName,
         learnedText: body.learnedText,
+        promptPackId: body.promptPackId,
+        customInstruction: body.customInstruction,
+        directionId: body.directionId,
+        contextFactIds: Array.isArray(body.contextFactIds) ? body.contextFactIds : undefined,
+        materialIds: Array.isArray(body.materialIds) ? body.materialIds : undefined,
+        includeGlobalSkeleton: typeof body.includeGlobalSkeleton === 'boolean' ? body.includeGlobalSkeleton : undefined,
+        autoRetryOnSevereRisk: typeof body.autoRetryOnSevereRisk === 'boolean' ? body.autoRetryOnSevereRisk : undefined,
+        previewPromptOnly: body.previewPromptOnly === true,
       },
       model,
     );

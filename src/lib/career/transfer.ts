@@ -11,6 +11,8 @@ import {
   careerJobs,
   careerMasterRevisions,
   careerReferenceMaterials,
+  careerPromptPacks,
+  careerMatchLenses,
   careerSkillsGrowth,
   careerTargetDirections,
 } from '@/lib/db/schema-career';
@@ -343,6 +345,10 @@ export interface BundleCounts {
   targetDirections: number;
   customDirections: number;
   referenceMaterials: number;
+  promptPacks?: number;
+  customPromptPacks?: number;
+  matchLenses?: number;
+  customMatchLenses?: number;
   hasDiscoverySettings: boolean;
 }
 
@@ -484,6 +490,7 @@ export interface WorkbenchBundle {
     interviewMode: 'any' | 'online' | 'onsite';
     minSalaryK: number;
     customGreetingPrompt: string;
+    careerProfile?: Record<string, unknown>;
     updatedAt: string;
   } | null;
   deliveryQueue: Array<{
@@ -541,10 +548,40 @@ export interface WorkbenchBundle {
     createdAt: string;
     updatedAt: string;
   }>;
+  promptPacks?: Array<{
+    id: string;
+    key: string;
+    name: string;
+    description: string;
+    builtin: boolean;
+    directionKey: string;
+    stages: Record<string, unknown>;
+    writingGuard: Record<string, unknown>;
+    options: Record<string, unknown>;
+    isDefault: boolean;
+    sortOrder: number;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  matchLenses?: Array<{
+    id: string;
+    name: string;
+    description: string;
+    isBuiltin: boolean;
+    isDefault: boolean;
+    weights: Record<string, unknown>;
+    directionBoost: string[];
+    preferenceOverrides: Record<string, unknown>;
+    sortOrder: number;
+    createdAt: string;
+    updatedAt: string;
+  }>;
 }
 
 export function summarizeBundle(bundle: WorkbenchBundle): BundleCounts {
   const latestFacts = bundle.revisions[bundle.revisions.length - 1]?.facts ?? [];
+  const promptPacks = Array.isArray(bundle.promptPacks) ? bundle.promptPacks : [];
+  const matchLenses = Array.isArray(bundle.matchLenses) ? bundle.matchLenses : [];
   return {
     revisions: bundle.revisions.length,
     facts: latestFacts.length,
@@ -559,6 +596,10 @@ export function summarizeBundle(bundle: WorkbenchBundle): BundleCounts {
     targetDirections: bundle.targetDirections.length,
     customDirections: bundle.targetDirections.filter((d) => !d.builtin).length,
     referenceMaterials: bundle.referenceMaterials.length,
+    promptPacks: promptPacks.length,
+    customPromptPacks: promptPacks.filter((p) => !p.builtin).length,
+    matchLenses: matchLenses.length,
+    customMatchLenses: matchLenses.filter((l) => !l.isBuiltin).length,
     hasDiscoverySettings: Boolean(bundle.discoverySettings),
   };
 }
@@ -596,6 +637,8 @@ export async function getWorkbenchCounts(userId: string): Promise<BundleCounts> 
     queueRows,
     directionRows,
     materialRows,
+    promptPackRows,
+    matchLensRows,
   ] = await Promise.all([
     db.select({ revision: careerMasterRevisions.revision, facts: careerMasterRevisions.facts }).from(careerMasterRevisions).where(eq(careerMasterRevisions.userId, userId)).orderBy(asc(careerMasterRevisions.revision)),
     db.select({ id: careerJobs.id }).from(careerJobs).where(eq(careerJobs.userId, userId)),
@@ -608,6 +651,8 @@ export async function getWorkbenchCounts(userId: string): Promise<BundleCounts> 
     db.select({ id: careerDeliveryQueue.id }).from(careerDeliveryQueue).where(eq(careerDeliveryQueue.userId, userId)),
     db.select({ builtin: careerTargetDirections.builtin }).from(careerTargetDirections).where(eq(careerTargetDirections.userId, userId)),
     db.select({ id: careerReferenceMaterials.id }).from(careerReferenceMaterials).where(eq(careerReferenceMaterials.userId, userId)),
+    db.select({ builtin: careerPromptPacks.builtin }).from(careerPromptPacks).where(eq(careerPromptPacks.userId, userId)),
+    db.select({ isBuiltin: careerMatchLenses.isBuiltin }).from(careerMatchLenses).where(eq(careerMatchLenses.userId, userId)),
   ]);
 
   const latestFacts = (revisionRows[revisionRows.length - 1]?.facts as Fact[] | undefined) ?? [];
@@ -625,6 +670,10 @@ export async function getWorkbenchCounts(userId: string): Promise<BundleCounts> 
     targetDirections: directionRows.length,
     customDirections: (directionRows as Array<{ builtin: boolean }>).filter((d) => !d.builtin).length,
     referenceMaterials: materialRows.length,
+    promptPacks: promptPackRows.length,
+    customPromptPacks: (promptPackRows as Array<{ builtin: boolean }>).filter((p) => !p.builtin).length,
+    matchLenses: matchLensRows.length,
+    customMatchLenses: (matchLensRows as Array<{ isBuiltin: boolean }>).filter((l) => !l.isBuiltin).length,
     hasDiscoverySettings: settingsRows.length > 0,
   };
 }
@@ -644,6 +693,8 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
     queueRows,
     directionRows,
     materialRows,
+    promptPackRows,
+    matchLensRows,
   ] = await Promise.all([
     db.select().from(careerMasterRevisions).where(eq(careerMasterRevisions.userId, userId)).orderBy(asc(careerMasterRevisions.revision)),
     db.select().from(careerJobs).where(eq(careerJobs.userId, userId)).orderBy(asc(careerJobs.createdAt)),
@@ -656,11 +707,15 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
     db.select().from(careerDeliveryQueue).where(eq(careerDeliveryQueue.userId, userId)).orderBy(asc(careerDeliveryQueue.createdAt)),
     db.select().from(careerTargetDirections).where(eq(careerTargetDirections.userId, userId)).orderBy(asc(careerTargetDirections.sortOrder)),
     db.select().from(careerReferenceMaterials).where(eq(careerReferenceMaterials.userId, userId)).orderBy(asc(careerReferenceMaterials.createdAt)),
+    db.select().from(careerPromptPacks).where(eq(careerPromptPacks.userId, userId)).orderBy(asc(careerPromptPacks.sortOrder)),
+    db.select().from(careerMatchLenses).where(eq(careerMatchLenses.userId, userId)).orderBy(asc(careerMatchLenses.sortOrder)),
   ]);
 
   const hasCustomDirection = (directionRows as Array<{ builtin?: boolean; confirmed?: boolean }>).some(
     (d) => !d.builtin || d.confirmed,
   );
+  const hasCustomPromptPack = (promptPackRows as Array<{ builtin?: boolean }>).some((p) => !p.builtin);
+  const hasCustomMatchLens = (matchLensRows as Array<{ isBuiltin?: boolean }>).some((l) => !l.isBuiltin);
   if (
     revisionRows.length === 0 &&
     jobRows.length === 0 &&
@@ -669,7 +724,9 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
     materialRows.length === 0 &&
     queueRows.length === 0 &&
     settingsRows.length === 0 &&
-    !hasCustomDirection
+    !hasCustomDirection &&
+    !hasCustomPromptPack &&
+    !hasCustomMatchLens
   ) {
     throw new TransferError('empty', '这台机器上还没有可导出的工作台数据。', { status: 409 });
   }
@@ -698,7 +755,7 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
         '已定稿的投递简历快照（相对文件名）',
         '投递台账与面试复盘',
         '发现岗位池（含收藏状态、匹配依据）与投递队列',
-        '平台配置、黑名单规则、目标方向（含自定义）与参考素材池',
+        '平台配置、黑名单规则、目标方向（含自定义）、AI 提示词库与参考素材池',
         '技能成长清单与学习成果记录',
       ],
       excludes: ['模型密钥与设置', '本机绝对磁盘路径'],
@@ -846,6 +903,7 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
               : 'any',
           minSalaryK: Number(settingsRow.minSalaryK ?? 0),
           customGreetingPrompt: text(settingsRow.customGreetingPrompt),
+          careerProfile: isRecord(settingsRow.careerProfile) ? settingsRow.careerProfile : {},
           updatedAt: isoDate(settingsRow.updatedAt),
         }
       : null,
@@ -905,6 +963,34 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
       createdAt: isoDate(m.createdAt),
       updatedAt: isoDate(m.updatedAt),
     })),
+    promptPacks: (promptPackRows as Array<Record<string, unknown>>).map((p) => ({
+      id: String(p.id),
+      key: text(p.key),
+      name: text(p.name),
+      description: text(p.description),
+      builtin: Boolean(p.builtin),
+      directionKey: text(p.directionKey),
+      stages: isRecord(p.stages) ? p.stages : {},
+      writingGuard: isRecord(p.writingGuard) ? p.writingGuard : {},
+      options: isRecord(p.options) ? p.options : {},
+      isDefault: Boolean(p.isDefault),
+      sortOrder: Number(p.sortOrder ?? 0),
+      createdAt: isoDate(p.createdAt),
+      updatedAt: isoDate(p.updatedAt),
+    })),
+    matchLenses: (matchLensRows as Array<Record<string, unknown>>).map((l) => ({
+      id: String(l.id),
+      name: text(l.name),
+      description: text(l.description),
+      isBuiltin: Boolean(l.isBuiltin),
+      isDefault: Boolean(l.isDefault),
+      weights: isRecord(l.weights) ? l.weights : {},
+      directionBoost: Array.isArray(l.directionBoost) ? l.directionBoost.map(String) : [],
+      preferenceOverrides: isRecord(l.preferenceOverrides) ? l.preferenceOverrides : {},
+      sortOrder: Number(l.sortOrder ?? 0),
+      createdAt: isoDate(l.createdAt),
+      updatedAt: isoDate(l.updatedAt),
+    })),
   };
 }
 
@@ -942,6 +1028,8 @@ export function readBundle(payload: unknown): ParsedBackup {
     'deliveryQueue',
     'targetDirections',
     'referenceMaterials',
+    'promptPacks',
+    'matchLenses',
   ] as const) {
     if (root[key] !== undefined && !Array.isArray(root[key])) {
       problems.push(`备份字段 ${key} 格式损坏`);
@@ -992,6 +1080,8 @@ export function readBundle(payload: unknown): ParsedBackup {
       deliveryQueue: (Array.isArray(root.deliveryQueue) ? root.deliveryQueue : []) as WorkbenchBundle['deliveryQueue'],
       targetDirections: (Array.isArray(root.targetDirections) ? root.targetDirections : []) as WorkbenchBundle['targetDirections'],
       referenceMaterials: (Array.isArray(root.referenceMaterials) ? root.referenceMaterials : []) as WorkbenchBundle['referenceMaterials'],
+      promptPacks: (Array.isArray(root.promptPacks) ? root.promptPacks : []) as WorkbenchBundle['promptPacks'],
+      matchLenses: (Array.isArray(root.matchLenses) ? root.matchLenses : []) as WorkbenchBundle['matchLenses'],
     },
   };
 }
@@ -1015,6 +1105,10 @@ export async function restoreBundle(
     targetDirections: 0,
     customDirections: 0,
     referenceMaterials: 0,
+    promptPacks: 0,
+    customPromptPacks: 0,
+    matchLenses: 0,
+    customMatchLenses: 0,
     hasDiscoverySettings: false,
   };
 
@@ -1063,6 +1157,8 @@ export async function restoreBundle(
     existingMaterials,
     existingSettings,
     existingDirections,
+    existingPromptPacks,
+    existingMatchLenses,
   ] = await Promise.all([
     db.select({ revision: careerMasterRevisions.revision, facts: careerMasterRevisions.facts }).from(careerMasterRevisions).where(eq(careerMasterRevisions.userId, userId)).orderBy(asc(careerMasterRevisions.revision)),
     db.select({ id: careerJobs.id }).from(careerJobs).where(eq(careerJobs.userId, userId)),
@@ -1074,11 +1170,15 @@ export async function restoreBundle(
     db.select({ id: careerReferenceMaterials.id }).from(careerReferenceMaterials).where(eq(careerReferenceMaterials.userId, userId)),
     db.select({ id: careerDiscoverySettings.id }).from(careerDiscoverySettings).where(eq(careerDiscoverySettings.userId, userId)).limit(1),
     db.select({ builtin: careerTargetDirections.builtin, confirmed: careerTargetDirections.confirmed }).from(careerTargetDirections).where(eq(careerTargetDirections.userId, userId)),
+    db.select({ builtin: careerPromptPacks.builtin }).from(careerPromptPacks).where(eq(careerPromptPacks.userId, userId)),
+    db.select({ isBuiltin: careerMatchLenses.isBuiltin }).from(careerMatchLenses).where(eq(careerMatchLenses.userId, userId)),
   ]);
 
   const hasCustomOrConfirmedDir = (existingDirections as Array<{ builtin?: boolean; confirmed?: boolean }>).some(
     (d) => !d.builtin || d.confirmed,
   );
+  const hasCustomPack = (existingPromptPacks as Array<{ builtin?: boolean }>).some((p) => !p.builtin);
+  const hasCustomLens = (existingMatchLenses as Array<{ isBuiltin?: boolean }>).some((l) => !l.isBuiltin);
   const hasExisting =
     existingRevs.length > 0 ||
     existingJobs.length > 0 ||
@@ -1088,7 +1188,9 @@ export async function restoreBundle(
     existingQueue.length > 0 ||
     existingMaterials.length > 0 ||
     existingSettings.length > 0 ||
-    hasCustomOrConfirmedDir;
+    hasCustomOrConfirmedDir ||
+    hasCustomPack ||
+    hasCustomLens;
 
   if (hasExisting && options.replace !== true) {
     const latestFacts = (existingRevs[existingRevs.length - 1]?.facts as Fact[]) ?? [];
@@ -1121,6 +1223,8 @@ export async function restoreBundle(
     tx.delete(careerReferenceMaterials).where(eq(careerReferenceMaterials.userId, userId)).run();
     tx.delete(careerDiscoveredJobs).where(eq(careerDiscoveredJobs.userId, userId)).run();
     tx.delete(careerDiscoverySettings).where(eq(careerDiscoverySettings.userId, userId)).run();
+    tx.delete(careerPromptPacks).where(eq(careerPromptPacks.userId, userId)).run();
+    tx.delete(careerMatchLenses).where(eq(careerMatchLenses.userId, userId)).run();
     tx.delete(careerTargetDirections).where(eq(careerTargetDirections.userId, userId)).run();
     tx.delete(careerSkillsGrowth).where(eq(careerSkillsGrowth.userId, userId)).run();
     tx.delete(careerFinals).where(eq(careerFinals.userId, userId)).run();
@@ -1369,6 +1473,7 @@ export async function restoreBundle(
           interviewMode: ds.interviewMode || 'any',
           minSalaryK: Number(ds.minSalaryK ?? 0),
           customGreetingPrompt: ds.customGreetingPrompt || '',
+          careerProfile: isRecord(ds.careerProfile) ? ds.careerProfile : {},
           updatedAt: new Date(ds.updatedAt),
         })
         .run();
@@ -1448,6 +1553,52 @@ export async function restoreBundle(
         })
         .run();
     }
+
+    for (const p of bundle.promptPacks ?? []) {
+      tx.insert(careerPromptPacks)
+        .values({
+          id: crypto.randomUUID(),
+          userId,
+          key: p.key || `custom_${crypto.randomUUID().slice(0, 8)}`,
+          name: p.name,
+          description: p.description || '',
+          builtin: Boolean(p.builtin),
+          directionKey: p.directionKey || '',
+          stages: isRecord(p.stages) ? p.stages : {},
+          writingGuard: isRecord(p.writingGuard) ? p.writingGuard : {},
+          options: isRecord(p.options) ? p.options : {},
+          isDefault: Boolean(p.isDefault),
+          sortOrder: Number(p.sortOrder ?? 0),
+          createdAt: new Date(p.createdAt),
+          updatedAt: new Date(p.updatedAt),
+        })
+        .run();
+    }
+
+    const seenLensIds = new Set<string>();
+    for (const l of bundle.matchLenses ?? []) {
+      const builtinMatch =
+        l.isBuiltin && typeof l.id === 'string' ? l.id.match(/:(lens_[a-z_]+)$/) : null;
+      const mappedId = builtinMatch ? `${userId}:${builtinMatch[1]}` : crypto.randomUUID();
+      if (seenLensIds.has(mappedId)) continue;
+      seenLensIds.add(mappedId);
+      tx.insert(careerMatchLenses)
+        .values({
+          id: mappedId,
+          userId,
+          name: l.name,
+          description: l.description || '',
+          isBuiltin: Boolean(l.isBuiltin),
+          isDefault: Boolean(l.isDefault),
+          weights: isRecord(l.weights) ? l.weights : {},
+          directionBoost: Array.isArray(l.directionBoost) ? l.directionBoost : [],
+          preferenceOverrides: isRecord(l.preferenceOverrides) ? l.preferenceOverrides : {},
+          sortOrder: Number(l.sortOrder ?? 0),
+          createdAt: new Date(l.createdAt),
+          updatedAt: new Date(l.updatedAt),
+        })
+        .run();
+    }
   });
 
   const masterCounts = countFacts(bundle.revisions);
@@ -1467,6 +1618,10 @@ export async function restoreBundle(
     targetDirections: summary.targetDirections,
     customDirections: summary.customDirections,
     referenceMaterials: summary.referenceMaterials,
+    promptPacks: summary.promptPacks ?? 0,
+    customPromptPacks: summary.customPromptPacks ?? 0,
+    matchLenses: summary.matchLenses ?? 0,
+    customMatchLenses: summary.customMatchLenses ?? 0,
     hasDiscoverySettings: summary.hasDiscoverySettings,
   };
 }

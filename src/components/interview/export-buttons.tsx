@@ -72,7 +72,8 @@ function generateMarkdown(report: InterviewReport, session: InterviewSession): s
   const rounds = report.roundEvaluations as RoundEvaluation[];
 
   lines.push(`# 面试报告：${session.jobTitle}`);
-  lines.push(`> 日期：${new Date(session.createdAt).toLocaleDateString()} · 综合评分：${report.overallScore}/100\n`);
+  const overallLabel = report.overallScore >= 0 ? `${report.overallScore}/100` : '证据不足 / 未评分';
+  lines.push(`> 日期：${new Date(session.createdAt).toLocaleDateString()} · 综合评分：${overallLabel}\n`);
   lines.push(`## 总体评价\n\n${report.overallFeedback}\n`);
 
   lines.push(`## 能力维度\n`);
@@ -83,11 +84,13 @@ function generateMarkdown(report: InterviewReport, session: InterviewSession): s
 
   lines.push(`## 分轮评估\n`);
   for (const r of rounds) {
-    lines.push(`### ${r.interviewerName}（${r.interviewerType}）— ${r.score}/100\n`);
+    const rLabel = r.score !== null && r.score >= 0 ? `${r.score}/100` : '未评分';
+    lines.push(`### ${r.interviewerName}（${r.interviewerType}）— ${rLabel}\n`);
     lines.push(`${r.feedback}\n`);
     for (const q of r.questions) {
       const tags = [q.marked && '📌复习', q.hinted && '💡提示', q.skipped && '⏭跳过'].filter(Boolean).join(' ');
-      lines.push(`#### Q: ${q.question} ${'⭐'.repeat(q.score)} ${tags}\n`);
+      const stars = q.score !== null && q.score >= 1 ? '⭐'.repeat(q.score) : '[证据不足/未评分]';
+      lines.push(`#### Q: ${q.question} ${stars} ${tags}\n`);
       lines.push(`**回答摘要**：${q.answerSummary}\n`);
       if (q.highlights.length) lines.push(`✅ **亮点**：${q.highlights.join('；')}\n`);
       if (q.weaknesses.length) lines.push(`❌ **不足**：${q.weaknesses.join('；')}\n`);

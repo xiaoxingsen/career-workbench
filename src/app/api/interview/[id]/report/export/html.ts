@@ -1,14 +1,18 @@
 import type { RoundEvaluation, DimensionScore, ImprovementItem } from '@/types/interview';
 import { BRAND_COLORS } from '@/lib/brand-constants';
 
-function getGradeLabel(score: number): { zh: string; color: string } {
+function getGradeLabel(score: number | null): { zh: string; color: string } {
+  if (score === null || score < 0) return { zh: '未评分', color: '#71717a' };
   if (score >= 90) return { zh: '优秀', color: '#16a34a' };
   if (score >= 75) return { zh: '良好', color: '#2563eb' };
   if (score >= 60) return { zh: '合格', color: '#ca8a04' };
   return { zh: '需提升', color: '#dc2626' };
 }
 
-function starHtml(score: number): string {
+function starHtml(score: number | null): string {
+  if (score === null || score < 1) {
+    return '<span style="color:#71717a;font-size:10px;">证据不足/未评分</span>';
+  }
   return Array.from({ length: 5 }, (_, i) =>
     `<span style="color:${i < score ? '#facc15' : '#e5e7eb'};">★</span>`
   ).join('');
@@ -94,7 +98,7 @@ export function generateInterviewReportHtml(report: any, session: any): string {
 <div class="page">
   <div class="header">
     <div class="score-circle">
-      <div class="score-number">${report.overallScore}</div>
+      <div class="score-number">${report.overallScore !== null && report.overallScore >= 0 ? report.overallScore : '--'}</div>
       <div class="score-label">${grade.zh}</div>
     </div>
     <div class="header-info">
@@ -127,7 +131,7 @@ export function generateInterviewReportHtml(report: any, session: any): string {
       <div class="round">
         <div class="round-header">
           <span class="round-name">${r.interviewerName} · ${r.interviewerType}</span>
-          <span class="round-score">${r.score}</span>
+          <span class="round-score">${r.score !== null && r.score >= 0 ? r.score : '未评分'}</span>
         </div>
         <div class="round-feedback">${r.feedback}</div>
         ${r.questions.map((q, qi) => `

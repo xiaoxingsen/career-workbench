@@ -310,3 +310,35 @@ export async function checkFile(buffer: Buffer, sections: ResumeSection[], kind:
     return inspectText('', sections, 'unreadable');
   }
 }
+
+/**
+ * Generates a standardized ATS-friendly resume filename following PM best practices:
+ * `目标岗位-姓名-经验标签.pdf`
+ */
+export function suggestExportFilename(input: {
+  targetTitle?: string;
+  name?: string;
+  highlight?: string;
+  ext?: '.pdf' | '.docx';
+}): string {
+  const safe = (s?: string) => (s ?? '').replace(/[\\/:*?"<>|\r\n]+/g, '').trim().slice(0, 32);
+  const parts = [safe(input.targetTitle), safe(input.name), safe(input.highlight)].filter(Boolean);
+  const stem = parts.length > 0 ? parts.join('-') : '简历定稿';
+  return `${stem}${input.ext ?? '.pdf'}`;
+}
+
+/**
+ * Non-blocking PM resume hygiene hints derived from 36-sample benchmark (one-page density, filler words).
+ */
+export function checkResumeDensityWarnings(sections: ResumeSection[], pageCount: number): string[] {
+  const warnings: string[] = [];
+  if (pageCount > 1) {
+    warnings.push(`当前导出共 ${pageCount} 页（若工作年限在 5 年以内，建议精简保留在 1 页 A4 内以提升 15 秒首屏通过率）`);
+  }
+  const flatText = JSON.stringify(sections);
+  const fillerHits = ['性格开朗', '抗压能力强', '热爱产品事业'].filter((w) => flatText.includes(w));
+  if (fillerHits.length > 0) {
+    warnings.push(`检测到通用自我评价套话（${fillerHits.join('、')}），建议替换为可验证的业务或项目事实`);
+  }
+  return warnings;
+}

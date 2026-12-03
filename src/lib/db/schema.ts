@@ -127,4 +127,6 @@ export {
   careerDeliveryQueue,
   careerTargetDirections,
   careerReferenceMaterials,
+  careerPromptPacks,
+  careerMatchLenses,
 } from './schema-career';

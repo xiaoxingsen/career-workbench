@@ -4,7 +4,16 @@ import { useTranslations } from 'next-intl';
 import { cn } from '@/lib/utils';
 import type { InterviewReport, InterviewSession } from '@/types/interview';
 
-function getGrade(score: number): { key: string; color: string; bg: string; border: string } {
+function getGrade(score: number | null): { key: string; label?: string; color: string; bg: string; border: string } {
+  if (score === null || score < 0) {
+    return {
+      key: 'unscored',
+      label: '未评分',
+      color: 'text-zinc-500',
+      bg: 'bg-zinc-50 dark:bg-zinc-800/60',
+      border: 'border-zinc-200 dark:border-zinc-700',
+    };
+  }
   if (score >= 90) return { key: 'excellent', color: 'text-green-600', bg: 'bg-green-50 dark:bg-green-950/30', border: 'border-green-200 dark:border-green-800' };
   if (score >= 75) return { key: 'good', color: 'text-blue-600', bg: 'bg-blue-50 dark:bg-blue-950/30', border: 'border-blue-200 dark:border-blue-800' };
   if (score >= 60) return { key: 'pass', color: 'text-yellow-600', bg: 'bg-yellow-50 dark:bg-yellow-950/30', border: 'border-yellow-200 dark:border-yellow-800' };
@@ -18,6 +27,7 @@ interface ReportOverviewProps {
 
 export function ReportOverview({ report, session }: ReportOverviewProps) {
   const t = useTranslations('interview.report');
+  const hasScore = typeof report.overallScore === 'number' && report.overallScore >= 0;
   const grade = getGrade(report.overallScore);
   const interviewers = session.selectedInterviewers as any[];
 
@@ -25,9 +35,11 @@ export function ReportOverview({ report, session }: ReportOverviewProps) {
     <div className="rounded-xl border bg-white p-6 dark:bg-zinc-900">
       <div className="mb-5 flex flex-col items-center gap-4 sm:flex-row sm:items-center sm:gap-5">
         <div className={cn('flex h-20 w-20 flex-col items-center justify-center rounded-full border-[3px]', grade.border, grade.bg)}>
-          <div className="text-3xl font-extrabold leading-none">{report.overallScore}</div>
+          <div className={cn('font-extrabold leading-none', hasScore ? 'text-3xl' : 'text-sm text-zinc-500')}>
+            {hasScore ? report.overallScore : '证据不足'}
+          </div>
           <div className={cn('mt-0.5 text-xs font-semibold', grade.color)}>
-            {t(`grade.${grade.key}`)}
+            {grade.label ?? t(`grade.${grade.key}`)}
           </div>
         </div>
         <div className="flex-1 text-center sm:text-left">
@@ -37,7 +49,7 @@ export function ReportOverview({ report, session }: ReportOverviewProps) {
             {' · '}
             {interviewers.length} 轮面试
             {' · '}
-            {t('overallScore')} {report.overallScore}/100
+            {t('overallScore')} {hasScore ? `${report.overallScore}/100` : '证据不足 / 未评分'}
           </p>
         </div>
       </div>

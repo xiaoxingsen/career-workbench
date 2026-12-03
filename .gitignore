@@ -59,4 +59,5 @@ release-next/
 # Local exported resumes & scratch notes (never commit to git)
 简历导出/
 docs/task-reports/
+docs/design/
 待优化功能.txt

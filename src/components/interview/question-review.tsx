@@ -18,14 +18,24 @@ export function QuestionReview({ evaluation, index }: QuestionReviewProps) {
     <div className="rounded-md border p-4">
       <div className="mb-2 flex items-center gap-2">
         <span className="text-sm font-medium text-zinc-500">Q{index + 1}</span>
-        <div className="flex gap-0.5">
-          {Array.from({ length: 5 }).map((_, i) => (
-            <Star
-              key={i}
-              className={cn('h-3 w-3', i < evaluation.score ? 'fill-yellow-400 text-yellow-400' : 'text-zinc-200')}
-            />
-          ))}
-        </div>
+        {evaluation.score !== null && evaluation.score >= 1 ? (
+          <div className="flex gap-0.5">
+            {Array.from({ length: 5 }).map((_, i) => (
+              <Star
+                key={i}
+                className={cn('h-3 w-3', i < (evaluation.score ?? 0) ? 'fill-yellow-400 text-yellow-400' : 'text-zinc-200')}
+              />
+            ))}
+          </div>
+        ) : (
+          <Badge variant="outline" className="text-xs text-zinc-500">
+            {evaluation.scoreStatus === 'skipped'
+              ? '已跳过'
+              : evaluation.scoreStatus === 'not_asked'
+                ? '未提问'
+                : '证据不足 / 未评分'}
+          </Badge>
+        )}
         {evaluation.marked && (
           <Badge variant="outline" className="text-xs text-yellow-600">
             <Bookmark className="mr-1 h-3 w-3" />

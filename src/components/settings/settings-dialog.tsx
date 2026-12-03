@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { useLocale } from 'next-intl';
 import { useTheme } from 'next-themes';
-import { Settings, Cpu, Paintbrush, PenTool, Eye, EyeOff, Sun, Moon, Monitor, ChevronsUpDown, Check, Loader2, Plus, Pencil, Trash2 } from 'lucide-react';
+import { Settings, Cpu, Paintbrush, PenTool, Sparkles, Eye, EyeOff, Sun, Moon, Monitor, ChevronsUpDown, Check, Loader2, Plus, Pencil, Trash2 } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -43,6 +43,7 @@ import { useTourStore } from '@/stores/tour-store';
 import { usePathname, useRouter } from '@/i18n/routing';
 import { locales, localeNames } from '@/i18n/config';
 import { cn } from '@/lib/utils';
+import { PromptPacksPanel } from './prompt-packs-panel';
 
 export function SettingsDialog() {
   const t = useTranslations('settings');
@@ -234,7 +235,7 @@ export function SettingsDialog() {
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && closeModal()}>
-      <DialogContent className="sm:max-w-[540px] p-0 gap-0">
+      <DialogContent className="sm:max-w-[640px] p-0 gap-0">
         <DialogHeader className="px-6 pt-6 pb-0">
           <DialogTitle className="flex items-center gap-2">
             <Settings className="h-5 w-5 text-zinc-500" />
@@ -248,6 +249,10 @@ export function SettingsDialog() {
               <TabsTrigger value="ai" className="flex-1 gap-1.5 cursor-pointer">
                 <Cpu className="h-3.5 w-3.5" />
                 {t('ai.title')}
+              </TabsTrigger>
+              <TabsTrigger value="prompts" className="flex-1 gap-1.5 cursor-pointer">
+                <Sparkles className="h-3.5 w-3.5" />
+                AI 提示词库
               </TabsTrigger>
               <TabsTrigger value="appearance" className="flex-1 gap-1.5 cursor-pointer">
                 <Paintbrush className="h-3.5 w-3.5" />
@@ -692,6 +697,11 @@ export function SettingsDialog() {
                 onCheckedChange={setShowLegacyModules}
               />
             </div>
+          </TabsContent>
+
+          {/* AI Prompt Packs Tab */}
+          <TabsContent value="prompts" className="max-h-[72vh] overflow-y-auto px-6 pb-6 pt-4">
+            <PromptPacksPanel />
           </TabsContent>
         </Tabs>
       </DialogContent>

@@ -1,0 +1,971 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import { del, hasModel, modelHeaders, post, put } from '@/lib/career/client';
+import type {
+  CareerProfileView,
+  MatchLensView,
+  MatchLensWeights,
+} from '@/lib/career/matching/types';
+
+interface CareerProfileDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  profile: CareerProfileView | null;
+  lenses: MatchLensView[];
+  activeLensId?: string;
+  onSelectLens?: (lensId: string) => void;
+  onRefresh: () => Promise<void>;
+}
+
+const WORK_MODE_PRESETS = ['现场办公', '混合办公', '远程/居家', '不加班/双休'];
+const STAGE_PRESETS = ['大厂AI部门', '独角兽/准上市', 'B轮及以上', '高速成长创业团队', '国央企数智化'];
+
+function splitCsv(text: string): string[] {
+  return Array.from(
+    new Set(
+      text
+        .split(/[,，、\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  );
+}
+
+export function CareerProfileDrawer({
+  open,
+  onClose,
+  profile,
+  lenses,
+  activeLensId,
+  onSelectLens,
+  onRefresh,
+}: CareerProfileDrawerProps) {
+  const [tab, setTab] = useState<'profile' | 'lenses'>('profile');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Profile form state
+  const [headline, setHeadline] = useState('');
+  const [primaryDir, setPrimaryDir] = useState('');
+  const [secondaryDirs, setSecondaryDirs] = useState<string[]>([]);
+  const [citiesText, setCitiesText] = useState('');
+  const [salaryMinK, setSalaryMinK] = useState(0);
+  const [salaryMaxK, setSalaryMaxK] = useState(0);
+  const [workModes, setWorkModes] = useState<string[]>([]);
+  const [companyStages, setCompanyStages] = useState<string[]>([]);
+  const [industriesText, setIndustriesText] = useState('');
+  const [dealbreakersText, setDealbreakersText] = useState('');
+  const [coreStrengthsText, setCoreStrengthsText] = useState('');
+  const [aiSummary, setAiSummary] = useState('');
+  const [yearsOverride, setYearsOverride] = useState<string>('');
+
+  // Lens editor state
+  const [editingLensId, setEditingLensId] = useState<string>('');
+  const [lensName, setLensName] = useState('');
+  const [lensDesc, setLensDesc] = useState('');
+  const [lensWeights, setLensWeights] = useState<MatchLensWeights>({
+    resume_evidence: 45,
+    direction_fit: 25,
+    material_potential: 10,
+    preference_fit: 20,
+  });
+  const [lensBoostDirs, setLensBoostDirs] = useState<string[]>([]);
+  const [lensMinSalary, setLensMinSalary] = useState<string>('');
+  const [lensCities, setLensCities] = useState('');
+  const [lensMustKeywords, setLensMustKeywords] = useState('');
+  const [lensExcludeKeywords, setLensExcludeKeywords] = useState('');
+  const [lensDefault, setLensDefault] = useState(false);
+
+  // New lens inline form
+  const [creatingLens, setCreatingLens] = useState(false);
+  const [newLensName, setNewLensName] = useState('');
+
+  useEffect(() => {
+    if (!open || !profile) return;
+    const s = profile.stored;
+    setHeadline(s.headline);
+    setPrimaryDir(s.primaryDirectionKey);
+    setSecondaryDirs(s.secondaryDirectionKeys);
+    setCitiesText(s.preferredCities.join('、'));
+    setSalaryMinK(s.targetSalaryMinK);
+    setSalaryMaxK(s.targetSalaryMaxK);
+    setWorkModes(s.workModes);
+    setCompanyStages(s.companyStages);
+    setIndustriesText(s.targetIndustries.join('、'));
+    setDealbreakersText(s.dealbreakers.join('、'));
+    setCoreStrengthsText(s.coreStrengths.join('\n'));
+    setAiSummary(s.aiSummary);
+    setYearsOverride(s.yearsExperienceOverride !== null ? String(s.yearsExperienceOverride) : '');
+  }, [open, profile]);
+
+  useEffect(() => {
+    if (!open || lenses.length === 0) return;
+    const chosen =
+      lenses.find((l) => l.id === editingLensId) ??
+      lenses.find((l) => l.id === activeLensId) ??
+      lenses.find((l) => l.isDefault) ??
+      lenses[0];
+    if (chosen) {
+      setEditingLensId(chosen.id);
+      setLensName(chosen.name);
+      setLensDesc(chosen.description);
+      setLensWeights({ ...chosen.weights });
+      setLensBoostDirs([...chosen.directionBoost]);
+      setLensMinSalary(
+        chosen.preferenceOverrides.minSalaryK !== undefined
+          ? String(chosen.preferenceOverrides.minSalaryK)
+          : '',
+      );
+      setLensCities((chosen.preferenceOverrides.preferredCities ?? []).join('、'));
+      setLensMustKeywords((chosen.preferenceOverrides.mustIncludeKeywords ?? []).join('、'));
+      setLensExcludeKeywords((chosen.preferenceOverrides.excludeKeywords ?? []).join('、'));
+      setLensDefault(chosen.isDefault);
+    }
+  }, [open, lenses, activeLensId, editingLensId]);
+
+  if (!open) return null;
+
+  const activeLens = lenses.find((l) => l.id === editingLensId);
+  const directions = profile?.snapshot.activeDirections ?? [];
+
+  async function handleSaveProfile() {
+    setBusy('save-profile');
+    setError(null);
+    setNotice(null);
+    try {
+      await put('/api/career/profile', {
+        headline,
+        primaryDirectionKey: primaryDir,
+        secondaryDirectionKeys: secondaryDirs,
+        preferredCities: splitCsv(citiesText),
+        targetSalaryMinK: Math.max(0, Number(salaryMinK) || 0),
+        targetSalaryMaxK: Math.max(0, Number(salaryMaxK) || 0),
+        workModes,
+        companyStages,
+        targetIndustries: splitCsv(industriesText),
+        dealbreakers: splitCsv(dealbreakersText),
+        coreStrengths: coreStrengthsText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean),
+        aiSummary,
+        yearsExperienceOverride: yearsOverride.trim() ? Number(yearsOverride) : null,
+      });
+      setNotice('职业画像已保存，岗位发现池已按最新定位重算适配度。');
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存职业画像失败');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleAiRefineProfile() {
+    setBusy('ai-refine');
+    setError(null);
+    setNotice(null);
+    try {
+      const headers = hasModel() ? modelHeaders() : {};
+      const res = await fetch('/api/career/profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ action: 'ai_refine' }),
+      });
+      const json = (await res.json()) as { profile?: CareerProfileView; mode?: string; error?: string };
+      if (!res.ok) throw new Error(json.error || '提炼职业画像失败');
+      if (json.profile) {
+        const s = json.profile.stored;
+        setHeadline(s.headline);
+        setCoreStrengthsText(s.coreStrengths.join('\n'));
+        setAiSummary(s.aiSummary);
+      }
+      setNotice(
+        json.mode === 'model'
+          ? '已完成 AI 事实级职业定位提炼（仅基于已确认母简历事实，未混入未确认外部素材）。'
+          : '已按本地结构化规则从母简历提炼职业画像（配置 AI 模型后可获得更强语义总结）。',
+      );
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'AI 提炼失败');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSaveLens() {
+    if (!editingLensId) return;
+    setBusy('save-lens');
+    setError(null);
+    setNotice(null);
+    try {
+      const prefOverrides: Record<string, unknown> = {};
+      if (lensMinSalary.trim() !== '') {
+        prefOverrides.minSalaryK = Math.max(0, Number(lensMinSalary) || 0);
+      }
+      const cities = splitCsv(lensCities);
+      if (cities.length) prefOverrides.preferredCities = cities;
+      const must = splitCsv(lensMustKeywords);
+      if (must.length) prefOverrides.mustIncludeKeywords = must;
+      const exc = splitCsv(lensExcludeKeywords);
+      if (exc.length) prefOverrides.excludeKeywords = exc;
+
+      const res = await fetch(`/api/career/lenses/${editingLensId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: lensName,
+          description: lensDesc,
+          weights: lensWeights,
+          directionBoost: lensBoostDirs,
+          preferenceOverrides: prefOverrides,
+          isDefault: lensDefault,
+        }),
+      });
+      const json = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(json.error || '保存评分视角失败');
+      setNotice(`评分视角「${lensName}」已更新。`);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存评分视角失败');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleCreateLens() {
+    if (!newLensName.trim()) {
+      setError('请填写新视角名称');
+      return;
+    }
+    setBusy('create-lens');
+    setError(null);
+    try {
+      const res = await post<{ lens: MatchLensView }>('/api/career/lenses', {
+        name: newLensName.trim(),
+        description: '自定义多维度岗位评分视角',
+        weights: lensWeights,
+        directionBoost: lensBoostDirs,
+      });
+      setCreatingLens(false);
+      setNewLensName('');
+      setEditingLensId(res.lens.id);
+      onSelectLens?.(res.lens.id);
+      setNotice(`已创建自定义视角「${res.lens.name}」。`);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '新建视角失败');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDuplicateLens() {
+    if (!editingLensId) return;
+    setBusy('dup-lens');
+    setError(null);
+    try {
+      const res = await post<{ lens: MatchLensView }>('/api/career/lenses', {
+        action: 'duplicate',
+        sourceId: editingLensId,
+      });
+      setEditingLensId(res.lens.id);
+      onSelectLens?.(res.lens.id);
+      setNotice(`已复制视角为「${res.lens.name}」，可自由调整权重。`);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '复制视角失败');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleResetBuiltinLens() {
+    if (!editingLensId || !activeLens?.isBuiltin) return;
+    setBusy('reset-lens');
+    setError(null);
+    try {
+      await post(`/api/career/lenses/${editingLensId}`, { action: 'reset' });
+      setNotice('已重置该内置评分视角的默认参数。');
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重置失败');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDeleteLens() {
+    if (!editingLensId || activeLens?.isBuiltin) return;
+    setBusy('delete-lens');
+    setError(null);
+    try {
+      await del(`/api/career/lenses/${editingLensId}`);
+      setEditingLensId('');
+      setNotice('已删除自定义评分视角。');
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '删除视角失败');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const weightTotal =
+    lensWeights.resume_evidence +
+    lensWeights.direction_fit +
+    lensWeights.material_potential +
+    lensWeights.preference_fit;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+      <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+        {/* Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 px-6 py-4">
+          <div>
+            <h2 className="text-base font-semibold text-zinc-900">
+              职业画像 & 可插拔评分视角中心
+            </h2>
+            <p className="mt-0.5 text-xs text-zinc-500">
+              统一沉淀你的求职定位与条件偏好，并用「内置预设 + 自定义扩展」的评分视角驱动岗位发现排序与可视化象限。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-zinc-200 px-3 py-1.5 text-xs text-zinc-600 hover:bg-zinc-50"
+          >
+            关闭
+          </button>
+        </div>
+
+        {/* Tabs */}
+        <div className="flex border-b border-zinc-200 bg-zinc-50 px-6">
+          <button
+            type="button"
+            onClick={() => setTab('profile')}
+            className={`border-b-2 px-4 py-2.5 text-sm font-medium ${
+              tab === 'profile'
+                ? 'border-zinc-900 text-zinc-900'
+                : 'border-transparent text-zinc-500 hover:text-zinc-800'
+            }`}
+          >
+            我的职业画像
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('lenses')}
+            className={`border-b-2 px-4 py-2.5 text-sm font-medium ${
+              tab === 'lenses'
+                ? 'border-zinc-900 text-zinc-900'
+                : 'border-transparent text-zinc-500 hover:text-zinc-800'
+            }`}
+          >
+            评分视角插件管理 ({lenses.length})
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          {error && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
+              {error}
+            </div>
+          )}
+          {notice && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
+              {notice}
+            </div>
+          )}
+
+          {tab === 'profile' && profile && (
+            <div className="space-y-5">
+              {/* Live Grounded Snapshot */}
+              <div className="rounded-xl border border-sky-200 bg-sky-50/50 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-sky-900">
+                    实时联动底座快照（只读实证，严格隔离外部参考素材）
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy === 'ai-refine'}
+                    onClick={() => void handleAiRefineProfile()}
+                    className="rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-800 disabled:opacity-50"
+                  >
+                    {busy === 'ai-refine' ? '正在提炼…' : 'AI 基于已确认事实提炼'}
+                  </button>
+                </div>
+                <div className="grid gap-2 text-xs text-zinc-700 sm:grid-cols-4">
+                  <div className="rounded-lg bg-white px-3 py-2 border border-sky-100">
+                    <div className="text-[11px] text-zinc-500">母简历实证</div>
+                    <div className="mt-0.5 font-semibold text-zinc-900">
+                      {profile.snapshot.confirmedFactCount} 条（v{profile.snapshot.masterRevision}）
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-white px-3 py-2 border border-sky-100">
+                    <div className="text-[11px] text-zinc-500">推断相关年限</div>
+                    <div className="mt-0.5 font-semibold text-zinc-900">
+                      {profile.snapshot.inferredYears !== null ? `约 ${profile.snapshot.inferredYears} 年` : '未识别'}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-white px-3 py-2 border border-sky-100">
+                    <div className="text-[11px] text-zinc-500">技能成长（在学）</div>
+                    <div className="mt-0.5 font-semibold text-zinc-900">
+                      {profile.snapshot.learningSkills.length} 项
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-white px-3 py-2 border border-sky-100">
+                    <div className="text-[11px] text-zinc-500">外部参考素材池</div>
+                    <div className="mt-0.5 font-semibold text-zinc-900">
+                      {profile.snapshot.materialSummary.totalMaterials} 份（仅作潜力提示）
+                    </div>
+                  </div>
+                </div>
+                {profile.snapshot.topSkills.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-zinc-500">高频已确认技能：</span>
+                    {profile.snapshot.topSkills.slice(0, 8).map((sk) => (
+                      <span
+                        key={sk}
+                        className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-800"
+                      >
+                        {sk}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Editable Profile Fields */}
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-zinc-700">
+                    一句话职业定位（用于搜岗对齐与招呼语背景）
+                  </label>
+                  <input
+                    type="text"
+                    value={headline}
+                    onChange={(e) => setHeadline(e.target.value)}
+                    placeholder="例如：AI Agent 与 B端复杂系统产品经理（5年经验，擅长规则引擎与评测闭环）"
+                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-700">主打求职方向</label>
+                  <select
+                    value={primaryDir}
+                    onChange={(e) => setPrimaryDir(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="">自动识别 / 不固定</option>
+                    {directions.map((d) => (
+                      <option key={d.key} value={d.key}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-700">
+                    确认工作年限（留空则自动推断）
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={40}
+                    value={yearsOverride}
+                    onChange={(e) => setYearsOverride(e.target.value)}
+                    placeholder="例如：5"
+                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-zinc-700">次要探索方向（多选）</label>
+                  <div className="mt-1.5 flex flex-wrap gap-2">
+                    {directions
+                      .filter((d) => d.key !== primaryDir)
+                      .map((d) => {
+                        const active = secondaryDirs.includes(d.key);
+                        return (
+                          <button
+                            key={d.key}
+                            type="button"
+                            onClick={() =>
+                              setSecondaryDirs((prev) =>
+                                prev.includes(d.key)
+                                  ? prev.filter((k) => k !== d.key)
+                                  : [...prev, d.key],
+                              )
+                            }
+                            className={`rounded-full border px-3 py-1 text-xs ${
+                              active
+                                ? 'border-zinc-900 bg-zinc-900 text-white'
+                                : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+                            }`}
+                          >
+                            {d.name}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-700">
+                    期望城市（顿号或逗号分隔，留空不限）
+                  </label>
+                  <input
+                    type="text"
+                    value={citiesText}
+                    onChange={(e) => setCitiesText(e.target.value)}
+                    placeholder="例如：深圳、上海、杭州"
+                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700">期望月薪下限 (K)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={salaryMinK}
+                      onChange={(e) => setSalaryMinK(Number(e.target.value) || 0)}
+                      className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700">期望月薪上限 (K)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={salaryMaxK}
+                      onChange={(e) => setSalaryMaxK(Number(e.target.value) || 0)}
+                      className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-700">工作方式偏好</label>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {WORK_MODE_PRESETS.map((mode) => {
+                      const active = workModes.includes(mode);
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() =>
+                            setWorkModes((prev) =>
+                              prev.includes(mode)
+                                ? prev.filter((x) => x !== mode)
+                                : [...prev, mode],
+                            )
+                          }
+                          className={`rounded-lg border px-2.5 py-1 text-xs ${
+                            active
+                              ? 'border-indigo-600 bg-indigo-50 text-indigo-800'
+                              : 'border-zinc-200 bg-white text-zinc-600'
+                          }`}
+                        >
+                          {mode}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-700">公司阶段偏好</label>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {STAGE_PRESETS.map((st) => {
+                      const active = companyStages.includes(st);
+                      return (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() =>
+                            setCompanyStages((prev) =>
+                              prev.includes(st) ? prev.filter((x) => x !== st) : [...prev, st],
+                            )
+                          }
+                          className={`rounded-lg border px-2.5 py-1 text-xs ${
+                            active
+                              ? 'border-indigo-600 bg-indigo-50 text-indigo-800'
+                              : 'border-zinc-200 bg-white text-zinc-600'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-700">
+                    偏好赛道 / 行业（顿号分隔）
+                  </label>
+                  <input
+                    type="text"
+                    value={industriesText}
+                    onChange={(e) => setIndustriesText(e.target.value)}
+                    placeholder="例如：人工智能、具身机器人、智能制造、ToB SaaS"
+                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-700">
+                    硬性避坑/排除词（命中即扣偏好分）
+                  </label>
+                  <input
+                    type="text"
+                    value={dealbreakersText}
+                    onChange={(e) => setDealbreakersText(e.target.value)}
+                    placeholder="例如：外包、驻场、销售、单休、出差50%"
+                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-zinc-700">
+                    核心真实优势（每行一条，源自母简历实证）
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={coreStrengthsText}
+                    onChange={(e) => setCoreStrengthsText(e.target.value)}
+                    placeholder="点击上方「AI 基于已确认事实提炼」自动汇总，也可手工精修…"
+                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-xs"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-zinc-700">职业定位综述</label>
+                  <textarea
+                    rows={2}
+                    value={aiSummary}
+                    onChange={(e) => setAiSummary(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === 'lenses' && (
+            <div className="grid gap-5 md:grid-cols-12">
+              {/* Lens Selector List */}
+              <div className="space-y-2 md:col-span-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-700">全部视角插件</span>
+                  <button
+                    type="button"
+                    onClick={() => setCreatingLens((v) => !v)}
+                    className="rounded border border-zinc-300 px-2 py-0.5 text-xs text-zinc-700 hover:bg-zinc-50"
+                  >
+                    + 新建视角
+                  </button>
+                </div>
+
+                {creatingLens && (
+                  <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2">
+                    <input
+                      type="text"
+                      value={newLensName}
+                      onChange={(e) => setNewLensName(e.target.value)}
+                      placeholder="新视角名称（如：AI硬核冲刺）"
+                      className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                    <div className="flex justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCreatingLens(false)}
+                        className="rounded border border-zinc-200 bg-white px-2 py-1 text-[11px]"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy === 'create-lens'}
+                        onClick={() => void handleCreateLens()}
+                        className="rounded bg-zinc-900 px-2.5 py-1 text-[11px] text-white"
+                      >
+                        创建
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  {lenses.map((l) => (
+                    <button
+                      key={l.id}
+                      type="button"
+                      onClick={() => setEditingLensId(l.id)}
+                      className={`w-full rounded-xl border p-3 text-left transition ${
+                        editingLensId === l.id
+                          ? 'border-zinc-900 bg-zinc-50 shadow-xs'
+                          : 'border-zinc-200 bg-white hover:bg-zinc-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-semibold text-zinc-900">{l.name}</span>
+                        <div className="flex gap-1">
+                          {l.isDefault && (
+                            <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] text-indigo-800">
+                              默认
+                            </span>
+                          )}
+                          <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500">
+                            {l.isBuiltin ? '内置' : '自定义'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="mt-1 text-[11px] text-zinc-500 line-clamp-2">
+                        {l.description}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Active Lens Config */}
+              {activeLens && (
+                <div className="space-y-4 rounded-xl border border-zinc-200 bg-zinc-50/40 p-4 md:col-span-8">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-semibold text-zinc-900">
+                      编辑视角：{activeLens.name}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleDuplicateLens()}
+                        disabled={busy === 'dup-lens'}
+                        className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs text-zinc-700 hover:bg-zinc-50"
+                      >
+                        复制为新视角
+                      </button>
+                      {activeLens.isBuiltin ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleResetBuiltinLens()}
+                          disabled={busy === 'reset-lens'}
+                          className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs text-amber-800 hover:bg-amber-100"
+                        >
+                          重置默认
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteLens()}
+                          disabled={busy === 'delete-lens'}
+                          className="rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                        >
+                          删除
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-700">视角名称</label>
+                      <input
+                        type="text"
+                        value={lensName}
+                        onChange={(e) => setLensName(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-sm"
+                      />
+                    </div>
+                    <div className="flex items-end pb-1.5">
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-700">
+                        <input
+                          type="checkbox"
+                          checked={lensDefault}
+                          onChange={(e) => setLensDefault(e.target.checked)}
+                        />
+                        设为「岗位发现」默认启动视角
+                      </label>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-medium text-zinc-700">说明</label>
+                      <input
+                        type="text"
+                        value={lensDesc}
+                        onChange={(e) => setLensDesc(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  {/* 4-Dimension Weights */}
+                  <div className="space-y-2 rounded-xl border border-zinc-200 bg-white p-3.5">
+                    <div className="flex items-center justify-between text-xs font-medium text-zinc-800">
+                      <span>四维评分权重配比（自动按总和 {weightTotal} 归一化）</span>
+                    </div>
+                    {(
+                      [
+                        ['resume_evidence', '母简历硬凭证（真实经历命中）'],
+                        ['direction_fit', '求职方向匹配度'],
+                        ['material_potential', '外部参考素材与成长潜力（仅参考提示）'],
+                        ['preference_fit', '薪资/城市/工作方式偏好'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <div key={key} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-zinc-600">{label}</span>
+                          <span className="font-mono font-semibold text-zinc-900">
+                            {lensWeights[key]} ({weightTotal > 0 ? Math.round((lensWeights[key] / weightTotal) * 100) : 0}%)
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={lensWeights[key]}
+                          onChange={(e) =>
+                            setLensWeights((prev) => ({
+                              ...prev,
+                              [key]: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full accent-zinc-900"
+                        />
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Direction Boost & Overrides */}
+                  <div className="space-y-2 rounded-xl border border-zinc-200 bg-white p-3.5">
+                    <div className="text-xs font-medium text-zinc-800">
+                      该视角重点倾斜方向（命中时方向分 +15）
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {directions.map((d) => {
+                        const active = lensBoostDirs.includes(d.key);
+                        return (
+                          <button
+                            key={d.key}
+                            type="button"
+                            onClick={() =>
+                              setLensBoostDirs((prev) =>
+                                prev.includes(d.key)
+                                  ? prev.filter((k) => k !== d.key)
+                                  : [...prev, d.key],
+                              )
+                            }
+                            className={`rounded-full border px-2.5 py-0.5 text-xs ${
+                              active
+                                ? 'border-zinc-900 bg-zinc-900 text-white'
+                                : 'border-zinc-200 bg-zinc-50 text-zinc-700'
+                            }`}
+                          >
+                            {d.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="grid gap-2.5 pt-2 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-[11px] text-zinc-600">
+                          视角覆盖最低薪资 (K，留空用画像/全局设置)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={lensMinSalary}
+                          onChange={(e) => setLensMinSalary(e.target.value)}
+                          placeholder="留空不覆盖"
+                          className="mt-1 w-full rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-zinc-600">
+                          视角限定城市（顿号分隔，留空不覆盖）
+                        </label>
+                        <input
+                          type="text"
+                          value={lensCities}
+                          onChange={(e) => setLensCities(e.target.value)}
+                          placeholder="例如：深圳、上海"
+                          className="mt-1 w-full rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-zinc-600">
+                          必含优先词（加分，否则扣偏好分）
+                        </label>
+                        <input
+                          type="text"
+                          value={lensMustKeywords}
+                          onChange={(e) => setLensMustKeywords(e.target.value)}
+                          placeholder="例如：Agent、RAG、双休"
+                          className="mt-1 w-full rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-zinc-600">
+                          额外排除词（命中即重扣分）
+                        </label>
+                        <input
+                          type="text"
+                          value={lensExcludeKeywords}
+                          onChange={(e) => setLensExcludeKeywords(e.target.value)}
+                          placeholder="例如：外包、兼职"
+                          className="mt-1 w-full rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="flex items-center justify-between border-t border-zinc-200 bg-zinc-50 px-6 py-3.5">
+          <span className="text-xs text-zinc-500">
+            所有配置仅存储在本地 SQLite，跨设备备份时可随全量包导出恢复。
+          </span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-zinc-200 bg-white px-4 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+            >
+              关闭
+            </button>
+            {tab === 'profile' ? (
+              <button
+                type="button"
+                disabled={busy === 'save-profile'}
+                onClick={() => void handleSaveProfile()}
+                className="rounded-lg bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+              >
+                {busy === 'save-profile' ? '保存中…' : '保存职业画像'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy === 'save-lens' || !activeLens}
+                onClick={() => void handleSaveLens()}
+                className="rounded-lg bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+              >
+                {busy === 'save-lens' ? '保存中…' : '保存视角设置'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

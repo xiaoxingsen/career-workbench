@@ -106,6 +106,20 @@
       "when": 1796373600000,
       "tag": "0014_career_job_revisions_and_match",
       "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1796460000000,
+      "tag": "0015_career_prompt_packs",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1796546400000,
+      "tag": "0016_career_profile_and_lenses",
+      "breakpoints": true
     }
   ]
 }

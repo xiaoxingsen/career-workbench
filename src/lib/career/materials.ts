@@ -11,6 +11,7 @@ import { applySkillToDrafts, extractNamedSkills, importLearnedSkill, upsertSkill
 import { conceptsOf } from './lexicon';
 import {
   BUILTIN_DIRECTION_PRESETS,
+  getDirectionEvidenceGuide,
   MATERIAL_POSITIONING_META,
   type MaterialPositioning,
   type MaterialRecommendation,
@@ -64,6 +65,7 @@ function rowToDirection(row: Record<string, unknown>): TargetDirectionView {
     focusKeywords: cleanStringList(row.focusKeywords),
     prioritySkills: cleanStringList(row.prioritySkills),
     pitchHint: String(row.pitchHint ?? ''),
+    evidenceGuide: getDirectionEvidenceGuide(String(row.key ?? '')) || undefined,
     sortOrder: Number(row.sortOrder ?? 0),
     updatedAt: toIsoString(row.updatedAt),
   };

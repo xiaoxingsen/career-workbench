@@ -3,7 +3,7 @@ import { generateText } from 'ai';
 import { getModel, extractAIConfig, AIConfigError, getJsonProviderOptions } from '@/lib/ai/provider';
 import { resolveUser, getUserIdFromRequest } from '@/lib/auth/helpers';
 import { interviewRepository } from '@/lib/db/repositories/interview.repository';
-import { interviewReportSchema } from '@/lib/ai/interview-report-schema';
+import { interviewReportSchema, normalizeInterviewReport } from '@/lib/ai/interview-report-schema';
 import { extractJson } from '@/lib/ai/extract-json';
 import { dbReady } from '@/lib/db';
 
@@ -161,11 +161,12 @@ DO NOT use alternative names like "comprehensiveScore", "capabilityScores", "dir
       providerOptions: getJsonProviderOptions(aiConfig),
     });
 
-    const report = extractJson(text, interviewReportSchema);
+    const parsedReport = extractJson(text, interviewReportSchema);
+    const report = normalizeInterviewReport(parsedReport);
 
     const saved = await interviewRepository.createReport({
       sessionId,
-      overallScore: report.overallScore,
+      overallScore: report.overallScore ?? -1,
       dimensionScores: report.dimensionScores,
       roundEvaluations: report.roundEvaluations,
       overallFeedback: report.overallFeedback,

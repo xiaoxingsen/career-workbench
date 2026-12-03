@@ -7,7 +7,9 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { hasModel, modelHeaders, post, request } from '@/lib/career/client';
 import { BUILTIN_DIRECTION_PRESETS, type TargetDirectionView } from '@/lib/career/materials-types';
-import type { ProposalRiskFlag } from '@/lib/career/types';
+import type { PromptPackView } from '@/lib/career/optimizer/types';
+import type { Fact, ProposalRiskFlag } from '@/lib/career/types';
+import { ContextPickerDrawer, type ContextPickerFactOption } from './context-picker-drawer';
 
 export type OptimizeStyle = 'natural' | 'result' | 'star' | 'senior' | 'concise' | 'custom';
 
@@ -188,6 +190,7 @@ function useOptimizeStyles() {
 
 interface DirectionChoice {
   id: string;
+  key?: string;
   name: string;
   focusKeywords: string[];
   prioritySkills: string[];
@@ -199,6 +202,7 @@ let cachedDirections: DirectionChoice[] | null = null;
 function fallbackDirections(): DirectionChoice[] {
   return BUILTIN_DIRECTION_PRESETS.map((p) => ({
     id: p.key,
+    key: p.key,
     name: p.name,
     focusKeywords: p.focusKeywords,
     prioritySkills: p.prioritySkills,
@@ -219,6 +223,7 @@ function useTargetDirections() {
           .filter((r) => r.enabled)
           .map((r) => ({
             id: r.id,
+            key: r.key,
             name: r.name,
             focusKeywords: r.focusKeywords ?? [],
             prioritySkills: r.prioritySkills ?? [],
@@ -521,6 +526,48 @@ interface OptimizeResponse {
   reviewerCritique?: string;
   interviewQuestion?: string;
   draftBeforeReview?: string;
+  retriedForRisk?: boolean;
+  promptPackName?: string;
+}
+
+function usePromptPacksList() {
+  const [packs, setPacks] = useState<PromptPackView[]>([]);
+  useEffect(() => {
+    let active = true;
+    request<{ items: PromptPackView[] }>('/api/career/prompts')
+      .then((res) => {
+        if (active && Array.isArray(res.items)) setPacks(res.items);
+      })
+      .catch(() => {
+        // fallback cleanly
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  return packs;
+}
+
+function useMasterContextFactOptions(excludeText: string): ContextPickerFactOption[] {
+  const [facts, setFacts] = useState<ContextPickerFactOption[]>([]);
+  useEffect(() => {
+    let active = true;
+    request<{ facts?: Fact[] }>('/api/career/master')
+      .then((res) => {
+        if (!active || !Array.isArray(res.facts)) return;
+        const list = res.facts
+          .filter((f) => f.kind === 'bullet' && (f.confirmed || f.provisional) && !f.archived && f.text.trim() !== excludeText.trim())
+          .map((f) => ({ id: f.id, section: f.section, group: f.group, text: f.text }));
+        setFacts(list);
+      })
+      .catch(() => {
+        // ignore if master not initialized
+      });
+    return () => {
+      active = false;
+    };
+  }, [excludeText]);
+  return facts;
 }
 
 export function ExperienceOptimizer({
@@ -542,17 +589,45 @@ export function ExperienceOptimizer({
 }) {
   const { options, addCustomStyle, updateCustomStyle, removeCustomStyle, exportStylesJson, importStylesJson } = useOptimizeStyles();
   const directions = useTargetDirections();
+  const promptPacks = usePromptPacksList();
+  const availableFacts = useMasterContextFactOptions(text);
   const [selectedId, setSelectedId] = useState<string>('natural');
+  const [promptPackId, setPromptPackId] = useState<string>('');
   const [directionId, setDirectionId] = useState<string>('');
   const [deepReview, setDeepReview] = useState(false);
   const [extraInstruction, setExtraInstruction] = useState('');
   const [includeContext, setIncludeContext] = useState(true);
+  const [contextFactIds, setContextFactIds] = useState<string[]>([]);
+  const [materialIds, setMaterialIds] = useState<string[]>([]);
+  const [includeGlobalSkeleton, setIncludeGlobalSkeleton] = useState(true);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<OptimizeResponse | null>(null);
 
   const selectedOption = options.find((item) => item.id === selectedId) ?? options[0];
+
+  function buildPayload(option: StyleOption, previewPromptOnly = false) {
+    const combinedCustom = [option.instruction?.trim(), extraInstruction.trim()].filter(Boolean).join('；');
+    const dir = directions.find((d) => d.id === directionId);
+    return {
+      mode: 'single',
+      text,
+      section,
+      group,
+      style: option.style,
+      deepReview,
+      ...(promptPackId ? { promptPackId } : {}),
+      ...(dir ? { direction: { key: dir.key, name: dir.name, focusKeywords: dir.focusKeywords, prioritySkills: dir.prioritySkills, pitchHint: dir.pitchHint } } : {}),
+      ...(combinedCustom ? { customInstruction: combinedCustom } : {}),
+      ...(includeContext && siblingBullets.length > 0 ? { siblingBullets } : {}),
+      ...(backgroundContext ? { backgroundContext } : {}),
+      contextFactIds,
+      materialIds,
+      includeGlobalSkeleton,
+      previewPromptOnly,
+    };
+  }
 
   async function run(option: StyleOption = selectedOption) {
     if (!text.trim()) {
@@ -566,23 +641,10 @@ export function ExperienceOptimizer({
     setSelectedId(option.id);
     setLoading(true);
     setError('');
-    const combinedCustom = [option.instruction?.trim(), extraInstruction.trim()].filter(Boolean).join('；');
-    const dir = directions.find((d) => d.id === directionId);
     try {
       const res = await post<OptimizeResponse>(
         '/api/career/master/optimize',
-        {
-          mode: 'single',
-          text,
-          section,
-          group,
-          style: option.style,
-          deepReview,
-          ...(dir ? { direction: { name: dir.name, focusKeywords: dir.focusKeywords, prioritySkills: dir.prioritySkills, pitchHint: dir.pitchHint } } : {}),
-          ...(combinedCustom ? { customInstruction: combinedCustom } : {}),
-          ...(includeContext && siblingBullets.length > 0 ? { siblingBullets } : {}),
-          ...(backgroundContext ? { backgroundContext } : {}),
-        },
+        buildPayload(option, false),
         modelHeaders(),
       );
       setResult(res);
@@ -593,12 +655,42 @@ export function ExperienceOptimizer({
     }
   }
 
+  async function previewPrompt() {
+    if (!text.trim()) return null;
+    try {
+      return await post<{ previewPrompt?: string; estimatedChars?: number; promptPackName?: string }>(
+        '/api/career/master/optimize',
+        buildPayload(selectedOption, true),
+        modelHeaders(),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Prompt 预览生成失败');
+      return null;
+    }
+  }
+
   return (
     <div className="mt-2 rounded-xl border border-sky-200/80 bg-sky-50/40 p-3 text-xs dark:border-sky-900 dark:bg-sky-950/20">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
           <Sparkles className="h-3.5 w-3.5" />
           <span>单条 AI 优化</span>
+          {promptPacks.length > 0 && (
+            <select
+              value={promptPackId}
+              onChange={(e) => setPromptPackId(e.target.value)}
+              disabled={loading || applying}
+              className="h-6 rounded border border-sky-200 bg-white px-1.5 text-[11px] font-normal text-zinc-700 dark:border-sky-800 dark:bg-zinc-900 dark:text-zinc-200"
+              title="选择提示词方案（可在右上角设置 → AI 提示词库自定义）"
+            >
+              <option value="">提示词方案：跟随默认</option>
+              {promptPacks.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}{p.isDefault ? '（默认）' : ''}
+                </option>
+              ))}
+            </select>
+          )}
           {siblingBullets.length > 0 && (
             <label className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white/80 px-2 py-0.5 text-[11px] font-normal text-sky-800 dark:bg-zinc-900 dark:text-sky-300">
               <input
@@ -618,6 +710,20 @@ export function ExperienceOptimizer({
         >
           <X className="h-3.5 w-3.5" />
         </button>
+      </div>
+
+      <div className="mt-2">
+        <ContextPickerDrawer
+          compact
+          availableFacts={availableFacts}
+          selectedFactIds={contextFactIds}
+          onChangeFactIds={setContextFactIds}
+          selectedMaterialIds={materialIds}
+          onChangeMaterialIds={setMaterialIds}
+          includeGlobalSkeleton={includeGlobalSkeleton}
+          onChangeIncludeGlobalSkeleton={setIncludeGlobalSkeleton}
+          onPreviewPrompt={previewPrompt}
+        />
       </div>
 
       <OptimizeStyleBar

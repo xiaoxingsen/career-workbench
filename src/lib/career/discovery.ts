@@ -35,8 +35,11 @@ import { splitRequirements } from './jd';
 import { conceptsOf } from './lexicon';
 import { eligibleFacts } from './master';
 import { createJob, generateDraft } from './service';
+import { evaluateJobsWithLens, loadScoringContext } from './matching/evaluator';
+import { listMatchLenses } from './matching/lenses';
+import { resolveEffectivePromptPack } from './optimizer/prompts';
 import { normalize } from './text';
-import type { Fact, Requirement } from './types';
+import type { Fact, Overrides, Requirement } from './types';
 
 export * from './discovery-types';
 
@@ -1267,10 +1270,14 @@ export async function listDiscoveredJobs(
     status?: string;
     search?: string;
     includeFiltered?: boolean;
+    lensId?: string;
+    directionKey?: string;
+    quadrant?: string;
+    tier?: string;
   },
 ): Promise<DiscoveryListResponse> {
   await dbReady;
-  const [rows, settings, drafts, finals, latestMasterRows] = await Promise.all([
+  const [rows, settings, drafts, finals, latestMasterRows, lenses] = await Promise.all([
     db
       .select()
       .from(careerDiscoveredJobs)
@@ -1293,7 +1300,18 @@ export async function listDiscoveredJobs(
       .where(eq(careerMasterRevisions.userId, userId))
       .orderBy(desc(careerMasterRevisions.revision))
       .limit(1),
+    listMatchLenses(userId),
   ]);
+
+  const activeLens =
+    (query?.lensId ? lenses.find((l) => l.id === query.lensId) : undefined) ??
+    lenses.find((l) => l.isDefault) ??
+    lenses[0];
+  const scoringCtx = await loadScoringContext(userId, {
+    lensId: activeLens?.id,
+    lens: activeLens,
+    settings,
+  });
 
   const masterRevision = Number(latestMasterRows[0]?.revision ?? 0);
   const latestDraftByJob = new Map<string, string>();
@@ -1378,21 +1396,63 @@ export async function listDiscoveredJobs(
     };
   });
 
-  const searchNeedle = (query?.search ?? '').trim().toLowerCase();
-  const filtered = allViews.filter((item) => {
-    if (query?.platform && query.platform !== 'all' && item.platform !== query.platform) return false;
-    if (query?.status && query.status !== 'all' && item.status !== query.status) return false;
-    if (query?.includeFiltered === false && item.filterReasons.length > 0) return false;
-    if (
-      searchNeedle &&
-      !`${item.company} ${item.title} ${item.city} ${item.jd}`.toLowerCase().includes(searchNeedle)
-    ) {
-      return false;
-    }
-    return true;
-  });
+  const { items: evaluatedAll, visualSummary } = evaluateJobsWithLens(allViews, scoringCtx);
 
-  return { items: filtered, stats, settings, masterRevision, staleCount };
+  const searchNeedle = (query?.search ?? '').trim().toLowerCase();
+  const filtered = evaluatedAll
+    .filter((item) => {
+      if (query?.platform && query.platform !== 'all' && item.platform !== query.platform) return false;
+      if (query?.status && query.status !== 'all' && item.status !== query.status) return false;
+      if (query?.includeFiltered === false && item.filterReasons.length > 0) return false;
+      if (
+        searchNeedle &&
+        !`${item.company} ${item.title} ${item.city} ${item.jd}`.toLowerCase().includes(searchNeedle)
+      ) {
+        return false;
+      }
+      if (
+        query?.directionKey &&
+        query.directionKey !== 'all' &&
+        item.lensEvaluation?.bestDirectionKey !== query.directionKey
+      ) {
+        return false;
+      }
+      if (
+        query?.quadrant &&
+        query.quadrant !== 'all' &&
+        item.lensEvaluation?.quadrant !== query.quadrant
+      ) {
+        return false;
+      }
+      if (query?.tier && query.tier !== 'all') {
+        const score = item.lensEvaluation?.compositeScore ?? item.matchScore;
+        const isFiltered = item.filterReasons.length > 0 || item.status === 'ignored';
+        if (query.tier === 'filtered' && !isFiltered) return false;
+        if (query.tier === 'priority' && (isFiltered || score < 75)) return false;
+        if (query.tier === 'tailorable' && (isFiltered || score < 55 || score >= 75)) return false;
+        if (query.tier === 'exploratory' && (isFiltered || score >= 55)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const scoreDiff =
+        (b.lensEvaluation?.compositeScore ?? b.matchScore) -
+        (a.lensEvaluation?.compositeScore ?? a.matchScore);
+      if (scoreDiff !== 0) return scoreDiff;
+      return b.matchScore - a.matchScore;
+    });
+
+  return {
+    items: filtered,
+    stats,
+    settings,
+    masterRevision,
+    staleCount,
+    activeLensId: activeLens?.id,
+    lenses,
+    visualSummary,
+    careerProfile: scoringCtx.profile,
+  };
 }
 
 export interface ImportDiscoveredInput {
@@ -1777,20 +1837,62 @@ export async function promoteDiscoveredJobToJob(
   let draftNote: string | undefined;
   if (options.createDraft) {
     const existingDrafts = await db
-      .select({ id: careerDrafts.id })
+      .select({ id: careerDrafts.id, overrides: careerDrafts.overrides })
       .from(careerDrafts)
       .where(and(eq(careerDrafts.jobId, jobId), eq(careerDrafts.userId, userId)))
       .orderBy(desc(careerDrafts.version))
       .limit(1);
+    let createdNewDraft = false;
+    let currentOverrides: Overrides = {};
     if (existingDrafts[0]) {
       draftId = existingDrafts[0].id;
+      currentOverrides =
+        existingDrafts[0].overrides && typeof existingDrafts[0].overrides === 'object'
+          ? (existingDrafts[0].overrides as Overrides)
+          : {};
     } else {
       try {
         const res = await generateDraft(userId, jobId, { pages: 1, allowModel: false });
         draftId = res.draft.id;
         draftNote = res.note;
+        createdNewDraft = true;
+        currentOverrides = (res.draft.overrides as Overrides | undefined) ?? {};
       } catch (err) {
         draftNote = err instanceof Error ? err.message : '已转入岗位库，请先完善母简历后再生成草稿';
+      }
+    }
+
+    if (draftId && (createdNewDraft || !currentOverrides.initialContext)) {
+      try {
+        const preListing = await listDiscoveredJobs(userId);
+        const targetItem = preListing.items.find((i) => i.id === discoveredId);
+        const evalData = targetItem?.lensEvaluation;
+        const bestDirectionKey =
+          evalData?.aiReview?.recommendedDirectionKey || evalData?.bestDirectionKey || '';
+        const pack = await resolveEffectivePromptPack(
+          userId,
+          undefined,
+          bestDirectionKey || undefined,
+        );
+        const materialIds =
+          evalData?.aiReview?.recommendedMaterialIds?.length
+            ? evalData.aiReview.recommendedMaterialIds.slice(0, 3)
+            : (evalData?.recommendedMaterials ?? []).slice(0, 3).map((m) => m.id);
+        const nextOverrides: Overrides = {
+          ...currentOverrides,
+          initialContext: {
+            directionKey: bestDirectionKey || undefined,
+            promptPackId: pack.id,
+            materialIds,
+            fromDiscoveredJobId: discoveredId,
+          },
+        };
+        await db
+          .update(careerDrafts)
+          .set({ overrides: nextOverrides, updatedAt: new Date() })
+          .where(eq(careerDrafts.id, draftId));
+      } catch {
+        // Non-fatal: keep draft without initialContext if context resolution fails.
       }
     }
   }

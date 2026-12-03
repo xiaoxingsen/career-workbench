@@ -70,10 +70,13 @@ export interface DimensionScore {
   maxScore: number;
 }
 
+export type ScoreStatus = 'scored' | 'insufficient_evidence' | 'skipped' | 'not_asked';
+
 export interface QuestionEvaluation {
   question: string;
   answerSummary: string;
-  score: number;
+  score: number | null;
+  scoreStatus?: ScoreStatus;
   highlights: string[];
   weaknesses: string[];
   referenceTips: string;
@@ -86,7 +89,8 @@ export interface RoundEvaluation {
   roundId: string;
   interviewerType: string;
   interviewerName: string;
-  score: number;
+  score: number | null;
+  scoreStatus?: ScoreStatus;
   feedback: string;
   questions: QuestionEvaluation[];
 }

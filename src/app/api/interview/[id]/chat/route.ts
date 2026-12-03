@@ -28,9 +28,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     let resumeContent: string | undefined;
-    // Practice started from a final reads the résumé exactly as it was sent.
+    // Practice started from a draft or final reads the frozen snapshot as it was when started.
     // The draft and the master résumé may have moved on since; the snapshot has not.
-    if (session.careerFinalId && session.resumeSnapshot) {
+    if (session.resumeSnapshot) {
       resumeContent = JSON.stringify(session.resumeSnapshot);
     } else if (session.resumeId) {
       const resume = await resumeRepository.findById(session.resumeId as string);

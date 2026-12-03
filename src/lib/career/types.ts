@@ -195,7 +195,9 @@ export type ProposalRiskCode =
   | 'ownership_upgraded'
   | 'topic_drift'
   | 'cross_time_skill_fusion'
-  | 'jd_verbatim_copy';
+  | 'jd_verbatim_copy'
+  | 'external_metric_leak'
+  | 'ungrounded_claim';
 
 export interface ProposalRiskFlag {
   code: ProposalRiskCode;
@@ -203,7 +205,31 @@ export interface ProposalRiskFlag {
   detail: string;
 }
 
-export type ProposalStyle = 'batch' | 'clear' | 'quantify' | 'star' | 'jd' | 'skill_fusion';
+export type ProposalStyle = 'batch' | 'clear' | 'quantify' | 'star' | 'jd' | 'skill_fusion' | 'investigate';
+
+export interface EvidenceRef {
+  sourceKind: 'master_fact' | 'clarification' | 'reference_material';
+  sourceId: string;
+  label: string;
+  excerpt: string;
+}
+
+export interface ProposalClaim {
+  text: string;
+  actor: 'candidate' | 'team' | 'reference_only';
+  evidenceRefs: EvidenceRef[];
+}
+
+export interface DraftClarification {
+  id: string;
+  requirementId?: string;
+  group: string;
+  question: string;
+  answer: string;
+  scope: 'draft_only' | 'saved_to_master';
+  savedFactId?: string;
+  answeredAt: string;
+}
 
 export interface RewriteProposal {
   id: string;
@@ -217,6 +243,11 @@ export interface RewriteProposal {
   reason: string;
   reviewerCritique?: string;
   interviewQuestion?: string;
+  claims?: ProposalClaim[];
+  usedMaterials?: Array<{ id: string; title: string; positioning: string }>;
+  promptPackId?: string;
+  unresolved?: string[];
+  retriedForRisk?: boolean;
   riskFlags: ProposalRiskFlag[];
   status: 'pending' | 'accepted' | 'rejected' | 'edited';
   finalText?: string;
@@ -306,8 +337,17 @@ export interface Overrides {
   headingEdits?: Record<string, HeadingEdit>;
   /** Human-reviewed AI rewrite proposals attached to this draft. */
   proposals?: RewriteProposal[];
+  /** User-confirmed clarification answers gathered during investigation for this draft. */
+  clarifications?: DraftClarification[];
   /** Selected section IDs for selective export (empty/undefined means all). */
   exportSections?: string[];
+  /** Pre-populated context from Visual Discovery Workbench when promoted to draft. */
+  initialContext?: {
+    directionKey?: string;
+    promptPackId?: string;
+    materialIds?: string[];
+    fromDiscoveredJobId?: string;
+  };
 }
 
 /** One sentence that exists only in this draft. */

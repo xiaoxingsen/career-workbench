@@ -11,8 +11,21 @@ export async function GET(request: NextRequest) {
     const status = sp.get('status') ?? undefined;
     const search = sp.get('search') ?? undefined;
     const includeFiltered = sp.get('includeFiltered') !== '0' && sp.get('includeFiltered') !== 'false';
+    const lensId = sp.get('lensId') ?? undefined;
+    const directionKey = sp.get('directionKey') ?? undefined;
+    const quadrant = sp.get('quadrant') ?? undefined;
+    const tier = sp.get('tier') ?? undefined;
     return NextResponse.json(
-      await listDiscoveredJobs(userId, { platform, status, search, includeFiltered }),
+      await listDiscoveredJobs(userId, {
+        platform,
+        status,
+        search,
+        includeFiltered,
+        lensId,
+        directionKey,
+        quadrant,
+        tier,
+      }),
     );
   } catch (error) {
     return failure(error);
