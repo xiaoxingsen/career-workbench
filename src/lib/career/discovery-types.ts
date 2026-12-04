@@ -170,7 +170,9 @@ export interface DiscoveredJobView {
   filterReasons: string[];
   linkedJobId: string | null;
   latestDraftId: string | null;
+  latestDraftVersion?: number | null;
   latestFinalId: string | null;
+  latestFinalVersion?: number | null;
   sourceMeta: Record<string, unknown>;
   /** Active lens evaluation (multi-dimensional score + potential + quadrant); optional additive field. */
   lensEvaluation?: JobLensEvaluation;
@@ -220,20 +222,35 @@ export interface RawDiscoveredJob {
 }
 
 export const FIT_LEVEL_META: Record<DiscoveryFitLevel, { label: string; badge: string }> = {
-  strong: { label: '高度匹配', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-  match: { label: '较为匹配', badge: 'bg-sky-50 text-sky-700 border-sky-200' },
-  cautious: { label: '存在缺口', badge: 'bg-amber-50 text-amber-800 border-amber-200' },
-  unfit: { label: '匹配度低', badge: 'bg-zinc-100 text-zinc-600 border-zinc-200' },
-  unknown: { label: '待评估', badge: 'bg-zinc-100 text-zinc-500 border-zinc-200' },
+  strong: {
+    label: '高度匹配',
+    badge: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
+  },
+  match: {
+    label: '较为匹配',
+    badge: 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800',
+  },
+  cautious: {
+    label: '存在缺口',
+    badge: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800',
+  },
+  unfit: {
+    label: '匹配度低',
+    badge: 'bg-zinc-100 text-zinc-600 border-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700',
+  },
+  unknown: {
+    label: '待评估',
+    badge: 'bg-zinc-100 text-zinc-500 border-zinc-200 dark:bg-zinc-800 dark:text-zinc-400 dark:border-zinc-700',
+  },
 };
 
 export const DISCOVERY_STATUS_META: Record<DiscoveryJobStatus, { label: string; badge: string }> = {
-  new: { label: '待筛选', badge: 'bg-zinc-100 text-zinc-700' },
-  shortlisted: { label: '已收藏', badge: 'bg-sky-50 text-sky-700' },
-  imported: { label: '已转入改简历', badge: 'bg-indigo-50 text-indigo-700' },
-  greeted: { label: '已打招呼', badge: 'bg-cyan-50 text-cyan-700' },
-  applied: { label: '已投递', badge: 'bg-emerald-50 text-emerald-700' },
-  ignored: { label: '已忽略', badge: 'bg-zinc-100 text-zinc-400' },
+  new: { label: '待筛选', badge: 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300' },
+  shortlisted: { label: '已收藏', badge: 'bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300' },
+  imported: { label: '已转入改简历', badge: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300' },
+  greeted: { label: '已打招呼', badge: 'bg-cyan-50 text-cyan-700 dark:bg-cyan-950/60 dark:text-cyan-300' },
+  applied: { label: '已投递', badge: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' },
+  ignored: { label: '已忽略', badge: 'bg-zinc-100 text-zinc-400 dark:bg-zinc-800/70 dark:text-zinc-500' },
 };
 
 export function platformDisplayName(

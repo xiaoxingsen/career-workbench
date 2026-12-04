@@ -617,10 +617,14 @@ export async function updateJob(
         .from(careerDiscoveredJobs)
         .where(and(eq(careerDiscoveredJobs.linkedJobId, jobId), eq(careerDiscoveredJobs.userId, userId)));
       if (linked.length > 0) {
-        const [{ scoreDiscoveredJob }, master] = await Promise.all([import('./discovery'), getMaster(userId)]);
+        const [{ scoreDiscoveredJob, readConfirmedYearsOverride }, master] = await Promise.all([
+          import('./discovery'),
+          getMaster(userId),
+        ]);
+        const yearsExperienceOverride = await readConfirmedYearsOverride(userId);
         const masterFacts = (master?.facts as Fact[] | undefined) ?? [];
         const masterRevision = master?.revision ?? 0;
-        const score = scoreDiscoveredJob(jd, requirements, masterFacts);
+        const score = scoreDiscoveredJob(jd, requirements, masterFacts, { yearsExperienceOverride });
         for (const row of linked as Array<{ id: string }>) {
           await db
             .update(careerDiscoveredJobs)

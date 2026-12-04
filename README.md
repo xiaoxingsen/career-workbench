@@ -7,7 +7,7 @@
 母简历资产沉淀 · 求职方向与素材隔离 · 可视化搜岗与 4 维评分视角 · 提示词中心与双路径查证 · 零乱码导出 · 受控投递台账 · 技能成长反哺
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v0.10.2-emerald.svg)](package.json)
+[![Version](https://img.shields.io/badge/Version-v0.12.1-emerald.svg)](package.json)
 [![Electron](https://img.shields.io/badge/Electron-43.3-47848f.svg)](https://www.electronjs.org/)
 [![Next.js](https://img.shields.io/badge/Next.js-16-black.svg)](https://nextjs.org/)
 [![SQLite](https://img.shields.io/badge/Storage-SQLite%20WAL%20Local-003b57.svg)](src/lib/db)
@@ -16,7 +16,7 @@
 
 ---
 
-## 核心理念与 7 页签工作闭环
+## 核心理念与 6 页签工作闭环
 
 告别在十几份 Word / PDF 之间来回复制粘贴、简历越改越浮夸、投完就忘的求职流程。工作台将求职过程组织为一套「真实性优先、人工把关、插件化可扩展」的本地桌面闭环：
 
@@ -25,8 +25,8 @@
 2. **方向与素材（`/career/materials`）**
    内置 **AI / 具身智能 / B端 / C端 / 硬件** 5 套 PM 求职方向预设（含赛道关注词、优先能力与证据口径指南），支持用户自定义增删方向；独立管理公司研究与行业参考素材池，实现 **物理隔离** 与 `学习内化 → 技能成长 → 可选并入母简历 → 岗位稿融合` 闭环。
 3. **岗位发现（`/career/discover`）**
-   插件化多平台适配器（内置 BOSS直聘、猎聘、通用网页，支持自定义扩展），配合独立登录态桌面端浏览窗采集岗位与拦截规则。内置 **统一职业画像** + **可插拔 4 维评分视角（实证 / 方向 / 潜力 / 偏好）** + **BossClaw 可视化工作台**（分层汇总、全链路转化漏斗、方向分布对比、可交互 2D 四象限散点图与单岗 AI 深度语义点评），严格保证外部素材仅计入潜力提示、绝不虚增母简历实证分。
-4. **新建岗位 & 岗位版本（`/career/new` · `/career/jobs`）**
+   插件化多平台适配器（内置 BOSS直聘、猎聘、通用网页，支持自定义扩展），配合独立登录态桌面端浏览窗采集岗位与拦截规则。内置 **统一职业画像** + **可插拔 4 维评分视角（实证 / 方向 / 潜力 / 偏好）** + **匹配分析看板**（分层汇总、全链路转化漏斗、方向分布对比、可交互 2D 四象限散点图与单岗 AI 深度语义点评），严格保证外部素材仅计入潜力提示、绝不虚增母简历实证分。
+4. **岗位版本与三栏工作台（`/career/jobs` · 右上角入口进 `/career/new`）**
    粘贴或从岗位发现池一键转入 JD（自动带入匹配方向推荐的提示词方案与关联参考素材），逐子句拆解「硬性要求 / 职责 / 加分项」并支持手工改分类与 `jdRevisions` 修订对比；进入三栏精修工作台，支持「工作/实习经历 vs 项目/科研经历」跨栏重合一键清理，通过 **「优化表达」快路径** 与 **「按岗补经历」3 步查证状态机** 生成主张级带出处的改写提案，最终冻结为不可篡改的定稿快照。
 5. **受控投递队列与投递台账（`/career/applications`）**
    支持发现岗预检排队与人工验证闸门打招呼；投递台账严格区分 `已打招呼`、`已发平台简历`、`已确认发定稿附件` 与 `已结束`，不混淆沟通阶段、不自动瞎绑未确认定稿。
@@ -54,7 +54,7 @@
 ### 4. 本地隐私优先 · `v3` 全量迁移备份 · 覆盖升级保留数据
 * **全部数据只存在本机**：桌面端数据统一保存在 `%APPDATA%\CareerWorkbench`（SQLite WAL + `jade-settings.json` + `career-exports/`），模型密钥仅存本机。
 * **全量便携备份（`v3 career-workbench/bundle`）**：一键导出/恢复全部 13 张 `career_*` 业务表（含母简历修订、岗位与定稿、发现岗位、职业画像、评分视角、提示词库、方向预设、参考素材、投递队列、投递台账与技能成长），自动重映射跨账号内置 ID，排除密钥与本机绝对路径，并向下兼容 `v1`/`v2` 备份包。
-* **防关窗丢稿 & 原地覆盖安装**：窗口关闭/切换前自动冲刷未保存修改；Windows NSIS 安装包支持双击原地覆盖升级，标题栏实时读取当前版本号（`v0.10.2`）。
+* **防关窗丢稿 & 原地覆盖安装**：窗口关闭/切换前自动冲刷未保存修改；Windows NSIS 安装包支持双击原地覆盖升级，标题栏实时读取当前版本号（`v0.12.1`）。
 
 ---
 
@@ -126,9 +126,9 @@ node scripts/career/acceptance/delivery-privacy-scan.mjs --root scripts/career/a
 │   └── ...                         # Electron 主进程、单实例锁、服务托管与更新
 ├── scripts/                        # 构建、一键打包（build-installer.ps1）与验收门禁脚本
 ├── src/
-│   ├── app/[locale]/career/        # 7 个主导航页面：母简历、方向与素材、发现、新建、岗位版本、台账、成长
+│   ├── app/[locale]/career/        # 6 个主导航页签（母简历/方向与素材/发现/岗位版本/台账/成长）+ 手动建岗/工作台
 │   ├── app/api/career/             # 母简历、格式转换、画像/视角、提示词库、发现点评与投递 API
-│   ├── components/career/          # 三栏工作台、可插拔新增器、BossClaw 可视化看板、去 AI 味优化器
+│   ├── components/career/          # 三栏工作台、可插拔新增器、匹配分析看板、去 AI 味优化器
 │   ├── components/settings/        # 内置预设 + 自定义 AI 供应商与 AI 提示词库面板
 │   ├── lib/career/
 │   │   ├── matching/               # 统一职业画像、4 维评分视角插件与可视化聚合引擎

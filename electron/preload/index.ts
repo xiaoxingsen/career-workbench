@@ -33,6 +33,13 @@ const jade = {
   openDataDir: () => ipcRenderer.invoke('jade:shell:open-data-dir'),
   openExportsDir: () => ipcRenderer.invoke('jade:shell:open-exports-dir'),
   revealExport: (fileName?: string): Promise<boolean> => ipcRenderer.invoke('jade:shell:reveal-export', fileName),
+  openMaterialFile: (input: {
+    relPath: string;
+    baseDir?: string | null;
+    mode?: 'open' | 'reveal';
+  }): Promise<{ ok: boolean; resolvedPath?: string; error?: string; needsBaseDir?: boolean }> =>
+    ipcRenderer.invoke('jade:shell:open-material-file', input),
+  pickDirectory: (): Promise<{ path: string | null }> => ipcRenderer.invoke('jade:shell:pick-directory'),
   retryStartup: () => ipcRenderer.send('jade:startup:retry'),
 
   getUpdateStatus: (): Promise<UpdateStatus> => ipcRenderer.invoke('jade:update:status'),

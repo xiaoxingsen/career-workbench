@@ -1,7 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Layers, Merge, Plus } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, Layers, Merge, Plus } from 'lucide-react';
+import { Link } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Notice } from './notice';
@@ -122,6 +123,10 @@ export function MasterPage() {
   } | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [addingSection, setAddingSection] = useState<string | null>(null);
+  const [profileConfigured, setProfileConfigured] = useState(false);
+  const [hasCareerJobs, setHasCareerJobs] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [highlightedFactId, setHighlightedFactId] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const restoreInput = useRef<HTMLInputElement>(null);
   const [pasted, setPasted] = useState('');
@@ -133,12 +138,22 @@ export function MasterPage() {
 
   const load = useCallback(async () => {
     try {
-      const [masterData, summaryData] = await Promise.all([
+      const [masterData, summaryData, profileData] = await Promise.all([
         request<MasterRow | null>('/api/career/master'),
         request<BundleCounts>('/api/career/master/export?summary=1').catch(() => null),
+        request<{ stored: { headline?: string; primaryDirectionKey?: string; preferredCities?: string[] } }>('/api/career/profile').catch(() => null),
       ]);
       setMaster(masterData ?? null);
-      if (summaryData) setBackupCounts(summaryData);
+      if (summaryData) {
+        setBackupCounts(summaryData);
+        setHasCareerJobs((summaryData.jobs ?? 0) > 0 || (summaryData.discoveredJobs ?? 0) > 0);
+      }
+      if (profileData?.stored) {
+        const s = profileData.stored;
+        setProfileConfigured(
+          Boolean(s.headline?.trim() || s.primaryDirectionKey?.trim() || (s.preferredCities?.length ?? 0) > 0),
+        );
+      }
       setError('');
     } catch (err) {
       setError(err instanceof Error ? err.message : '读取母简历失败');
@@ -148,8 +163,35 @@ export function MasterPage() {
   }, []);
 
   useEffect(() => {
+    try {
+      if (localStorage.getItem('cw_onboarding_dismissed') === '1') {
+        setOnboardingDismissed(true);
+      }
+    } catch {
+      // ignore
+    }
+    if (typeof window !== 'undefined') {
+      const factParam = new URLSearchParams(window.location.search).get('fact');
+      if (factParam) {
+        setHighlightedFactId(factParam);
+        setExpanded(factParam);
+      }
+    }
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!highlightedFactId || !master?.facts?.length) return;
+    const target = master.facts.find((f) => f.id === highlightedFactId);
+    if (!target) return;
+    const groupKey = `${target.section}::${target.group}`;
+    setCollapsedGroups((prev) => (prev[groupKey] ? { ...prev, [groupKey]: false } : prev));
+    const timer = setTimeout(() => {
+      const el = document.querySelector(`[data-fact-id="${highlightedFactId}"]`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [highlightedFactId, master?.facts]);
 
   const save = async (facts: Fact[], note: string) => {
     if (!master) return;
@@ -435,7 +477,7 @@ export function MasterPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-2xl font-bold text-zinc-900 dark:text-foreground">母简历</h1>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">母简历</h1>
           {master && (
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <span className="rounded-full bg-zinc-100 px-2.5 py-0.5 font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
@@ -469,13 +511,7 @@ export function MasterPage() {
             导出简历
           </Button>
           <Button variant="outline" size="sm" onClick={() => setBackupOpen(true)} disabled={busy}>
-            备份与恢复
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => void exportBackup('bundle')} disabled={busy}>
-            全量备份
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => restoreInput.current?.click()} disabled={busy}>
-            导入恢复
+            数据备份与恢复
           </Button>
           <input
             ref={restoreInput}
@@ -501,6 +537,102 @@ export function MasterPage() {
         </Notice>
       )}
       {message && <Notice tone="ok">{message}</Notice>}
+
+      {loaded && !onboardingDismissed && (
+        <section className="rounded-xl border border-border bg-card p-4 text-card-foreground shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-foreground">求职准备 3 步引导</h2>
+              <p className="text-xs text-muted-foreground">
+                母简历确认后，顺手设置职业画像即可去「岗位发现」精准排序或手动新建目标岗位。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setOnboardingDismissed(true);
+                try {
+                  localStorage.setItem('cw_onboarding_dismissed', '1');
+                } catch {
+                  // ignore
+                }
+              }}
+              className="text-xs text-muted-foreground hover:text-foreground"
+            >
+              收起引导
+            </button>
+          </div>
+          <div className="mt-3 grid gap-2.5 sm:grid-cols-3">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <CheckCircle2
+                  className={`h-4 w-4 shrink-0 ${
+                    visible.some((f) => f.confirmed) ? 'text-emerald-600' : 'text-muted-foreground'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="font-medium text-foreground">1. 导入并核准母简历</div>
+                  <div className="truncate text-[11px] text-muted-foreground">
+                    {visible.some((f) => f.confirmed)
+                      ? `已确认 ${visible.filter((f) => f.confirmed).length} 条真实经历`
+                      : '在下方导入旧简历或粘贴文本'}
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <CheckCircle2
+                  className={`h-4 w-4 shrink-0 ${
+                    profileConfigured ? 'text-emerald-600' : 'text-muted-foreground'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="font-medium text-foreground">2. 确认职业画像与方向</div>
+                  <div className="truncate text-[11px] text-muted-foreground">
+                    {profileConfigured ? '已配置期望城市/方向' : '设置城市、薪资与主攻方向'}
+                  </div>
+                </div>
+              </div>
+              <Link
+                href="/career/discover?openProfile=1"
+                className="shrink-0 rounded border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-accent"
+              >
+                {profileConfigured ? '调整' : '立即配置'}
+              </Link>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <CheckCircle2
+                  className={`h-4 w-4 shrink-0 ${
+                    hasCareerJobs ? 'text-emerald-600' : 'text-muted-foreground'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="font-medium text-foreground">3. 搜岗或新建目标岗位</div>
+                  <div className="truncate text-[11px] text-muted-foreground">
+                    {hasCareerJobs ? '已有岗位池数据' : '按画像采集岗位或手动录 JD'}
+                  </div>
+                </div>
+              </div>
+              <div className="flex shrink-0 gap-1">
+                <Link
+                  href="/career/discover"
+                  className="rounded bg-brand px-2 py-1 text-[11px] font-medium text-brand-foreground hover:bg-brand-hover"
+                >
+                  去发现岗
+                </Link>
+                <Link
+                  href="/career/new"
+                  className="rounded border border-border bg-background px-2 py-1 text-[11px] text-foreground hover:bg-accent"
+                >
+                  录JD
+                </Link>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
 
       {loaded && !master && (
         <div className="rounded-xl border-2 border-dashed border-zinc-200 px-6 py-10 text-center dark:border-zinc-700">
@@ -701,6 +833,7 @@ export function MasterPage() {
                       facts={sectionFacts}
                       expanded={expanded}
                       edit={edit}
+                      highlightedFactId={highlightedFactId}
                       onExpand={setExpanded}
                       onEdit={setEdit}
                       onSave={async (id, text) => {
@@ -715,6 +848,7 @@ export function MasterPage() {
                       facts={sectionFacts}
                       expanded={expanded}
                       edit={edit}
+                      highlightedFactId={highlightedFactId}
                       onExpand={setExpanded}
                       onEdit={setEdit}
                       onSave={async (id, text) => {
@@ -734,6 +868,7 @@ export function MasterPage() {
                       onToggleCollapse={(key) => setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }))}
                       expanded={expanded}
                       edit={edit}
+                      highlightedFactId={highlightedFactId}
                       onExpand={setExpanded}
                       onEdit={setEdit}
                       onSave={async (id, text) => {
@@ -1049,6 +1184,7 @@ function ConflictCard({ conflict, facts, disabled, onResolved }: { conflict: Con
 interface RowCommonProps {
   expanded: string | null;
   edit: { id: string; text: string } | null;
+  highlightedFactId?: string | null;
   onExpand: (id: string | null) => void;
   onEdit: (edit: { id: string; text: string } | null) => void;
   onSave: (id: string, text: string) => Promise<void>;
@@ -1285,6 +1421,7 @@ function ExperienceCard(
                 onMergePrevious={props.onMergePrevious}
                 expanded={props.expanded}
                 edit={props.edit}
+                highlightedFactId={props.highlightedFactId}
                 onExpand={props.onExpand}
                 onEdit={props.onEdit}
                 onSave={props.onSave}
@@ -1329,6 +1466,7 @@ function FactRow({
   siblingBullets = [],
   expanded,
   edit,
+  highlightedFactId,
   onExpand,
   onEdit,
   onSave,
@@ -1346,9 +1484,13 @@ function FactRow({
   const [optimizing, setOptimizing] = useState(false);
   const open = expanded === fact.id;
   const editing = edit?.id === fact.id;
+  const isHighlighted = Boolean(highlightedFactId && highlightedFactId === fact.id);
 
   return (
-    <div className={fact.kind === 'header' ? 'font-semibold text-zinc-900 dark:text-zinc-100' : 'text-zinc-800 dark:text-zinc-200'}>
+    <div
+      data-fact-id={fact.id}
+      className={`${fact.kind === 'header' ? 'font-semibold text-zinc-900 dark:text-zinc-100' : 'text-zinc-800 dark:text-zinc-200'} ${isHighlighted ? 'rounded-md bg-brand-muted/25 p-1.5 ring-2 ring-brand/40' : ''}`}
+    >
       {editing ? (
         <div className="space-y-2">
           <Textarea autoFocus value={edit!.text} rows={3} onChange={(event) => onEdit({ id: fact.id, text: event.target.value })} />

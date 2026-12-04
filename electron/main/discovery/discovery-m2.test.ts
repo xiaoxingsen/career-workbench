@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  bossAdapter,
   buildBossSearchUrl,
   extractBossEncryptJobId,
   parseBossApiResponse,
+  parseBossDetailApiResponse,
   resolveBossCityCode,
 } from './adapters/boss';
 import {
   buildLiepinSearchUrl,
+  liepinAdapter,
   liepinJobDetailUrl,
   parseLiepinApiResponse,
   parseLiepinJobDetailHtml,
@@ -18,6 +21,9 @@ import {
   detectChallengeText,
   detectPlatformFromUrl,
   isAllowedDomain,
+  mergeLiveJob,
+  sanitizeJobSalary,
+  sanitizeJobTitle,
   websiteUserAgent,
 } from './utils';
 
@@ -116,6 +122,100 @@ describe('M2 BOSS Adapter', () => {
         zpData: { jobList: [{ encryptJobId: 'e1', jobName: 'PM', brandName: 'A', salaryDesc: '' }] },
       })?.status,
     ).toBe('session_expired');
+  });
+
+  it('extracts securityId/lid tokens, parses detail/card JSON, cleans PUA glyphs, and merges API+DOM jobs', () => {
+    const listWithTokens = parseBossApiResponse('https://www.zhipin.com/wapi/zpgeek/search/joblist.json', {
+      code: 0,
+      zpData: {
+        jobList: [
+          {
+            encryptJobId: 'enc999',
+            securityId: 'sec_abc',
+            lid: 'lid_xyz',
+            jobName: 'Agent 产品经理',
+            brandName: '某出海科技',
+            salaryDesc: '25-40K·15薪',
+            cityName: '深圳',
+            areaDistrict: '南山区',
+            bossOnline: true,
+          },
+        ],
+      },
+    });
+    expect(listWithTokens?.jobs[0].sourceMeta).toMatchObject({
+      importedFrom: 'electron-live-api',
+      securityId: 'sec_abc',
+      lid: 'lid_xyz',
+    });
+
+    const enrichScript = bossAdapter.enrichDetailScript?.(
+      'https://www.zhipin.com/job_detail/enc999.html',
+      listWithTokens?.jobs[0],
+    );
+    expect(enrichScript).toContain('encryptJobId=enc999');
+    expect(enrichScript).toContain('securityId=sec_abc');
+    expect(enrichScript).toContain('lid=lid_xyz');
+
+    const detailJson = parseBossDetailApiResponse(
+      'https://www.zhipin.com/wapi/zpgeek/job/detail.json?securityId=sec_abc',
+      {
+        code: 0,
+        zpData: {
+          jobInfo: {
+            encryptId: 'enc999',
+            jobName: 'Agent 产品经理',
+            postDescription: '1. 负责企业级 Agent 编排平台；\n2. 主导 RAG 检索效果评测。',
+            salaryDesc: '25-40K·15薪',
+            locationName: '深圳',
+          },
+          brandComInfo: { brandName: '某出海科技' },
+          bossInfo: { name: '林总', bossOnline: true },
+        },
+      },
+    );
+    expect(detailJson?.externalId).toBe('enc999');
+    expect(detailJson?.patch.jd).toContain('Agent 编排平台');
+    expect(detailJson?.patch.salary).toBe('25-40K·15薪');
+
+    const challengeDetail = parseBossDetailApiResponse(
+      'https://www.zhipin.com/wapi/zpgeek/job/card.json',
+      { code: 37 },
+    );
+    expect(challengeDetail?.status).toBe('challenge');
+
+    // DOM salary font obfuscation & title concatenation cleanup
+    const puaSalary = '\uE031\uE032-\uE033\uE034K\u00B7\uE031\uE035\u85AA';
+    expect(sanitizeJobSalary(puaSalary)).toEqual({ salary: '', obfuscated: true });
+    expect(sanitizeJobSalary('25-40K·15薪')).toEqual({ salary: '25-40K·15薪', obfuscated: false });
+    expect(sanitizeJobTitle(`Agent 产品经理 ${puaSalary}`, puaSalary)).toBe('Agent 产品经理');
+    expect(sanitizeJobTitle('AI产品经理 25-40K·15薪')).toBe('AI产品经理');
+
+    // Merge DOM polluted snapshot with clean API record while preserving existing JD
+    const merged = mergeLiveJob(
+      {
+        platform: 'boss',
+        externalId: 'enc999',
+        company: '某出海科技',
+        title: `Agent 产品经理 ${puaSalary}`,
+        salary: puaSalary,
+        city: '',
+        jd: '已补齐的岗位职责：负责 Agent 与工作流设计。',
+        url: 'https://www.zhipin.com/job_detail/enc999.html',
+        sourceMeta: { importedFrom: 'electron-live-dom', salaryObfuscated: true },
+      },
+      listWithTokens!.jobs[0],
+    );
+    expect(merged.title).toBe('Agent 产品经理');
+    expect(merged.salary).toBe('25-40K·15薪');
+    expect(merged.city).toBe('深圳·南山区');
+    expect(merged.jd).toContain('Agent 与工作流设计');
+    expect(merged.sourceMeta?.salaryObfuscated).toBeUndefined();
+
+    expect(bossAdapter.isDetailPageUrl?.('https://www.zhipin.com/job_detail/enc999.html')).toBe(true);
+    expect(bossAdapter.isDetailPageUrl?.('https://www.zhipin.com/web/geek/job?query=PM')).toBe(false);
+    expect(liepinAdapter.isDetailPageUrl?.('https://www.liepin.com/job/12345.shtml')).toBe(true);
+    expect(liepinAdapter.isDetailPageUrl?.('https://www.liepin.com/zhaopin/?key=PM')).toBe(false);
   });
 });
 

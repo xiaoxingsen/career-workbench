@@ -4,9 +4,12 @@ import { failure, requireUser, unauthorized } from '@/lib/career/http';
 import {
   getCareerProfile,
   refineCareerProfileWithAI,
-  saveCareerProfile,
 } from '@/lib/career/matching/profile';
-import type { CareerProfileStored } from '@/lib/career/matching/types';
+import { saveCareerProfileWithCascade } from '@/lib/career/matching/profile-cascade';
+import type {
+  CareerProfileCascadeOptions,
+  CareerProfileStored,
+} from '@/lib/career/matching/types';
 
 export async function GET(request: NextRequest) {
   try {
@@ -22,8 +25,11 @@ export async function PUT(request: NextRequest) {
   try {
     const userId = await requireUser(request);
     if (!userId) return unauthorized();
-    const body = (await request.json().catch(() => ({}))) as Partial<CareerProfileStored>;
-    return NextResponse.json(await saveCareerProfile(userId, body));
+    const raw = (await request.json().catch(() => ({}))) as Partial<CareerProfileStored> & {
+      _cascade?: CareerProfileCascadeOptions;
+    };
+    const { _cascade, ...profilePatch } = raw;
+    return NextResponse.json(await saveCareerProfileWithCascade(userId, profilePatch, _cascade));
   } catch (error) {
     return failure(error);
   }

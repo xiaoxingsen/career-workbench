@@ -73,6 +73,16 @@ const resumeEvidenceScorer: DimensionScorer = {
   label: '母简历硬凭证',
   isPotentialOnly: false,
   score: (job) => {
+    const hasJd = Boolean(job.jd?.trim() || (job.requirements && job.requirements.length > 0));
+    if (!hasJd) {
+      return {
+        score: 0,
+        summary: '未采集到完整 JD，暂无法核验母简历硬凭证（可重新采集或手动粘贴 JD 补齐）',
+        highlights: [],
+        gaps: ['缺少岗位 JD 正文，补齐后可自动核验硬凭证与技能缺口'],
+      };
+    }
+
     const base = clampScore(job.matchScore);
     const verifiedHighlights = (job.highlights ?? []).slice(0, 4);
     const missing = (job.missingSkills ?? []).slice(0, 4);
@@ -133,8 +143,11 @@ const directionFitScorer: DimensionScorer = {
       const titleBoost = textHits(job.title, dir.focusKeywords).length * 10;
       const ratio = kwList.length > 0 ? mergedHits.length / Math.min(kwList.length, 6) : 0.4;
       let score = Math.round(ratio * 72 + titleBoost);
-      if (dir.key === primaryKey || dir.confirmed) score += 12;
-      if (ctx.profile.stored.secondaryDirectionKeys.includes(dir.key)) score += 6;
+      // Single source of truth: the career profile's primary direction gets the full boost.
+      // Directions merely ticked as "confirmed" in 方向与素材 (or listed as secondary) get a smaller boost,
+      // so that switching the primary direction actually changes the ranking.
+      if (dir.key === primaryKey) score += 12;
+      else if (ctx.profile.stored.secondaryDirectionKeys.includes(dir.key) || dir.confirmed) score += 6;
       if (boosted.has(dir.key)) score += 15;
       score = clampScore(score);
 

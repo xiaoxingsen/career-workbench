@@ -73,13 +73,25 @@ export interface LiveDiscoveryAdapter {
   readonly loginUrl: string;
   readonly authCookieNames: readonly string[];
   readonly supportsKeywordSearch: boolean;
+  readonly apiUrlPatterns?: readonly string[];
   buildSearchUrl(query: { keyword: string; city?: string }): string;
   listExtractionScript(): string;
   detailPageExtractionScript(): string;
-  enrichDetailScript?(url: string): string;
+  isDetailPageUrl?(url: string): boolean;
+  enrichDetailScript?(url: string, job?: LiveJobRecord): string;
   parseDetailHtml?(html: string): Partial<LiveJobRecord> | null;
   parseApiResponse?(
     url: string,
     body: unknown,
   ): { jobs: LiveJobRecord[]; status?: 'login_required' | 'challenge' | 'session_expired' } | null;
+  parseDetailApiResponse?(
+    url: string,
+    body: unknown,
+  ): { externalId?: string; patch: Partial<LiveJobRecord>; status?: 'login_required' | 'challenge' } | null;
+  selectCardForInlineDetailScript?(job: LiveJobRecord): string;
+  readInlineDetailScript?(options: {
+    previousJd?: string;
+    expectedTitle?: string;
+    expectedId?: string;
+  }): string;
 }

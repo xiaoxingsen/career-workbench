@@ -97,6 +97,34 @@ export interface CareerProfileView {
   snapshot: CareerProfileFactSnapshot;
 }
 
+/** Optional cascade switches accepted by `PUT /api/career/profile` (`_cascade`). */
+export interface CareerProfileCascadeOptions {
+  /** Sync `targetSalaryMinK` → discovery `minSalaryK`, and merge `dealbreakers` into `keywordBlacklist`. */
+  syncHardRules?: boolean;
+  /** Mark the primary direction as confirmed in「方向与素材」. */
+  syncDirectionConfirm?: boolean;
+}
+
+/** Report of downstream effects after saving the career profile. */
+export interface ProfileCascadeReport {
+  /** Number of discovered jobs re-scored (0 when no years override change). */
+  rescored: number;
+  hardRulesSynced: boolean;
+  directionSynced: boolean;
+  /** Number of jobs whose AI semantic review is now stale after the save. */
+  staleAiReviews: number;
+  /** Shortlisted jobs whose default-lens composite dropped by ≥5 points. */
+  shortlistedDropped: Array<{
+    id: string;
+    company: string;
+    title: string;
+    before: number;
+    after: number;
+  }>;
+}
+
+export type CareerProfileSaveResult = CareerProfileView & { cascade: ProfileCascadeReport };
+
 export interface JobDimensionScore {
   id: MatchDimensionId;
   label: string;
@@ -122,6 +150,19 @@ export interface JobAiSemanticReview {
   recommendedMaterialIds: string[];
   modelUsed: string;
   reviewedAt: string;
+  /** Snapshot of the career profile `updatedAt` at review time (null when unset). */
+  profileUpdatedAt?: string | null;
+  /** Lens id used when the review was generated. */
+  lensId?: string;
+  /** Master resume revision used when the review was generated. */
+  masterRevision?: number;
+  /**
+   * Computed at read time: true when the profile / lens / master resume changed after the review.
+   * Stale reviews are still shown (labelled) but their scoreAdjustment is NOT added to the composite.
+   */
+  stale?: boolean;
+  /** Human readable reason(s) for staleness, e.g. "职业画像已更新". */
+  staleReasons?: string[];
 }
 
 export type DiscoveryQuadrant =
@@ -129,6 +170,13 @@ export type DiscoveryQuadrant =
   | 'high_fit_low_pref'
   | 'stretch_high_value'
   | 'low_priority';
+
+/**
+ * Shared quadrant split thresholds (X = compositeScore, Y = preferenceScore).
+ * Kept in pure types/constants so client visual components never import server DB code.
+ */
+export const QUADRANT_X_THRESHOLD = 65;
+export const QUADRANT_Y_THRESHOLD = 60;
 
 export interface JobLensEvaluation {
   lensId: string;

@@ -190,7 +190,7 @@ export function NewJobPage() {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="text-2xl font-bold text-zinc-900 dark:text-foreground">
+        <h1 className="text-xl font-semibold tracking-tight text-foreground">
           {job ? `编辑岗位 · ${job.company}` : '新建岗位'}
         </h1>
         {job && (

@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { del, hasModel, modelHeaders, post, put } from '@/lib/career/client';
 import type {
+  CareerProfileSaveResult,
   CareerProfileView,
   MatchLensView,
   MatchLensWeights,
@@ -15,6 +16,7 @@ interface CareerProfileDrawerProps {
   lenses: MatchLensView[];
   activeLensId?: string;
   onSelectLens?: (lensId: string) => void;
+  onSaved?: (result: CareerProfileSaveResult) => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -32,6 +34,11 @@ function splitCsv(text: string): string[] {
   );
 }
 
+const INPUT_CLS =
+  'mt-1 w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-brand/40';
+const COMPACT_INPUT_CLS =
+  'mt-1 w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-brand/40';
+
 export function CareerProfileDrawer({
   open,
   onClose,
@@ -39,6 +46,7 @@ export function CareerProfileDrawer({
   lenses,
   activeLensId,
   onSelectLens,
+  onSaved,
   onRefresh,
 }: CareerProfileDrawerProps) {
   const [tab, setTab] = useState<'profile' | 'lenses'>('profile');
@@ -60,6 +68,10 @@ export function CareerProfileDrawer({
   const [coreStrengthsText, setCoreStrengthsText] = useState('');
   const [aiSummary, setAiSummary] = useState('');
   const [yearsOverride, setYearsOverride] = useState<string>('');
+
+  // Cascade options
+  const [syncDirectionConfirm, setSyncDirectionConfirm] = useState(true);
+  const [syncHardRules, setSyncHardRules] = useState(false);
 
   // Lens editor state
   const [editingLensId, setEditingLensId] = useState<string>('');
@@ -98,6 +110,8 @@ export function CareerProfileDrawer({
     setCoreStrengthsText(s.coreStrengths.join('\n'));
     setAiSummary(s.aiSummary);
     setYearsOverride(s.yearsExperienceOverride !== null ? String(s.yearsExperienceOverride) : '');
+    setNotice(null);
+    setError(null);
   }, [open, profile]);
 
   useEffect(() => {
@@ -135,7 +149,7 @@ export function CareerProfileDrawer({
     setError(null);
     setNotice(null);
     try {
-      await put('/api/career/profile', {
+      const res = await put<CareerProfileSaveResult>('/api/career/profile', {
         headline,
         primaryDirectionKey: primaryDir,
         secondaryDirectionKeys: secondaryDirs,
@@ -152,8 +166,23 @@ export function CareerProfileDrawer({
           .filter(Boolean),
         aiSummary,
         yearsExperienceOverride: yearsOverride.trim() ? Number(yearsOverride) : null,
+        _cascade: {
+          syncHardRules,
+          syncDirectionConfirm,
+        },
       });
-      setNotice('职业画像已保存，岗位发现池已按最新定位重算适配度。');
+      const notes: string[] = ['职业画像已保存，岗位发现池已按最新定位重算适配度'];
+      if (res.cascade?.rescored > 0) notes.push(`重算 ${res.cascade.rescored} 岗年限门槛`);
+      if (res.cascade?.directionSynced) notes.push('已同步主打方向确认状态');
+      if (res.cascade?.hardRulesSynced) notes.push('已同步硬拦截底线');
+      if (res.cascade?.staleAiReviews > 0) {
+        notes.push(`${res.cascade.staleAiReviews} 条旧 AI 点评已标为过期（不再计入总分）`);
+      }
+      if ((res.cascade?.shortlistedDropped?.length ?? 0) > 0) {
+        notes.push(`${res.cascade.shortlistedDropped.length} 个已收藏岗位分值明显下降，建议复核`);
+      }
+      setNotice(`${notes.join('；')}。`);
+      onSaved?.(res);
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存职业画像失败');
@@ -319,36 +348,36 @@ export function CareerProfileDrawer({
     lensWeights.preference_fit;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-      <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]">
+      <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-2xl">
         {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 px-6 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-6 py-4">
           <div>
-            <h2 className="text-base font-semibold text-zinc-900">
+            <h2 className="text-base font-semibold text-foreground">
               职业画像 & 可插拔评分视角中心
             </h2>
-            <p className="mt-0.5 text-xs text-zinc-500">
+            <p className="mt-0.5 text-xs text-muted-foreground">
               统一沉淀你的求职定位与条件偏好，并用「内置预设 + 自定义扩展」的评分视角驱动岗位发现排序与可视化象限。
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-zinc-200 px-3 py-1.5 text-xs text-zinc-600 hover:bg-zinc-50"
+            className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
           >
             关闭
           </button>
         </div>
 
         {/* Tabs */}
-        <div className="flex border-b border-zinc-200 bg-zinc-50 px-6">
+        <div className="flex border-b border-border bg-muted/40 px-6">
           <button
             type="button"
             onClick={() => setTab('profile')}
-            className={`border-b-2 px-4 py-2.5 text-sm font-medium ${
+            className={`border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
               tab === 'profile'
-                ? 'border-zinc-900 text-zinc-900'
-                : 'border-transparent text-zinc-500 hover:text-zinc-800'
+                ? 'border-brand text-foreground'
+                : 'border-transparent text-muted-foreground hover:text-foreground'
             }`}
           >
             我的职业画像
@@ -356,10 +385,10 @@ export function CareerProfileDrawer({
           <button
             type="button"
             onClick={() => setTab('lenses')}
-            className={`border-b-2 px-4 py-2.5 text-sm font-medium ${
+            className={`border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
               tab === 'lenses'
-                ? 'border-zinc-900 text-zinc-900'
-                : 'border-transparent text-zinc-500 hover:text-zinc-800'
+                ? 'border-brand text-foreground'
+                : 'border-transparent text-muted-foreground hover:text-foreground'
             }`}
           >
             评分视角插件管理 ({lenses.length})
@@ -367,14 +396,14 @@ export function CareerProfileDrawer({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-5">
+        <div className="flex-1 space-y-5 overflow-y-auto p-6">
           {error && (
-            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300">
               {error}
             </div>
           )}
           {notice && (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300">
               {notice}
             </div>
           )}
@@ -382,9 +411,9 @@ export function CareerProfileDrawer({
           {tab === 'profile' && profile && (
             <div className="space-y-5">
               {/* Live Grounded Snapshot */}
-              <div className="rounded-xl border border-sky-200 bg-sky-50/50 p-4 space-y-2.5">
+              <div className="space-y-2.5 rounded-xl border border-sky-200 bg-sky-50/50 p-4 dark:border-sky-900 dark:bg-sky-950/30">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-semibold text-sky-900">
+                  <div className="text-xs font-semibold text-sky-900 dark:text-sky-200">
                     实时联动底座快照（只读实证，严格隔离外部参考素材）
                   </div>
                   <button
@@ -396,39 +425,39 @@ export function CareerProfileDrawer({
                     {busy === 'ai-refine' ? '正在提炼…' : 'AI 基于已确认事实提炼'}
                   </button>
                 </div>
-                <div className="grid gap-2 text-xs text-zinc-700 sm:grid-cols-4">
-                  <div className="rounded-lg bg-white px-3 py-2 border border-sky-100">
-                    <div className="text-[11px] text-zinc-500">母简历实证</div>
-                    <div className="mt-0.5 font-semibold text-zinc-900">
+                <div className="grid gap-2 text-xs text-foreground sm:grid-cols-4">
+                  <div className="rounded-lg border border-sky-100 bg-background px-3 py-2 dark:border-sky-900/60">
+                    <div className="text-[11px] text-muted-foreground">母简历实证</div>
+                    <div className="mt-0.5 font-semibold">
                       {profile.snapshot.confirmedFactCount} 条（v{profile.snapshot.masterRevision}）
                     </div>
                   </div>
-                  <div className="rounded-lg bg-white px-3 py-2 border border-sky-100">
-                    <div className="text-[11px] text-zinc-500">推断相关年限</div>
-                    <div className="mt-0.5 font-semibold text-zinc-900">
+                  <div className="rounded-lg border border-sky-100 bg-background px-3 py-2 dark:border-sky-900/60">
+                    <div className="text-[11px] text-muted-foreground">推断相关年限</div>
+                    <div className="mt-0.5 font-semibold">
                       {profile.snapshot.inferredYears !== null ? `约 ${profile.snapshot.inferredYears} 年` : '未识别'}
                     </div>
                   </div>
-                  <div className="rounded-lg bg-white px-3 py-2 border border-sky-100">
-                    <div className="text-[11px] text-zinc-500">技能成长（在学）</div>
-                    <div className="mt-0.5 font-semibold text-zinc-900">
+                  <div className="rounded-lg border border-sky-100 bg-background px-3 py-2 dark:border-sky-900/60">
+                    <div className="text-[11px] text-muted-foreground">技能成长（在学）</div>
+                    <div className="mt-0.5 font-semibold">
                       {profile.snapshot.learningSkills.length} 项
                     </div>
                   </div>
-                  <div className="rounded-lg bg-white px-3 py-2 border border-sky-100">
-                    <div className="text-[11px] text-zinc-500">外部参考素材池</div>
-                    <div className="mt-0.5 font-semibold text-zinc-900">
+                  <div className="rounded-lg border border-sky-100 bg-background px-3 py-2 dark:border-sky-900/60">
+                    <div className="text-[11px] text-muted-foreground">外部参考素材池</div>
+                    <div className="mt-0.5 font-semibold">
                       {profile.snapshot.materialSummary.totalMaterials} 份（仅作潜力提示）
                     </div>
                   </div>
                 </div>
                 {profile.snapshot.topSkills.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="text-zinc-500">高频已确认技能：</span>
+                    <span className="text-muted-foreground">高频已确认技能：</span>
                     {profile.snapshot.topSkills.slice(0, 8).map((sk) => (
                       <span
                         key={sk}
-                        className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-800"
+                        className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300"
                       >
                         {sk}
                       </span>
@@ -440,7 +469,7 @@ export function CareerProfileDrawer({
               {/* Editable Profile Fields */}
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-zinc-700">
+                  <label className="block text-xs font-medium text-foreground">
                     一句话职业定位（用于搜岗对齐与招呼语背景）
                   </label>
                   <input
@@ -448,16 +477,16 @@ export function CareerProfileDrawer({
                     value={headline}
                     onChange={(e) => setHeadline(e.target.value)}
                     placeholder="例如：AI Agent 与 B端复杂系统产品经理（5年经验，擅长规则引擎与评测闭环）"
-                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                    className={INPUT_CLS}
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-zinc-700">主打求职方向</label>
+                  <label className="block text-xs font-medium text-foreground">主打求职方向</label>
                   <select
                     value={primaryDir}
                     onChange={(e) => setPrimaryDir(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm"
+                    className={INPUT_CLS}
                   >
                     <option value="">自动识别 / 不固定</option>
                     {directions.map((d) => (
@@ -469,8 +498,8 @@ export function CareerProfileDrawer({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-zinc-700">
-                    确认工作年限（留空则自动推断）
+                  <label className="block text-xs font-medium text-foreground">
+                    确认工作年限（参与 JD 年限门槛核实，留空则自动推断）
                   </label>
                   <input
                     type="number"
@@ -479,12 +508,12 @@ export function CareerProfileDrawer({
                     value={yearsOverride}
                     onChange={(e) => setYearsOverride(e.target.value)}
                     placeholder="例如：5"
-                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                    className={INPUT_CLS}
                   />
                 </div>
 
                 <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-zinc-700">次要探索方向（多选）</label>
+                  <label className="block text-xs font-medium text-foreground">次要探索方向（多选）</label>
                   <div className="mt-1.5 flex flex-wrap gap-2">
                     {directions
                       .filter((d) => d.key !== primaryDir)
@@ -501,10 +530,10 @@ export function CareerProfileDrawer({
                                   : [...prev, d.key],
                               )
                             }
-                            className={`rounded-full border px-3 py-1 text-xs ${
+                            className={`rounded-full border px-3 py-1 text-xs transition ${
                               active
-                                ? 'border-zinc-900 bg-zinc-900 text-white'
-                                : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+                                ? 'border-brand bg-brand text-brand-foreground'
+                                : 'border-border bg-background text-foreground hover:bg-accent'
                             }`}
                           >
                             {d.name}
@@ -515,43 +544,43 @@ export function CareerProfileDrawer({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-zinc-700">
-                    期望城市（顿号或逗号分隔，留空不限）
+                  <label className="block text-xs font-medium text-foreground">
+                    期望城市（顿号或逗号分隔，首城同步实时采集默认城市）
                   </label>
                   <input
                     type="text"
                     value={citiesText}
                     onChange={(e) => setCitiesText(e.target.value)}
                     placeholder="例如：深圳、上海、杭州"
-                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                    className={INPUT_CLS}
                   />
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="block text-xs font-medium text-zinc-700">期望月薪下限 (K)</label>
+                    <label className="block text-xs font-medium text-foreground">期望月薪下限 (K)</label>
                     <input
                       type="number"
                       min={0}
                       value={salaryMinK}
                       onChange={(e) => setSalaryMinK(Number(e.target.value) || 0)}
-                      className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                      className={INPUT_CLS}
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-zinc-700">期望月薪上限 (K)</label>
+                    <label className="block text-xs font-medium text-foreground">期望月薪上限 (K)</label>
                     <input
                       type="number"
                       min={0}
                       value={salaryMaxK}
                       onChange={(e) => setSalaryMaxK(Number(e.target.value) || 0)}
-                      className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                      className={INPUT_CLS}
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-zinc-700">工作方式偏好</label>
+                  <label className="block text-xs font-medium text-foreground">工作方式偏好</label>
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
                     {WORK_MODE_PRESETS.map((mode) => {
                       const active = workModes.includes(mode);
@@ -568,8 +597,8 @@ export function CareerProfileDrawer({
                           }
                           className={`rounded-lg border px-2.5 py-1 text-xs ${
                             active
-                              ? 'border-indigo-600 bg-indigo-50 text-indigo-800'
-                              : 'border-zinc-200 bg-white text-zinc-600'
+                              ? 'border-indigo-500 bg-indigo-50 text-indigo-800 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200'
+                              : 'border-border bg-background text-muted-foreground hover:text-foreground'
                           }`}
                         >
                           {mode}
@@ -580,7 +609,7 @@ export function CareerProfileDrawer({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-zinc-700">公司阶段偏好</label>
+                  <label className="block text-xs font-medium text-foreground">公司阶段偏好</label>
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
                     {STAGE_PRESETS.map((st) => {
                       const active = companyStages.includes(st);
@@ -595,8 +624,8 @@ export function CareerProfileDrawer({
                           }
                           className={`rounded-lg border px-2.5 py-1 text-xs ${
                             active
-                              ? 'border-indigo-600 bg-indigo-50 text-indigo-800'
-                              : 'border-zinc-200 bg-white text-zinc-600'
+                              ? 'border-indigo-500 bg-indigo-50 text-indigo-800 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200'
+                              : 'border-border bg-background text-muted-foreground hover:text-foreground'
                           }`}
                         >
                           {st}
@@ -607,7 +636,7 @@ export function CareerProfileDrawer({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-zinc-700">
+                  <label className="block text-xs font-medium text-foreground">
                     偏好赛道 / 行业（顿号分隔）
                   </label>
                   <input
@@ -615,25 +644,25 @@ export function CareerProfileDrawer({
                     value={industriesText}
                     onChange={(e) => setIndustriesText(e.target.value)}
                     placeholder="例如：人工智能、具身机器人、智能制造、ToB SaaS"
-                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                    className={INPUT_CLS}
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-zinc-700">
-                    硬性避坑/排除词（命中即扣偏好分）
+                  <label className="block text-xs font-medium text-foreground">
+                    偏好扣分避坑词（命中扣偏好分，可选同步硬拦截）
                   </label>
                   <input
                     type="text"
                     value={dealbreakersText}
                     onChange={(e) => setDealbreakersText(e.target.value)}
                     placeholder="例如：外包、驻场、销售、单休、出差50%"
-                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm"
+                    className={INPUT_CLS}
                   />
                 </div>
 
                 <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-zinc-700">
+                  <label className="block text-xs font-medium text-foreground">
                     核心真实优势（每行一条，源自母简历实证）
                   </label>
                   <textarea
@@ -641,19 +670,40 @@ export function CareerProfileDrawer({
                     value={coreStrengthsText}
                     onChange={(e) => setCoreStrengthsText(e.target.value)}
                     placeholder="点击上方「AI 基于已确认事实提炼」自动汇总，也可手工精修…"
-                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-xs"
+                    className={`${INPUT_CLS} text-xs`}
                   />
                 </div>
 
                 <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-zinc-700">职业定位综述</label>
+                  <label className="block text-xs font-medium text-foreground">职业定位综述</label>
                   <textarea
                     rows={2}
                     value={aiSummary}
                     onChange={(e) => setAiSummary(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-xs"
+                    className={`${INPUT_CLS} text-xs`}
                   />
                 </div>
+              </div>
+
+              {/* Cascade Options */}
+              <div className="space-y-2 rounded-xl border border-border bg-muted/40 p-3.5 text-xs">
+                <div className="font-medium text-foreground">保存后级联联动选项</div>
+                <label className="flex cursor-pointer items-center gap-2 text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={syncDirectionConfirm}
+                    onChange={(e) => setSyncDirectionConfirm(e.target.checked)}
+                  />
+                  <span>同步将主打方向设为「方向与素材」已确认（保持方向推荐一致）</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={syncHardRules}
+                    onChange={(e) => setSyncHardRules(e.target.checked)}
+                  />
+                  <span>同步更新「采集硬拦截」底线（将期望月薪下限与避坑词写入硬拦截规则并重算拦截）</span>
+                </label>
               </div>
             </div>
           )}
@@ -663,30 +713,30 @@ export function CareerProfileDrawer({
               {/* Lens Selector List */}
               <div className="space-y-2 md:col-span-4">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-zinc-700">全部视角插件</span>
+                  <span className="text-xs font-semibold text-foreground">全部视角插件</span>
                   <button
                     type="button"
                     onClick={() => setCreatingLens((v) => !v)}
-                    className="rounded border border-zinc-300 px-2 py-0.5 text-xs text-zinc-700 hover:bg-zinc-50"
+                    className="rounded border border-border bg-background px-2 py-0.5 text-xs text-foreground hover:bg-accent"
                   >
                     + 新建视角
                   </button>
                 </div>
 
                 {creatingLens && (
-                  <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2">
+                  <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 dark:border-indigo-900 dark:bg-indigo-950/40">
                     <input
                       type="text"
                       value={newLensName}
                       onChange={(e) => setNewLensName(e.target.value)}
                       placeholder="新视角名称（如：AI硬核冲刺）"
-                      className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs"
+                      className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
                     />
                     <div className="flex justify-end gap-1.5">
                       <button
                         type="button"
                         onClick={() => setCreatingLens(false)}
-                        className="rounded border border-zinc-200 bg-white px-2 py-1 text-[11px]"
+                        className="rounded border border-border bg-background px-2 py-1 text-[11px] text-foreground"
                       >
                         取消
                       </button>
@@ -694,7 +744,7 @@ export function CareerProfileDrawer({
                         type="button"
                         disabled={busy === 'create-lens'}
                         onClick={() => void handleCreateLens()}
-                        className="rounded bg-zinc-900 px-2.5 py-1 text-[11px] text-white"
+                        className="rounded bg-brand px-2.5 py-1 text-[11px] font-medium text-brand-foreground"
                       >
                         创建
                       </button>
@@ -710,24 +760,24 @@ export function CareerProfileDrawer({
                       onClick={() => setEditingLensId(l.id)}
                       className={`w-full rounded-xl border p-3 text-left transition ${
                         editingLensId === l.id
-                          ? 'border-zinc-900 bg-zinc-50 shadow-xs'
-                          : 'border-zinc-200 bg-white hover:bg-zinc-50'
+                          ? 'border-brand bg-accent/60 shadow-xs'
+                          : 'border-border bg-background hover:bg-accent/30'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1">
-                        <span className="text-xs font-semibold text-zinc-900">{l.name}</span>
+                        <span className="text-xs font-semibold text-foreground">{l.name}</span>
                         <div className="flex gap-1">
                           {l.isDefault && (
-                            <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] text-indigo-800">
+                            <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300">
                               默认
                             </span>
                           )}
-                          <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500">
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                             {l.isBuiltin ? '内置' : '自定义'}
                           </span>
                         </div>
                       </div>
-                      <div className="mt-1 text-[11px] text-zinc-500 line-clamp-2">
+                      <div className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
                         {l.description}
                       </div>
                     </button>
@@ -737,9 +787,9 @@ export function CareerProfileDrawer({
 
               {/* Active Lens Config */}
               {activeLens && (
-                <div className="space-y-4 rounded-xl border border-zinc-200 bg-zinc-50/40 p-4 md:col-span-8">
+                <div className="space-y-4 rounded-xl border border-border bg-muted/30 p-4 md:col-span-8">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-sm font-semibold text-zinc-900">
+                    <div className="text-sm font-semibold text-foreground">
                       编辑视角：{activeLens.name}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
@@ -747,7 +797,7 @@ export function CareerProfileDrawer({
                         type="button"
                         onClick={() => void handleDuplicateLens()}
                         disabled={busy === 'dup-lens'}
-                        className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs text-zinc-700 hover:bg-zinc-50"
+                        className="rounded-lg border border-border bg-background px-2.5 py-1 text-xs text-foreground hover:bg-accent"
                       >
                         复制为新视角
                       </button>
@@ -756,7 +806,7 @@ export function CareerProfileDrawer({
                           type="button"
                           onClick={() => void handleResetBuiltinLens()}
                           disabled={busy === 'reset-lens'}
-                          className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs text-amber-800 hover:bg-amber-100"
+                          className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs text-amber-800 hover:bg-amber-100 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300"
                         >
                           重置默认
                         </button>
@@ -765,7 +815,7 @@ export function CareerProfileDrawer({
                           type="button"
                           onClick={() => void handleDeleteLens()}
                           disabled={busy === 'delete-lens'}
-                          className="rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                          className="rounded-lg border border-rose-200 bg-background px-2.5 py-1 text-xs text-rose-600 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-400 dark:hover:bg-rose-950/40"
                         >
                           删除
                         </button>
@@ -775,16 +825,16 @@ export function CareerProfileDrawer({
 
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div>
-                      <label className="block text-xs font-medium text-zinc-700">视角名称</label>
+                      <label className="block text-xs font-medium text-foreground">视角名称</label>
                       <input
                         type="text"
                         value={lensName}
                         onChange={(e) => setLensName(e.target.value)}
-                        className="mt-1 w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-sm"
+                        className={INPUT_CLS}
                       />
                     </div>
                     <div className="flex items-end pb-1.5">
-                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-700">
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-foreground">
                         <input
                           type="checkbox"
                           checked={lensDefault}
@@ -794,19 +844,19 @@ export function CareerProfileDrawer({
                       </label>
                     </div>
                     <div className="sm:col-span-2">
-                      <label className="block text-xs font-medium text-zinc-700">说明</label>
+                      <label className="block text-xs font-medium text-foreground">说明</label>
                       <input
                         type="text"
                         value={lensDesc}
                         onChange={(e) => setLensDesc(e.target.value)}
-                        className="mt-1 w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs"
+                        className={COMPACT_INPUT_CLS}
                       />
                     </div>
                   </div>
 
                   {/* 4-Dimension Weights */}
-                  <div className="space-y-2 rounded-xl border border-zinc-200 bg-white p-3.5">
-                    <div className="flex items-center justify-between text-xs font-medium text-zinc-800">
+                  <div className="space-y-2 rounded-xl border border-border bg-background p-3.5">
+                    <div className="flex items-center justify-between text-xs font-medium text-foreground">
                       <span>四维评分权重配比（自动按总和 {weightTotal} 归一化）</span>
                     </div>
                     {(
@@ -819,8 +869,8 @@ export function CareerProfileDrawer({
                     ).map(([key, label]) => (
                       <div key={key} className="space-y-1">
                         <div className="flex items-center justify-between text-xs">
-                          <span className="text-zinc-600">{label}</span>
-                          <span className="font-mono font-semibold text-zinc-900">
+                          <span className="text-muted-foreground">{label}</span>
+                          <span className="font-mono font-semibold text-foreground">
                             {lensWeights[key]} ({weightTotal > 0 ? Math.round((lensWeights[key] / weightTotal) * 100) : 0}%)
                           </span>
                         </div>
@@ -836,15 +886,15 @@ export function CareerProfileDrawer({
                               [key]: Number(e.target.value),
                             }))
                           }
-                          className="w-full accent-zinc-900"
+                          className="w-full accent-brand"
                         />
                       </div>
                     ))}
                   </div>
 
                   {/* Direction Boost & Overrides */}
-                  <div className="space-y-2 rounded-xl border border-zinc-200 bg-white p-3.5">
-                    <div className="text-xs font-medium text-zinc-800">
+                  <div className="space-y-2 rounded-xl border border-border bg-background p-3.5">
+                    <div className="text-xs font-medium text-foreground">
                       该视角重点倾斜方向（命中时方向分 +15）
                     </div>
                     <div className="flex flex-wrap gap-1.5">
@@ -863,8 +913,8 @@ export function CareerProfileDrawer({
                             }
                             className={`rounded-full border px-2.5 py-0.5 text-xs ${
                               active
-                                ? 'border-zinc-900 bg-zinc-900 text-white'
-                                : 'border-zinc-200 bg-zinc-50 text-zinc-700'
+                                ? 'border-brand bg-brand text-brand-foreground'
+                                : 'border-border bg-muted/50 text-foreground'
                             }`}
                           >
                             {d.name}
@@ -875,7 +925,7 @@ export function CareerProfileDrawer({
 
                     <div className="grid gap-2.5 pt-2 sm:grid-cols-2">
                       <div>
-                        <label className="block text-[11px] text-zinc-600">
+                        <label className="block text-[11px] text-muted-foreground">
                           视角覆盖最低薪资 (K，留空用画像/全局设置)
                         </label>
                         <input
@@ -884,11 +934,11 @@ export function CareerProfileDrawer({
                           value={lensMinSalary}
                           onChange={(e) => setLensMinSalary(e.target.value)}
                           placeholder="留空不覆盖"
-                          className="mt-1 w-full rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs"
+                          className={COMPACT_INPUT_CLS}
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] text-zinc-600">
+                        <label className="block text-[11px] text-muted-foreground">
                           视角限定城市（顿号分隔，留空不覆盖）
                         </label>
                         <input
@@ -896,11 +946,11 @@ export function CareerProfileDrawer({
                           value={lensCities}
                           onChange={(e) => setLensCities(e.target.value)}
                           placeholder="例如：深圳、上海"
-                          className="mt-1 w-full rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs"
+                          className={COMPACT_INPUT_CLS}
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] text-zinc-600">
+                        <label className="block text-[11px] text-muted-foreground">
                           必含优先词（加分，否则扣偏好分）
                         </label>
                         <input
@@ -908,11 +958,11 @@ export function CareerProfileDrawer({
                           value={lensMustKeywords}
                           onChange={(e) => setLensMustKeywords(e.target.value)}
                           placeholder="例如：Agent、RAG、双休"
-                          className="mt-1 w-full rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs"
+                          className={COMPACT_INPUT_CLS}
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] text-zinc-600">
+                        <label className="block text-[11px] text-muted-foreground">
                           额外排除词（命中即重扣分）
                         </label>
                         <input
@@ -920,7 +970,7 @@ export function CareerProfileDrawer({
                           value={lensExcludeKeywords}
                           onChange={(e) => setLensExcludeKeywords(e.target.value)}
                           placeholder="例如：外包、兼职"
-                          className="mt-1 w-full rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs"
+                          className={COMPACT_INPUT_CLS}
                         />
                       </div>
                     </div>
@@ -932,15 +982,15 @@ export function CareerProfileDrawer({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between border-t border-zinc-200 bg-zinc-50 px-6 py-3.5">
-          <span className="text-xs text-zinc-500">
+        <div className="flex items-center justify-between border-t border-border bg-muted/40 px-6 py-3.5">
+          <span className="text-xs text-muted-foreground">
             所有配置仅存储在本地 SQLite，跨设备备份时可随全量包导出恢复。
           </span>
           <div className="flex gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-zinc-200 bg-white px-4 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+              className="rounded-lg border border-border bg-background px-4 py-2 text-xs font-medium text-foreground hover:bg-accent"
             >
               关闭
             </button>
@@ -949,7 +999,7 @@ export function CareerProfileDrawer({
                 type="button"
                 disabled={busy === 'save-profile'}
                 onClick={() => void handleSaveProfile()}
-                className="rounded-lg bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+                className="rounded-lg bg-brand px-4 py-2 text-xs font-medium text-brand-foreground hover:bg-brand-hover disabled:opacity-50"
               >
                 {busy === 'save-profile' ? '保存中…' : '保存职业画像'}
               </button>
@@ -958,7 +1008,7 @@ export function CareerProfileDrawer({
                 type="button"
                 disabled={busy === 'save-lens' || !activeLens}
                 onClick={() => void handleSaveLens()}
-                className="rounded-lg bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+                className="rounded-lg bg-brand px-4 py-2 text-xs font-medium text-brand-foreground hover:bg-brand-hover disabled:opacity-50"
               >
                 {busy === 'save-lens' ? '保存中…' : '保存视角设置'}
               </button>

@@ -10,6 +10,7 @@ export async function GET(request: NextRequest) {
     const data = await recommendMaterialsForTarget(userId, {
       directionId: sp.get('directionId') ?? undefined,
       jobId: sp.get('jobId') ?? undefined,
+      discoveredJobId: sp.get('discoveredJobId') ?? undefined,
       limit: sp.get('limit') ? Number(sp.get('limit')) : undefined,
     });
     return NextResponse.json(data);

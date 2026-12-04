@@ -1,4 +1,5 @@
-import { rmSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const tempDir = vi.hoisted(() => {
@@ -23,8 +24,10 @@ import { adapter, db, dbReady } from '@/lib/db';
 import { users } from '@/lib/db/schema';
 import { careerDrafts, careerMasterRevisions, careerSkillsGrowth } from '@/lib/db/schema-career';
 import { desc, eq } from 'drizzle-orm';
+import { importDiscoveredJobs } from './discovery';
 import {
   deleteTargetDirection,
+  getReferenceMaterialById,
   importReferenceMaterials,
   internalizeMaterialToMaster,
   listReferenceMaterials,
@@ -33,6 +36,7 @@ import {
   sendMaterialToGrowth,
   upsertTargetDirection,
 } from './materials';
+import { saveCareerProfileWithCascade } from './matching/profile-cascade';
 import { createJob, generateDraft } from './service';
 import type { Fact } from './types';
 
@@ -264,5 +268,81 @@ describe('v0.6.0 target directions, reference materials & learning superposition
     const overrides = (updatedDraft.overrides as { proposals?: Array<{ style: string; status: string }> }) ?? {};
     const proposals = overrides.proposals ?? [];
     expect(proposals.some((p) => p.style === 'skill_fusion' && p.status === 'pending')).toBe(true);
+  });
+
+  it('v0.12.0: supports single material lookup, built-in direction keyword edits, inferredBaseDir, profile primary linkage, and discoveredJobId recommendations', async () => {
+    const list = await listReferenceMaterials(TEST_USER_ID);
+    const one = await getReferenceMaterialById(TEST_USER_ID, list.items[0].id);
+    expect(one?.id).toBe(list.items[0].id);
+    expect(await getReferenceMaterialById(TEST_USER_ID, 'non-existent-id')).toBeNull();
+
+    // Editing a built-in direction's focusKeywords & prioritySkills works cleanly
+    const dirs = await listTargetDirections(TEST_USER_ID);
+    const aiDir = dirs.find((d) => d.key === 'ai_pm')!;
+    const editedBuiltin = await upsertTargetDirection(TEST_USER_ID, {
+      id: aiDir.id,
+      focusKeywords: [...aiDir.focusKeywords, 'MCP协议'],
+      prioritySkills: [...aiDir.prioritySkills, '评测集构建'],
+    });
+    expect(editedBuiltin.focusKeywords).toContain('MCP协议');
+    expect(editedBuiltin.prioritySkills).toContain('评测集构建');
+
+    // CareerProfile primaryDirectionKey drives default direction when directionId is omitted
+    await saveCareerProfileWithCascade(
+      TEST_USER_ID,
+      { primaryDirectionKey: 'b2c_pm' },
+      { syncDirectionConfirm: false },
+    );
+    const recDefault = await recommendMaterialsForTarget(TEST_USER_ID, { limit: 3 });
+    expect(recDefault.direction?.key).toBe('b2c_pm');
+    expect(recDefault.recommendations[0].material.externalId).toBe('mat_c2c_1');
+
+    // Recommending against a discovered job works cleanly without promoting it first
+    const importedDisc = await importDiscoveredJobs(TEST_USER_ID, {
+      format: 'json',
+      platform: 'boss',
+      json: [
+        {
+          externalId: 'disc-ai-mat-1',
+          company: '测试智能公司',
+          title: 'RAG 与 AI 问数产品经理',
+          salary: '30-45K',
+          city: '深圳',
+          jd: '负责企业指标字典、确定性 SQL 校验与 RAG 评测护栏搭建，减少问数幻觉。',
+        },
+      ],
+    });
+    const discJobId = importedDisc.items[0].id;
+    const recDisc = await recommendMaterialsForTarget(TEST_USER_ID, {
+      directionId: 'ai_pm',
+      discoveredJobId: discJobId,
+      limit: 5,
+    });
+    expect(recDisc.job?.source).toBe('discovered');
+    expect(recDisc.recommendations[0].material.externalId).toBe('mat_ai_1');
+
+    // Importing a local JSON index infers the ancestor root containing rel_path attachments
+    const rootDir = join(tempDir, 'materials-root');
+    const subDir = join(rootDir, 'nested', 'pool');
+    const attachDir = join(rootDir, 'kb');
+    mkdirSync(subDir, { recursive: true });
+    mkdirSync(attachDir, { recursive: true });
+    writeFileSync(join(attachDir, 'case.md'), '# case', 'utf8');
+    const indexPath = join(subDir, 'index.json');
+    writeFileSync(
+      indexPath,
+      JSON.stringify([
+        {
+          id: 'mat_local_infer_1',
+          title: '本地挂载样例文档',
+          rel_path: join('kb', 'case.md'),
+          pm_tracks: ['AI产品'],
+        },
+      ]),
+      'utf8',
+    );
+    const localImport = await importReferenceMaterials(TEST_USER_ID, { filePath: indexPath });
+    expect(localImport.imported).toBe(1);
+    expect(localImport.inferredBaseDir).toBe(rootDir);
   });
 });

@@ -49,6 +49,8 @@ export interface JadeSettings {
   updateCheckEnabled: boolean;
   /** Version the user dismissed with "skip", so it is not offered again. */
   skippedUpdateVersion: string | null;
+  /** Optional root directory configured by the user to open local material `relPath` files. */
+  materialsBaseDir: string | null;
 }
 
 export const DEFAULT_SETTINGS: JadeSettings = {
@@ -59,6 +61,7 @@ export const DEFAULT_SETTINGS: JadeSettings = {
   serverPort: null,
   updateCheckEnabled: true,
   skippedUpdateVersion: null,
+  materialsBaseDir: null,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -115,6 +118,10 @@ export function normalizeSettings(raw: unknown): JadeSettings {
     updateCheckEnabled: raw.updateCheckEnabled !== false,
     skippedUpdateVersion:
       typeof raw.skippedUpdateVersion === 'string' ? raw.skippedUpdateVersion : null,
+    materialsBaseDir:
+      typeof raw.materialsBaseDir === 'string' && raw.materialsBaseDir.trim()
+        ? raw.materialsBaseDir.trim()
+        : null,
   };
 }
 

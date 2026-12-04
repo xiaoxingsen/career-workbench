@@ -5,6 +5,7 @@ import { BookOpen, ChevronDown, ChevronRight, Eye, FileText, ShieldCheck, X } fr
 import { Button } from '@/components/ui/button';
 import { request } from '@/lib/career/client';
 import type { ReferenceMaterialView } from '@/lib/career/materials-types';
+import { MaterialDetailDrawer } from './material-detail-drawer';
 
 export interface ContextPickerFactOption {
   id: string;
@@ -41,6 +42,7 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
   const [search, setSearch] = useState('');
   const [previewing, setPreviewing] = useState(false);
   const [previewData, setPreviewData] = useState<{ text: string; chars: number; packName?: string } | null>(null);
+  const [inspectMaterial, setInspectMaterial] = useState<ReferenceMaterialView | null>(null);
 
   useEffect(() => {
     if (!open || matsLoaded) return;
@@ -207,9 +209,22 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
                         className="mt-0.5"
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1">
-                          <span className={`rounded px-1 text-[9px] font-medium ${badge.cls}`}>{badge.label}</span>
-                          <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">{m.title}</span>
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1">
+                            <span className={`rounded px-1 text-[9px] font-medium ${badge.cls}`}>{badge.label}</span>
+                            <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">{m.title}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setInspectMaterial(m);
+                            }}
+                            className="shrink-0 rounded border border-zinc-200 bg-white px-1.5 py-0.5 text-[9px] text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                          >
+                            详情
+                          </button>
                         </div>
                         {m.summary && <p className="line-clamp-1 text-[10px] text-zinc-500">{m.summary}</p>}
                       </div>
@@ -237,6 +252,16 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
           </pre>
         </div>
       )}
+
+      <MaterialDetailDrawer
+        open={Boolean(inspectMaterial)}
+        material={inspectMaterial}
+        onClose={() => setInspectMaterial(null)}
+        onUpdated={(updated) => {
+          setInspectMaterial(updated);
+          setMaterials((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+        }}
+      />
     </div>
   );
 }

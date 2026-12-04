@@ -9,11 +9,16 @@ vi.mock('node:fs', () => ({
   mkdirSync: (path: unknown, opts?: unknown) => mockMkdirSync(path, opts),
 }));
 
+const mockShowOpenDialog = vi.fn().mockResolvedValue({ canceled: true, filePaths: [] });
+
 vi.mock('electron', () => ({
   ipcMain: {
     handle: (channel: string, handler: (...args: unknown[]) => unknown) => {
       handlers.set(channel, handler);
     },
+  },
+  dialog: {
+    showOpenDialog: (...args: unknown[]) => mockShowOpenDialog(...args),
   },
   shell: {
     openPath: vi.fn().mockResolvedValue(''),
@@ -138,5 +143,49 @@ describe('registerSettingsIpc', () => {
     mockExistsSync.mockReturnValueOnce(false);
     await handler!({}, 'missing.pdf');
     expect(shell.openPath).toHaveBeenCalledWith(expect.stringMatching(/career-exports$/));
+  });
+
+  it('jade:shell:open-material-file resolves relative paths, blocks dangerous executables on open, and supports reveal/pick-directory', async () => {
+    const store = makeFakeStore();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    registerSettingsIpc(store as any);
+
+    const openHandler = handlers.get('jade:shell:open-material-file');
+    const pickHandler = handlers.get('jade:shell:pick-directory');
+    expect(openHandler).toBeDefined();
+    expect(pickHandler).toBeDefined();
+
+    mockExistsSync.mockReturnValue(false);
+    const missing = (await openHandler!({}, { relPath: 'kb/doc.md' })) as { ok: boolean; needsBaseDir?: boolean };
+    expect(missing.ok).toBe(false);
+    expect(missing.needsBaseDir).toBe(true);
+
+    mockExistsSync.mockReturnValueOnce(true);
+    const opened = (await openHandler!({}, { relPath: 'kb/doc.md', baseDir: '/tmp/mats', mode: 'open' })) as {
+      ok: boolean;
+      resolvedPath?: string;
+    };
+    expect(opened.ok).toBe(true);
+    expect(shell.openPath).toHaveBeenCalledWith(expect.stringMatching(/doc\.md$/));
+
+    mockExistsSync.mockReturnValueOnce(true);
+    const blockedExe = (await openHandler!({}, { relPath: 'tool.bat', baseDir: '/tmp/mats', mode: 'open' })) as {
+      ok: boolean;
+      error?: string;
+    };
+    expect(blockedExe.ok).toBe(false);
+    expect(blockedExe.error).toContain('安全限制');
+
+    mockExistsSync.mockReturnValueOnce(true);
+    const revealed = (await openHandler!({}, { relPath: 'tool.bat', baseDir: '/tmp/mats', mode: 'reveal' })) as {
+      ok: boolean;
+    };
+    expect(revealed.ok).toBe(true);
+    expect(shell.showItemInFolder).toHaveBeenCalledWith(expect.stringMatching(/tool\.bat$/));
+
+    mockShowOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: ['/tmp/chosen-root'] });
+    const picked = (await pickHandler!()) as { path: string | null };
+    expect(picked.path).toBe('/tmp/chosen-root');
+    expect(store.patch).toHaveBeenCalledWith({ materialsBaseDir: '/tmp/chosen-root' });
   });
 });

@@ -1,10 +1,12 @@
 'use client';
 
 import { useState } from 'react';
-import type {
-  DiscoveryQuadrant,
-  DiscoveryVisualSummary,
-  MatchLensView,
+import {
+  QUADRANT_X_THRESHOLD,
+  QUADRANT_Y_THRESHOLD,
+  type DiscoveryQuadrant,
+  type DiscoveryVisualSummary,
+  type MatchLensView,
 } from '@/lib/career/matching/types';
 
 interface DiscoveryVisualBoardProps {
@@ -22,9 +24,8 @@ interface DiscoveryVisualBoardProps {
   onSelectJob: (jobId: string) => void;
   viewMode: 'list' | 'cards';
   onViewModeChange: (mode: 'list' | 'cards') => void;
-  onOpenProfileDrawer: () => void;
   onSearchByDirection?: (directionName: string) => void;
-  profileHeadline?: string;
+  onClose?: () => void;
 }
 
 const QUADRANT_META: Record<
@@ -34,25 +35,25 @@ const QUADRANT_META: Record<
   priority_target: {
     label: '右上・优先冲刺（高适配 × 高偏好）',
     short: '优先冲刺',
-    color: 'border-emerald-200 bg-emerald-50/70 text-emerald-900',
+    color: 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200',
     dotColor: '#059669',
   },
   high_fit_low_pref: {
     label: '右下・适配高但条件待议',
     short: '适配高/条件待议',
-    color: 'border-sky-200 bg-sky-50/70 text-sky-900',
+    color: 'border-sky-200 bg-sky-50/70 text-sky-900 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-200',
     dotColor: '#0284c7',
   },
   stretch_high_value: {
     label: '左上・高价值可冲（偏好高 × 需补能力）',
     short: '高价值可冲',
-    color: 'border-amber-200 bg-amber-50/70 text-amber-900',
+    color: 'border-amber-200 bg-amber-50/70 text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200',
     dotColor: '#d97706',
   },
   low_priority: {
     label: '左下・暂低优先级',
     short: '暂低优',
-    color: 'border-zinc-200 bg-zinc-50 text-zinc-600',
+    color: 'border-border bg-muted/40 text-muted-foreground',
     dotColor: '#71717a',
   },
 };
@@ -72,12 +73,10 @@ export function DiscoveryVisualBoard({
   onSelectJob,
   viewMode,
   onViewModeChange,
-  onOpenProfileDrawer,
   onSearchByDirection,
-  profileHeadline,
+  onClose,
 }: DiscoveryVisualBoardProps) {
   const [hoveredPointId, setHoveredPointId] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
 
   const activeLens = lenses.find((l) => l.id === activeLensId) ?? lenses[0];
   const activeDirectionMeta = summary?.byDirection.find(
@@ -88,32 +87,32 @@ export function DiscoveryVisualBoard({
   const hasDrillFilter =
     selectedDirection !== 'all' || selectedQuadrant !== 'all' || selectedTier !== 'all';
 
+  const xSplit = Math.round((QUADRANT_X_THRESHOLD / 100) * 320); // 208
+  const ySplit = Math.round(220 - (QUADRANT_Y_THRESHOLD / 100) * 220); // 88
+
   return (
-    <div className="space-y-3 rounded-2xl border border-zinc-200 bg-white p-4 shadow-xs">
-      {/* Top Row: Career Profile Banner + Lens Switcher + Controls */}
+    <div className="space-y-3 rounded-2xl border border-border bg-card p-4 text-card-foreground shadow-xs">
+      {/* Top Row: Board Title + Lens Weights + Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-lg bg-zinc-900 px-2.5 py-1 text-xs font-semibold text-white">
-            BossClaw 可视化工作台
+          <span className="rounded-lg bg-brand px-2.5 py-1 text-xs font-semibold text-brand-foreground">
+            多维匹配分析看板
           </span>
-          {profileHeadline ? (
-            <span className="rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs text-sky-900">
-              定位：{profileHeadline}
-            </span>
-          ) : (
-            <span className="text-xs text-zinc-500">
-              建议配置「职业画像」与期望薪资城市，获取更精准的多维匹配排名
+          {activeLens && (
+            <span className="text-xs text-muted-foreground">
+              当前视角权重：实证 {activeLens.weights.resume_evidence} · 方向 {activeLens.weights.direction_fit} · 潜力{' '}
+              {activeLens.weights.material_potential} · 偏好 {activeLens.weights.preference_fit}
             </span>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-50 p-0.5 text-xs">
+          <div className="inline-flex rounded-lg border border-border bg-muted/50 p-0.5 text-xs">
             <button
               type="button"
               onClick={() => onViewModeChange('list')}
               className={`rounded-md px-2.5 py-1 ${
-                viewMode === 'list' ? 'bg-white font-medium text-zinc-900 shadow-xs' : 'text-zinc-500'
+                viewMode === 'list' ? 'bg-background font-medium text-foreground shadow-xs' : 'text-muted-foreground'
               }`}
             >
               紧凑列表
@@ -122,32 +121,27 @@ export function DiscoveryVisualBoard({
               type="button"
               onClick={() => onViewModeChange('cards')}
               className={`rounded-md px-2.5 py-1 ${
-                viewMode === 'cards' ? 'bg-white font-medium text-zinc-900 shadow-xs' : 'text-zinc-500'
+                viewMode === 'cards' ? 'bg-background font-medium text-foreground shadow-xs' : 'text-muted-foreground'
               }`}
             >
               4维卡片视图
             </button>
           </div>
-          <button
-            type="button"
-            onClick={onOpenProfileDrawer}
-            className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100"
-          >
-            职业画像与评分视角
-          </button>
-          <button
-            type="button"
-            onClick={() => setCollapsed((v) => !v)}
-            className="rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs text-zinc-600 hover:bg-zinc-50"
-          >
-            {collapsed ? '展开可视化图' : '收起图表'}
-          </button>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              收起看板
+            </button>
+          )}
         </div>
       </div>
 
       {/* Lens Switcher Pills */}
-      <div className="flex flex-wrap items-center gap-2 border-t border-zinc-100 pt-2.5">
-        <span className="text-xs font-medium text-zinc-500">评分视角：</span>
+      <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2.5">
+        <span className="text-xs font-medium text-muted-foreground">评分视角：</span>
         {lenses.map((lens) => {
           const active = lens.id === activeLens?.id;
           return (
@@ -158,33 +152,27 @@ export function DiscoveryVisualBoard({
               title={lens.description}
               className={`rounded-full border px-3 py-1 text-xs transition ${
                 active
-                  ? 'border-zinc-900 bg-zinc-900 font-medium text-white'
-                  : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+                  ? 'border-brand bg-brand font-medium text-brand-foreground'
+                  : 'border-border bg-background text-foreground hover:bg-accent'
               }`}
             >
               {lens.name}
             </button>
           );
         })}
-        {activeLens && (
-          <span className="ml-auto text-[11px] text-zinc-400">
-            权重：实证 {activeLens.weights.resume_evidence} · 方向 {activeLens.weights.direction_fit} · 潜力{' '}
-            {activeLens.weights.material_potential} · 偏好 {activeLens.weights.preference_fit}
-          </span>
-        )}
       </div>
 
       {/* Direction Quick Filter Pills + Direct Search Bridge */}
       {summary && summary.byDirection.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-zinc-500">方向下钻：</span>
+          <span className="text-xs font-medium text-muted-foreground">方向下钻：</span>
           <button
             type="button"
             onClick={() => onSelectDirection('all')}
             className={`rounded-full border px-2.5 py-0.5 text-xs ${
               selectedDirection === 'all'
                 ? 'border-sky-600 bg-sky-600 text-white'
-                : 'border-zinc-200 bg-zinc-50 text-zinc-700 hover:bg-zinc-100'
+                : 'border-border bg-muted/50 text-foreground hover:bg-accent'
             }`}
           >
             全部方向 ({summary.total})
@@ -195,13 +183,11 @@ export function DiscoveryVisualBoard({
               <button
                 key={dir.directionKey}
                 type="button"
-                onClick={() =>
-                  onSelectDirection(active ? 'all' : dir.directionKey)
-                }
+                onClick={() => onSelectDirection(active ? 'all' : dir.directionKey)}
                 className={`rounded-full border px-2.5 py-0.5 text-xs ${
                   active
                     ? 'border-sky-600 bg-sky-600 text-white'
-                    : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+                    : 'border-border bg-background text-foreground hover:bg-accent'
                 }`}
               >
                 {dir.directionName} · {dir.count} 岗
@@ -213,7 +199,7 @@ export function DiscoveryVisualBoard({
             <button
               type="button"
               onClick={() => onSearchByDirection(activeDirectionMeta.directionName)}
-              className="ml-auto rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+              className="ml-auto rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300"
             >
               用「{activeDirectionMeta.directionName}」填入搜岗词 ↗
             </button>
@@ -223,18 +209,18 @@ export function DiscoveryVisualBoard({
 
       {/* Active Drill Filters Banner */}
       {hasDrillFilter && (
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-100 bg-indigo-50/70 px-3 py-1.5 text-xs text-indigo-900">
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-xs text-indigo-900 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-200">
           <span>当前可视化下钻筛选：</span>
           {selectedTier !== 'all' && (
-            <span className="rounded bg-white px-2 py-0.5 font-medium">层级: {selectedTier}</span>
+            <span className="rounded bg-background px-2 py-0.5 font-medium text-foreground">层级: {selectedTier}</span>
           )}
           {selectedDirection !== 'all' && (
-            <span className="rounded bg-white px-2 py-0.5 font-medium">
+            <span className="rounded bg-background px-2 py-0.5 font-medium text-foreground">
               方向: {activeDirectionMeta?.directionName ?? selectedDirection}
             </span>
           )}
           {selectedQuadrant !== 'all' && (
-            <span className="rounded bg-white px-2 py-0.5 font-medium">
+            <span className="rounded bg-background px-2 py-0.5 font-medium text-foreground">
               象限: {QUADRANT_META[selectedQuadrant as DiscoveryQuadrant]?.short ?? selectedQuadrant}
             </span>
           )}
@@ -245,7 +231,7 @@ export function DiscoveryVisualBoard({
               onSelectQuadrant('all');
               onSelectTier('all');
             }}
-            className="ml-auto text-xs font-medium text-indigo-700 underline hover:text-indigo-950"
+            className="ml-auto text-xs font-medium underline"
           >
             清除下钻筛选
           </button>
@@ -253,7 +239,7 @@ export function DiscoveryVisualBoard({
       )}
 
       {/* Visual Grid */}
-      {!collapsed && summary && summary.total > 0 && (
+      {summary && summary.total > 0 && (
         <div className="grid gap-4 pt-1 lg:grid-cols-12">
           {/* Left 7 cols: Tier Cards + Funnel + Direction Bars */}
           <div className="space-y-3 lg:col-span-7">
@@ -261,10 +247,10 @@ export function DiscoveryVisualBoard({
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {(
                 [
-                  ['priority', '75+ 重点冲刺', summary.tiers.priority, 'border-emerald-200 bg-emerald-50/60 text-emerald-900'],
-                  ['tailorable', '55-74 可精修投递', summary.tiers.tailorable, 'border-sky-200 bg-sky-50/60 text-sky-900'],
-                  ['exploratory', '<55 探索补短板', summary.tiers.exploratory, 'border-amber-200 bg-amber-50/60 text-amber-900'],
-                  ['filtered', '规则拦截/已忽略', summary.tiers.filtered, 'border-zinc-200 bg-zinc-50 text-zinc-600'],
+                  ['priority', '75+ 重点冲刺', summary.tiers.priority, 'border-emerald-200 bg-emerald-50/60 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200'],
+                  ['tailorable', '55-74 可精修投递', summary.tiers.tailorable, 'border-sky-200 bg-sky-50/60 text-sky-900 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-200'],
+                  ['exploratory', '<55 探索补短板', summary.tiers.exploratory, 'border-amber-200 bg-amber-50/60 text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200'],
+                  ['filtered', '规则拦截/已忽略', summary.tiers.filtered, 'border-border bg-muted/50 text-muted-foreground'],
                 ] as const
               ).map(([tierKey, label, count, cls]) => {
                 const active = selectedTier === tierKey;
@@ -274,7 +260,7 @@ export function DiscoveryVisualBoard({
                     type="button"
                     onClick={() => onSelectTier(active ? 'all' : tierKey)}
                     className={`rounded-xl border p-2.5 text-left transition ${cls} ${
-                      active ? 'ring-2 ring-zinc-900' : 'hover:opacity-90'
+                      active ? 'ring-2 ring-brand' : 'hover:opacity-90'
                     }`}
                   >
                     <div className="text-[11px] opacity-80">{label}</div>
@@ -285,8 +271,8 @@ export function DiscoveryVisualBoard({
             </div>
 
             {/* Funnel Strip */}
-            <div className="rounded-xl border border-zinc-200 bg-zinc-50/60 p-3">
-              <div className="text-[11px] font-medium text-zinc-600">全链路转化漏斗</div>
+            <div className="rounded-xl border border-border bg-muted/30 p-3">
+              <div className="text-[11px] font-medium text-muted-foreground">全链路转化漏斗</div>
               <div className="mt-2 grid grid-cols-5 gap-1.5 text-center text-xs">
                 {[
                   ['入池采集', summary.funnel.discovered],
@@ -295,19 +281,19 @@ export function DiscoveryVisualBoard({
                   ['已打招呼', summary.funnel.greetedOrQueued],
                   ['已投递', summary.funnel.applied],
                 ].map(([label, val]) => (
-                  <div key={String(label)} className="rounded-lg bg-white px-2 py-1.5 border border-zinc-100">
-                    <div className="text-[10px] text-zinc-500">{label}</div>
-                    <div className="font-semibold text-zinc-900">{val}</div>
+                  <div key={String(label)} className="rounded-lg border border-border/60 bg-background px-2 py-1.5">
+                    <div className="text-[10px] text-muted-foreground">{label}</div>
+                    <div className="font-semibold text-foreground">{val}</div>
                   </div>
                 ))}
               </div>
             </div>
 
             {/* Direction Horizontal Bars */}
-            <div className="rounded-xl border border-zinc-200 bg-white p-3 space-y-2">
-              <div className="flex items-center justify-between text-[11px] font-medium text-zinc-600">
+            <div className="space-y-2 rounded-xl border border-border bg-background p-3">
+              <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
                 <span>各求职方向匹配分布（点击可下钻）</span>
-                <span className="text-zinc-400">浅条=总数 / 深条=高适配(≥70)</span>
+                <span>浅条=总数 / 深条=高适配(≥70)</span>
               </div>
               <div className="space-y-1.5">
                 {summary.byDirection.map((dir) => {
@@ -321,18 +307,18 @@ export function DiscoveryVisualBoard({
                       type="button"
                       onClick={() => onSelectDirection(isSel ? 'all' : dir.directionKey)}
                       className={`w-full rounded-lg px-2 py-1 text-left transition ${
-                        isSel ? 'bg-sky-50 ring-1 ring-sky-400' : 'hover:bg-zinc-50'
+                        isSel ? 'bg-sky-50 ring-1 ring-sky-400 dark:bg-sky-950/40' : 'hover:bg-accent/50'
                       }`}
                     >
                       <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium text-zinc-800">{dir.directionName}</span>
-                        <span className="text-[11px] text-zinc-500">
+                        <span className="font-medium text-foreground">{dir.directionName}</span>
+                        <span className="text-[11px] text-muted-foreground">
                           {dir.count} 岗 · 高适配 {dir.highFitCount} · 均分 {dir.avgCompositeScore}
                         </span>
                       </div>
-                      <div className="relative mt-1 h-2 w-full overflow-hidden rounded-full bg-zinc-100">
+                      <div className="relative mt-1 h-2 w-full overflow-hidden rounded-full bg-muted">
                         <div
-                          className="absolute inset-y-0 left-0 rounded-full bg-sky-200"
+                          className="absolute inset-y-0 left-0 rounded-full bg-sky-200 dark:bg-sky-900"
                           style={{ width: `${totalPct}%` }}
                         />
                         <div
@@ -348,83 +334,92 @@ export function DiscoveryVisualBoard({
           </div>
 
           {/* Right 5 cols: Interactive 2D Quadrant SVG Scatter Plot */}
-          <div className="flex flex-col justify-between rounded-xl border border-zinc-200 bg-zinc-50/40 p-3 lg:col-span-5">
+          <div className="flex flex-col justify-between rounded-xl border border-border bg-muted/30 p-3 lg:col-span-5">
             <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-zinc-800">价值四象限分布图（点击点/象限）</span>
-              <span className="text-[11px] text-zinc-400">X=综合分 · Y=偏好分</span>
+              <span className="font-semibold text-foreground">价值四象限分布图（点击点/象限）</span>
+              <span className="text-[11px] text-muted-foreground">
+                X=综合分(≥{QUADRANT_X_THRESHOLD}) · Y=偏好分(≥{QUADRANT_Y_THRESHOLD})
+              </span>
             </div>
 
             <div className="relative mt-2">
-              <svg viewBox="0 0 320 220" className="h-48 w-full rounded-lg border border-zinc-200 bg-white">
-                {/* 4 quadrant clickable background areas (X split at 65%, Y split at 60%) */}
-                {/* Top-left: stretch_high_value */}
+              <svg viewBox="0 0 320 220" className="h-48 w-full rounded-lg border border-border bg-card">
+                {/* Top-left: stretch_high_value (X < 65, Y >= 60) */}
                 <rect
                   x={0}
                   y={0}
-                  width={208}
-                  height={88}
-                  fill={selectedQuadrant === 'stretch_high_value' ? '#fef3c7' : '#fffbeb'}
-                  opacity={0.75}
-                  className="cursor-pointer"
+                  width={xSplit}
+                  height={ySplit}
+                  className={
+                    selectedQuadrant === 'stretch_high_value'
+                      ? 'cursor-pointer fill-amber-100/80 dark:fill-amber-950/55'
+                      : 'cursor-pointer fill-amber-50/80 dark:fill-amber-950/25'
+                  }
                   onClick={() =>
                     onSelectQuadrant(selectedQuadrant === 'stretch_high_value' ? 'all' : 'stretch_high_value')
                   }
                 />
-                {/* Top-right: priority_target */}
+                {/* Top-right: priority_target (X >= 65, Y >= 60) */}
                 <rect
-                  x={208}
+                  x={xSplit}
                   y={0}
-                  width={112}
-                  height={88}
-                  fill={selectedQuadrant === 'priority_target' ? '#d1fae5' : '#ecfdf5'}
-                  opacity={0.85}
-                  className="cursor-pointer"
+                  width={320 - xSplit}
+                  height={ySplit}
+                  className={
+                    selectedQuadrant === 'priority_target'
+                      ? 'cursor-pointer fill-emerald-100/85 dark:fill-emerald-950/60'
+                      : 'cursor-pointer fill-emerald-50/85 dark:fill-emerald-950/25'
+                  }
                   onClick={() =>
                     onSelectQuadrant(selectedQuadrant === 'priority_target' ? 'all' : 'priority_target')
                   }
                 />
-                {/* Bottom-left: low_priority */}
+                {/* Bottom-left: low_priority (X < 65, Y < 60) */}
                 <rect
                   x={0}
-                  y={88}
-                  width={208}
-                  height={132}
-                  fill={selectedQuadrant === 'low_priority' ? '#e4e4e7' : '#fafafa'}
-                  opacity={0.75}
-                  className="cursor-pointer"
+                  y={ySplit}
+                  width={xSplit}
+                  height={220 - ySplit}
+                  className={
+                    selectedQuadrant === 'low_priority'
+                      ? 'cursor-pointer fill-zinc-200/80 dark:fill-zinc-800/70'
+                      : 'cursor-pointer fill-zinc-50/80 dark:fill-zinc-900/45'
+                  }
                   onClick={() =>
                     onSelectQuadrant(selectedQuadrant === 'low_priority' ? 'all' : 'low_priority')
                   }
                 />
-                {/* Bottom-right: high_fit_low_pref */}
+                {/* Bottom-right: high_fit_low_pref (X >= 65, Y < 60) */}
                 <rect
-                  x={208}
-                  y={88}
-                  width={112}
-                  height={132}
-                  fill={selectedQuadrant === 'high_fit_low_pref' ? '#bae6fd' : '#f0f9ff'}
-                  opacity={0.8}
-                  className="cursor-pointer"
+                  x={xSplit}
+                  y={ySplit}
+                  width={320 - xSplit}
+                  height={220 - ySplit}
+                  className={
+                    selectedQuadrant === 'high_fit_low_pref'
+                      ? 'cursor-pointer fill-sky-100/80 dark:fill-sky-950/55'
+                      : 'cursor-pointer fill-sky-50/80 dark:fill-sky-950/25'
+                  }
                   onClick={() =>
                     onSelectQuadrant(selectedQuadrant === 'high_fit_low_pref' ? 'all' : 'high_fit_low_pref')
                   }
                 />
 
                 {/* Threshold Grid Lines */}
-                <line x1={208} y1={0} x2={208} y2={220} stroke="#cbd5e1" strokeDasharray="3 3" />
-                <line x1={0} y1={88} x2={320} y2={88} stroke="#cbd5e1" strokeDasharray="3 3" />
+                <line x1={xSplit} y1={0} x2={xSplit} y2={220} className="stroke-border" strokeDasharray="3 3" />
+                <line x1={0} y1={ySplit} x2={320} y2={ySplit} className="stroke-border" strokeDasharray="3 3" />
 
                 {/* Corner Labels */}
-                <text x={8} y={14} fontSize={9} fill="#92400e">
+                <text x={8} y={14} fontSize={9} className="fill-amber-800 dark:fill-amber-300">
                   高价值可冲 ({summary.quadrantCounts.stretch_high_value})
                 </text>
-                <text x={214} y={14} fontSize={9} fontWeight="bold" fill="#065f46">
+                <text x={xSplit + 6} y={14} fontSize={9} fontWeight="bold" className="fill-emerald-800 dark:fill-emerald-300">
                   优先冲刺 ({summary.quadrantCounts.priority_target})
                 </text>
-                <text x={8} y={210} fontSize={9} fill="#71717a">
+                <text x={8} y={210} fontSize={9} className="fill-muted-foreground">
                   暂低优 ({summary.quadrantCounts.low_priority})
                 </text>
-                <text x={214} y={210} fontSize={9} fill="#075985">
+                <text x={xSplit + 6} y={210} fontSize={9} className="fill-sky-800 dark:fill-sky-300">
                   条件待议 ({summary.quadrantCounts.high_fit_low_pref})
                 </text>
 
@@ -440,10 +435,13 @@ export function DiscoveryVisualBoard({
                       cx={cx}
                       cy={cy}
                       r={isSelected ? 6.5 : pt.hasAiReview ? 5 : 4}
-                      fill={isSelected ? '#18181b' : meta.dotColor}
-                      stroke="#ffffff"
+                      fill={isSelected ? undefined : meta.dotColor}
                       strokeWidth={isSelected ? 2 : 1.2}
-                      className="cursor-pointer transition-transform"
+                      className={
+                        isSelected
+                          ? 'cursor-pointer fill-foreground stroke-background transition-transform'
+                          : 'cursor-pointer stroke-background transition-transform'
+                      }
                       onMouseEnter={() => setHoveredPointId(pt.jobId)}
                       onMouseLeave={() => setHoveredPointId(null)}
                       onClick={() => onSelectJob(pt.jobId)}
@@ -453,15 +451,15 @@ export function DiscoveryVisualBoard({
               </svg>
             </div>
 
-            <div className="mt-2 min-h-[34px] rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] text-zinc-700">
+            <div className="mt-2 min-h-[34px] rounded-lg border border-border bg-background px-2.5 py-1.5 text-[11px] text-foreground">
               {hoveredPoint ? (
                 <span>
-                  <strong className="text-zinc-900">{hoveredPoint.title}</strong> · {hoveredPoint.company}{' '}
+                  <strong className="text-foreground">{hoveredPoint.title}</strong> · {hoveredPoint.company}{' '}
                   （综合 {hoveredPoint.xScore} / 偏好 {hoveredPoint.yScore}
                   {hoveredPoint.salaryMidK ? ` · 约${hoveredPoint.salaryMidK}K` : ''}）
                 </span>
               ) : (
-                <span className="text-zinc-400">
+                <span className="text-muted-foreground">
                   悬停散点查看岗位，点击散点直达详情，点击象限背景区域按象限过滤。
                 </span>
               )}

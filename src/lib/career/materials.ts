@@ -1,8 +1,11 @@
 import { generateText, type LanguageModel } from 'ai';
 import { existsSync, readFileSync } from 'node:fs';
+import { dirname, isAbsolute, resolve as resolvePath } from 'node:path';
 import { and, asc, desc, eq } from 'drizzle-orm';
 import { db, dbReady } from '@/lib/db';
 import {
+  careerDiscoveredJobs,
+  careerDiscoverySettings,
   careerJobs,
   careerReferenceMaterials,
   careerTargetDirections,
@@ -286,13 +289,35 @@ function normalizeRawMaterial(raw: RawMaterialInput) {
   };
 }
 
+function inferBaseDirFromIndexFile(indexFilePath: string, sampleItems: RawMaterialInput[]): string {
+  const startDir = dirname(resolvePath(indexFilePath));
+  const samples = sampleItems
+    .slice(0, 20)
+    .map((item) => String(item.relPath ?? item.rel_path ?? '').trim().replace(/^["']|["']$/g, ''))
+    .filter((p) => Boolean(p) && !isAbsolute(p));
+
+  let current = startDir;
+  for (let depth = 0; depth <= 5; depth++) {
+    for (const rel of samples) {
+      if (existsSync(resolvePath(current, rel))) {
+        return current;
+      }
+    }
+    const parent = dirname(current);
+    if (!parent || parent === current) break;
+    current = parent;
+  }
+  return startDir;
+}
+
 /** Imports company/industry reference materials into the isolated pool without modifying any master resume facts. */
 export async function importReferenceMaterials(
   userId: string,
   input: { items?: RawMaterialInput[]; filePath?: string },
-): Promise<{ imported: number; updated: number; skipped: number; total: number }> {
+): Promise<{ imported: number; updated: number; skipped: number; total: number; inferredBaseDir?: string | null }> {
   await dbReady;
   let rawItems: RawMaterialInput[] = [];
+  let inferredBaseDir: string | null = null;
 
   if (Array.isArray(input.items) && input.items.length > 0) {
     rawItems = input.items;
@@ -312,6 +337,7 @@ export async function importReferenceMaterials(
     } else {
       throw Object.assign(new Error('JSON 格式不支持：需要数组或 { items: [...] } 结构'), { status: 400 });
     }
+    inferredBaseDir = inferBaseDirFromIndexFile(resolved, rawItems);
   } else {
     throw Object.assign(new Error('请提供待导入的素材数组或本地 JSON 索引文件路径'), { status: 400 });
   }
@@ -417,7 +443,21 @@ export async function importReferenceMaterials(
     updated,
     skipped,
     total: existing.length + imported,
+    ...(inferredBaseDir ? { inferredBaseDir } : {}),
   };
+}
+
+export async function getReferenceMaterialById(
+  userId: string,
+  id: string,
+): Promise<ReferenceMaterialView | null> {
+  await dbReady;
+  const [row] = (await db
+    .select()
+    .from(careerReferenceMaterials)
+    .where(and(eq(careerReferenceMaterials.id, id), eq(careerReferenceMaterials.userId, userId)))
+    .limit(1)) as Array<Record<string, unknown>>;
+  return row ? rowToMaterial(row) : null;
 }
 
 export async function createSingleMaterial(userId: string, raw: RawMaterialInput): Promise<ReferenceMaterialView> {
@@ -581,23 +621,46 @@ function trackTagForDirection(direction: TargetDirectionView | null): string | n
   return direction.name.replace(/产品经理$/g, '').trim() || null;
 }
 
-/** Deterministic recommender scoring reference materials against active direction + optional target job JD. */
+/** Deterministic recommender scoring reference materials against active direction + optional target/discovered job JD. */
 export async function recommendMaterialsForTarget(
   userId: string,
-  params: { directionId?: string; jobId?: string; limit?: number } = {},
+  params: { directionId?: string; jobId?: string; discoveredJobId?: string; limit?: number } = {},
 ): Promise<{
   direction: TargetDirectionView | null;
-  job: { id: string; company: string; title: string } | null;
+  job: { id: string; company: string; title: string; source: 'job' | 'discovered' } | null;
   recommendations: MaterialRecommendation[];
 }> {
-  const directions = await listTargetDirections(userId);
+  const [directions, settingsRows] = await Promise.all([
+    listTargetDirections(userId),
+    db
+      .select({ careerProfile: careerDiscoverySettings.careerProfile })
+      .from(careerDiscoverySettings)
+      .where(eq(careerDiscoverySettings.userId, userId))
+      .limit(1),
+  ]);
+  const storedProfile = (settingsRows[0]?.careerProfile ?? {}) as Record<string, unknown>;
+  const primaryDirectionKey =
+    typeof storedProfile.primaryDirectionKey === 'string' ? storedProfile.primaryDirectionKey : '';
+
   const direction =
-    (params.directionId ? directions.find((d) => d.id === params.directionId || d.key === params.directionId) : undefined) ??
+    (params.directionId
+      ? directions.find((d) => d.id === params.directionId || d.key === params.directionId)
+      : undefined) ??
+    (primaryDirectionKey
+      ? directions.find((d) => d.key === primaryDirectionKey && d.enabled)
+      : undefined) ??
     directions.find((d) => d.confirmed && d.enabled) ??
     directions.find((d) => d.enabled) ??
     null;
 
-  let jobSummary: { id: string; company: string; title: string; jd: string; requirements: Requirement[] } | null = null;
+  let jobSummary: {
+    id: string;
+    company: string;
+    title: string;
+    jd: string;
+    requirements: Requirement[];
+    source: 'job' | 'discovered';
+  } | null = null;
   if (params.jobId) {
     const [jobRow] = (await db
       .select()
@@ -611,6 +674,24 @@ export async function recommendMaterialsForTarget(
         title: String(jobRow.title),
         jd: String(jobRow.jd ?? ''),
         requirements: Array.isArray(jobRow.requirements) ? (jobRow.requirements as Requirement[]) : [],
+        source: 'job',
+      };
+    }
+  }
+  if (!jobSummary && params.discoveredJobId) {
+    const [discRow] = (await db
+      .select()
+      .from(careerDiscoveredJobs)
+      .where(and(eq(careerDiscoveredJobs.id, params.discoveredJobId), eq(careerDiscoveredJobs.userId, userId)))
+      .limit(1)) as Array<Record<string, unknown>>;
+    if (discRow) {
+      jobSummary = {
+        id: String(discRow.id),
+        company: String(discRow.company),
+        title: String(discRow.title),
+        jd: String(discRow.jd ?? ''),
+        requirements: Array.isArray(discRow.requirements) ? (discRow.requirements as Requirement[]) : [],
+        source: 'discovered',
       };
     }
   }
@@ -702,7 +783,14 @@ export async function recommendMaterialsForTarget(
 
   return {
     direction,
-    job: jobSummary ? { id: jobSummary.id, company: jobSummary.company, title: jobSummary.title } : null,
+    job: jobSummary
+      ? {
+          id: jobSummary.id,
+          company: jobSummary.company,
+          title: jobSummary.title,
+          source: jobSummary.source,
+        }
+      : null,
     recommendations: scored.slice(0, limit),
   };
 }

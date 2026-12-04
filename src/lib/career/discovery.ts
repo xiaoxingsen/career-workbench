@@ -3,7 +3,7 @@ import { unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { db, dbReady } from '@/lib/db';
 import {
   careerApplications,
@@ -460,13 +460,31 @@ function highestDegreeInFacts(facts: Fact[]): number {
   return maxRank;
 }
 
+export interface ScoreDiscoveredJobOptions {
+  /** User-confirmed total years of work experience (职业画像「确认工作年限」); null = not confirmed. */
+  yearsExperienceOverride?: number | null;
+}
+
+/** A years threshold is "generic" when it does not name a concrete tool/skill (e.g. "3年以上工作经验"). */
+function isGenericYearsThreshold(t: ExtractedThreshold): boolean {
+  return t.kind === 'years' && extractNamedSkills(t.rawText).length === 0;
+}
+
 function verifyThreshold(
   t: ExtractedThreshold,
   matchedFacts: Fact[],
   allEligible: Fact[],
-): { verified: boolean; evidenceFacts: MatchEvidenceRef[] } {
+  options: ScoreDiscoveredJobOptions = {},
+): { verified: boolean; evidenceFacts: MatchEvidenceRef[]; note?: string } {
   if (t.kind === 'years' && t.yearsRequired) {
     const reqYears = t.yearsRequired;
+    const override = options.yearsExperienceOverride;
+    if (typeof override === 'number' && override > 0 && isGenericYearsThreshold(t)) {
+      if (override >= reqYears) {
+        return { verified: true, evidenceFacts: [], note: `本人确认 ${override} 年` };
+      }
+      return { verified: false, evidenceFacts: [], note: `本人确认 ${override} 年，差 ${reqYears - override} 年` };
+    }
     // Check explicit mention of >= reqYears in matched facts
     for (const f of matchedFacts) {
       const explicitRe = /([0-9]+|[一二两三四五六七八九十]{1,3})\s*年(?:以上|.*?(?:经验|开发|使用|实施|管理))?/g;
@@ -527,6 +545,7 @@ export function scoreDiscoveredJob(
   jd: string,
   requirements: Requirement[],
   masterFacts: Fact[],
+  options: ScoreDiscoveredJobOptions = {},
 ): {
   matchScore: number;
   fitLevel: DiscoveryFitLevel;
@@ -562,7 +581,7 @@ export function scoreDiscoveredJob(
     const jdSkills = extractNamedSkills(jd);
     const missing = jdSkills.filter((s) => !masterCorpus.includes(normalize(s))).slice(0, 6);
     const thresholds = extractThresholds(jd);
-    const hasUnverified = thresholds.some((t) => !verifyThreshold(t, usable, eligible).verified);
+    const hasUnverified = thresholds.some((t) => !verifyThreshold(t, usable, eligible, options).verified);
     if (jdConcepts.size === 0 && jdSkills.length === 0) {
       const baseScore = hasUnverified ? 45 : 50;
       return { matchScore: baseScore, fitLevel: hasUnverified ? 'cautious' : 'match', missingSkills: missing, highlights: [], matchBreakdown: [] };
@@ -669,15 +688,15 @@ export function scoreDiscoveredJob(
     const thresholds = extractThresholds(req.text);
     const unverifiedLabels: string[] = [];
     for (const t of thresholds) {
-      const check = verifyThreshold(t, matchedFacts, eligible);
+      const check = verifyThreshold(t, matchedFacts, eligible, options);
       if (check.verified) {
         signals.push({
-          label: `${t.label}已核实`,
+          label: `${t.label}已核实${check.note ? `（${check.note}）` : ''}`,
           status: 'evidenced',
           evidenceFacts: check.evidenceFacts.slice(0, 3),
         });
       } else {
-        const label = `${t.label}待核实`;
+        const label = check.note ? `${t.label}未满足（${check.note}）` : `${t.label}待核实`;
         unverifiedLabels.push(label);
         signals.push({
           label,
@@ -1285,12 +1304,12 @@ export async function listDiscoveredJobs(
       .orderBy(desc(careerDiscoveredJobs.matchScore), desc(careerDiscoveredJobs.updatedAt)),
     getDiscoverySettings(userId),
     db
-      .select({ id: careerDrafts.id, jobId: careerDrafts.jobId })
+      .select({ id: careerDrafts.id, jobId: careerDrafts.jobId, version: careerDrafts.version })
       .from(careerDrafts)
       .where(eq(careerDrafts.userId, userId))
       .orderBy(desc(careerDrafts.updatedAt)),
     db
-      .select({ id: careerFinals.id, jobId: careerFinals.jobId })
+      .select({ id: careerFinals.id, jobId: careerFinals.jobId, version: careerFinals.version })
       .from(careerFinals)
       .where(eq(careerFinals.userId, userId))
       .orderBy(desc(careerFinals.version)),
@@ -1314,13 +1333,17 @@ export async function listDiscoveredJobs(
   });
 
   const masterRevision = Number(latestMasterRows[0]?.revision ?? 0);
-  const latestDraftByJob = new Map<string, string>();
-  for (const d of drafts as Array<{ id: string; jobId: string }>) {
-    if (!latestDraftByJob.has(d.jobId)) latestDraftByJob.set(d.jobId, d.id);
+  const latestDraftByJob = new Map<string, { id: string; version: number }>();
+  for (const d of drafts as Array<{ id: string; jobId: string; version: number }>) {
+    if (!latestDraftByJob.has(d.jobId)) {
+      latestDraftByJob.set(d.jobId, { id: d.id, version: Number(d.version ?? 1) });
+    }
   }
-  const latestFinalByJob = new Map<string, string>();
-  for (const f of finals as Array<{ id: string; jobId: string }>) {
-    if (!latestFinalByJob.has(f.jobId)) latestFinalByJob.set(f.jobId, f.id);
+  const latestFinalByJob = new Map<string, { id: string; version: number }>();
+  for (const f of finals as Array<{ id: string; jobId: string; version: number }>) {
+    if (!latestFinalByJob.has(f.jobId)) {
+      latestFinalByJob.set(f.jobId, { id: f.id, version: Number(f.version ?? 1) });
+    }
   }
 
   const stats: DiscoveryStats = {
@@ -1388,8 +1411,10 @@ export async function listDiscoveredJobs(
       status,
       filterReasons,
       linkedJobId,
-      latestDraftId: linkedJobId ? (latestDraftByJob.get(linkedJobId) ?? null) : null,
-      latestFinalId: linkedJobId ? (latestFinalByJob.get(linkedJobId) ?? null) : null,
+      latestDraftId: linkedJobId ? (latestDraftByJob.get(linkedJobId)?.id ?? null) : null,
+      latestDraftVersion: linkedJobId ? (latestDraftByJob.get(linkedJobId)?.version ?? null) : null,
+      latestFinalId: linkedJobId ? (latestFinalByJob.get(linkedJobId)?.id ?? null) : null,
+      latestFinalVersion: linkedJobId ? (latestFinalByJob.get(linkedJobId)?.version ?? null) : null,
       sourceMeta: row.sourceMeta && typeof row.sourceMeta === 'object' ? (row.sourceMeta as Record<string, unknown>) : {},
       createdAt: toIso(row.createdAt),
       updatedAt: toIso(row.updatedAt),
@@ -1464,6 +1489,42 @@ export interface ImportDiscoveredInput {
   job?: RawDiscoveredJob;
 }
 
+export async function readConfirmedYearsOverride(userId: string): Promise<number | null> {
+  const [row] = await db
+    .select({ careerProfile: careerDiscoverySettings.careerProfile })
+    .from(careerDiscoverySettings)
+    .where(eq(careerDiscoverySettings.userId, userId))
+    .limit(1);
+  const profile = row?.careerProfile as Record<string, unknown> | undefined;
+  const raw = profile?.yearsExperienceOverride;
+  if (raw === null || raw === undefined) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.max(0, Math.min(40, Math.round(n))) : null;
+}
+
+const PUA_CHAR_RE = /[\uE000-\uF8FF]/;
+const PUA_GLOBAL_RE = /[\uE000-\uF8FF]+/g;
+const COLLECTED_TRAILING_SALARY_RE =
+  /\s*(?:\d+\s*[-~～]\s*\d+\s*[kKwW万](?:\s*[·•]\s*\d+\s*薪)?|[-~～]+\s*[kKwW万]?(?:\s*[·•]\s*\d*\s*薪)?|[kKwW万]\s*[·•]\s*\d*\s*薪)\s*$/u;
+
+function cleanCollectedSalary(rawSalary?: string): string {
+  const s = (rawSalary ?? '').replace(/\s+/g, ' ').trim();
+  if (!s || PUA_CHAR_RE.test(s)) return '';
+  return s;
+}
+
+function cleanCollectedTitle(rawTitle: string, rawSalary?: string): string {
+  let title = (rawTitle ?? '').replace(/\s+/g, ' ').trim();
+  const salaryTrimmed = (rawSalary ?? '').replace(/\s+/g, ' ').trim();
+  if (salaryTrimmed && title.endsWith(salaryTrimmed) && title.length > salaryTrimmed.length) {
+    title = title.slice(0, title.length - salaryTrimmed.length).trim();
+  }
+  if (PUA_CHAR_RE.test(title)) {
+    title = title.replace(PUA_GLOBAL_RE, '').replace(/\s+/g, ' ').trim();
+  }
+  return title.replace(COLLECTED_TRAILING_SALARY_RE, '').replace(/\s+/g, ' ').trim();
+}
+
 export async function importDiscoveredJobs(userId: string, input: ImportDiscoveredInput) {
   await dbReady;
   const defaultPlatform = (input.platform || 'boss').trim().toLowerCase();
@@ -1500,12 +1561,15 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
     throw Object.assign(new Error('没有解析到有效岗位信息，请检查格式或内容'), { status: 400 });
   }
 
-  const [latestMaster] = await db
-    .select()
-    .from(careerMasterRevisions)
-    .where(eq(careerMasterRevisions.userId, userId))
-    .orderBy(desc(careerMasterRevisions.revision))
-    .limit(1);
+  const [[latestMaster], yearsExperienceOverride] = await Promise.all([
+    db
+      .select()
+      .from(careerMasterRevisions)
+      .where(eq(careerMasterRevisions.userId, userId))
+      .orderBy(desc(careerMasterRevisions.revision))
+      .limit(1),
+    readConfirmedYearsOverride(userId),
+  ]);
   const masterFacts = (latestMaster?.facts as Fact[] | undefined) ?? [];
   const masterRevision = Number(latestMaster?.revision ?? 0);
 
@@ -1527,28 +1591,41 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
   db.transaction((tx: any) => {
     for (const raw of rawJobs) {
       const company = (raw.company || '').trim() || '未标注公司';
-      const title = (raw.title || '').trim() || '未命名岗位';
+      const cleanedTitle = cleanCollectedTitle(raw.title || '', raw.salary);
+      const title = cleanedTitle || '未命名岗位';
+      const cleanSalary = cleanCollectedSalary(raw.salary);
       const platform = (raw.platform || defaultPlatform).trim().toLowerCase() || 'boss';
       const { externalId, url } = canonicalizeJobKey(platform, raw.url ?? '', raw.externalId, company, title);
       const jd = cleanJdNoise(raw.jd ?? '');
       const requirements = jd ? splitRequirements(jd) : [];
-      const score = scoreDiscoveredJob(jd, requirements, masterFacts);
+
+      const key = `${platform}::${externalId}`;
+      const prev = existingByKey.get(key);
+      const prevJd = prev ? String(prev.jd ?? '') : '';
+      const prevReqs =
+        prev && Array.isArray(prev.requirements) ? (prev.requirements as Requirement[]) : [];
+      const effectiveJd = jd || prevJd;
+      const effectiveRequirements = requirements.length > 0 ? requirements : prevReqs;
+      const prevCleanSalary = prev ? cleanCollectedSalary(String(prev.salary ?? '')) : '';
+      const effectiveSalary = cleanSalary || prevCleanSalary;
+
+      const score = scoreDiscoveredJob(effectiveJd, effectiveRequirements, masterFacts, {
+        yearsExperienceOverride,
+      });
       const filterReasons = evaluateDiscoveryFilters(
         {
           company,
           title,
-          salary: raw.salary ?? '',
-          hrActive: raw.hrActive ?? '',
-          headhunter: Boolean(raw.headhunter),
-          jd,
+          salary: effectiveSalary,
+          hrActive: raw.hrActive || (prev ? String(prev.hrActive ?? '') : ''),
+          headhunter: Boolean(raw.headhunter ?? prev?.headhunter),
+          jd: effectiveJd,
         },
         settings,
         now,
       );
       if (filterReasons.length > 0) filteredCount += 1;
 
-      const key = `${platform}::${externalId}`;
-      const prev = existingByKey.get(key);
       if (prev) {
         const id = String(prev.id);
         const preservedStatus =
@@ -1559,7 +1636,7 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
           .set({
             company,
             title,
-            salary: raw.salary || String(prev.salary ?? ''),
+            salary: effectiveSalary,
             city: raw.city || String(prev.city ?? ''),
             experience: raw.experience || String(prev.experience ?? ''),
             education: raw.education || String(prev.education ?? ''),
@@ -1568,8 +1645,8 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
             headhunter: Boolean(raw.headhunter ?? prev.headhunter),
             publishTime: raw.publishTime || String(prev.publishTime ?? ''),
             url: url || String(prev.url ?? ''),
-            jd: jd || String(prev.jd ?? ''),
-            requirements: requirements.length > 0 ? requirements : prev.requirements,
+            jd: effectiveJd,
+            requirements: effectiveRequirements,
             matchScore: score.matchScore,
             fitLevel: score.fitLevel,
             missingSkills: score.missingSkills,
@@ -1594,7 +1671,7 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
           externalId,
           company,
           title,
-          salary: raw.salary ?? '',
+          salary: effectiveSalary,
           city: raw.city ?? '',
           experience: raw.experience ?? '',
           education: raw.education ?? '',
@@ -1603,8 +1680,8 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
           headhunter: Boolean(raw.headhunter),
           publishTime: raw.publishTime ?? '',
           url,
-          jd,
-          requirements,
+          jd: effectiveJd,
+          requirements: effectiveRequirements,
           matchScore: score.matchScore,
           fitLevel: score.fitLevel,
           missingSkills: score.missingSkills,
@@ -1679,15 +1756,18 @@ export async function updateDiscoveredJob(
 
   let scorePatch: Record<string, unknown> = {};
   if (needRescore) {
-    const [latestMaster] = await db
-      .select()
-      .from(careerMasterRevisions)
-      .where(eq(careerMasterRevisions.userId, userId))
-      .orderBy(desc(careerMasterRevisions.revision))
-      .limit(1);
+    const [[latestMaster], yearsExperienceOverride] = await Promise.all([
+      db
+        .select()
+        .from(careerMasterRevisions)
+        .where(eq(careerMasterRevisions.userId, userId))
+        .orderBy(desc(careerMasterRevisions.revision))
+        .limit(1),
+      readConfirmedYearsOverride(userId),
+    ]);
     const masterFacts = (latestMaster?.facts as Fact[] | undefined) ?? [];
     const masterRevision = Number(latestMaster?.revision ?? 0);
-    const score = scoreDiscoveredJob(nextJd, nextRequirements, masterFacts);
+    const score = scoreDiscoveredJob(nextJd, nextRequirements, masterFacts, { yearsExperienceOverride });
     scorePatch = {
       jd: nextJd,
       requirements: nextRequirements,
@@ -1732,9 +1812,10 @@ export async function updateDiscoveredJob(
  */
 export async function rescoreDiscoveredJobs(
   userId: string,
+  options?: { yearsExperienceOverride?: number | null },
 ): Promise<{ updated: number; masterRevision: number }> {
   await dbReady;
-  const [latestMasterRows, jobRows] = await Promise.all([
+  const [latestMasterRows, jobRows, storedYears] = await Promise.all([
     db
       .select()
       .from(careerMasterRevisions)
@@ -1745,6 +1826,9 @@ export async function rescoreDiscoveredJobs(
       .select()
       .from(careerDiscoveredJobs)
       .where(eq(careerDiscoveredJobs.userId, userId)),
+    options?.yearsExperienceOverride !== undefined
+      ? Promise.resolve(options.yearsExperienceOverride)
+      : readConfirmedYearsOverride(userId),
   ]);
 
   const latestMaster = latestMasterRows[0];
@@ -1761,7 +1845,9 @@ export async function rescoreDiscoveredJobs(
       const jd = String(row.jd ?? '');
       const existingReqs = Array.isArray(row.requirements) ? (row.requirements as Requirement[]) : [];
       const requirements = existingReqs.length > 0 ? existingReqs : jd ? splitRequirements(jd) : [];
-      const score = scoreDiscoveredJob(jd, requirements, masterFacts);
+      const score = scoreDiscoveredJob(jd, requirements, masterFacts, {
+        yearsExperienceOverride: storedYears,
+      });
       tx.update(careerDiscoveredJobs)
         .set({
           requirements,
@@ -1780,6 +1866,41 @@ export async function rescoreDiscoveredJobs(
   });
 
   return { updated, masterRevision };
+}
+
+const ALLOWED_DISCOVERY_STATUSES = new Set<DiscoveryJobStatus>([
+  'new',
+  'shortlisted',
+  'imported',
+  'greeted',
+  'applied',
+  'ignored',
+]);
+
+export async function batchUpdateDiscoveredJobsStatus(
+  userId: string,
+  ids: string[],
+  status: DiscoveryJobStatus,
+): Promise<{ updated: number }> {
+  await dbReady;
+  if (!ALLOWED_DISCOVERY_STATUSES.has(status)) {
+    throw Object.assign(new Error('不支持的岗位状态'), { status: 400 });
+  }
+  const cleanIds = Array.from(new Set(ids.map((id) => String(id).trim()).filter(Boolean)));
+  if (cleanIds.length === 0) {
+    return { updated: 0 };
+  }
+  const now = new Date();
+  let updated = 0;
+  db.transaction((tx: any) => {
+    const res = tx
+      .update(careerDiscoveredJobs)
+      .set({ status, updatedAt: now })
+      .where(and(eq(careerDiscoveredJobs.userId, userId), inArray(careerDiscoveredJobs.id, cleanIds)))
+      .run();
+    updated = Number(res?.changes ?? 0);
+  });
+  return { updated };
 }
 
 export async function deleteDiscoveredJob(userId: string, id: string): Promise<void> {
@@ -1852,7 +1973,7 @@ export async function promoteDiscoveredJobToJob(
           : {};
     } else {
       try {
-        const res = await generateDraft(userId, jobId, { pages: 1, allowModel: false });
+        const res = await generateDraft(userId, jobId, { pages: 0, allowModel: false });
         draftId = res.draft.id;
         draftNote = res.note;
         createdNewDraft = true;

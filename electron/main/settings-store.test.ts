@@ -44,6 +44,12 @@ describe('normalizeSettings', () => {
     expect(normalizeSettings({ lastResumeId: 7 }).lastResumeId).toBeNull();
   });
 
+  it('keeps a non-empty materialsBaseDir string and rejects blanks/non-strings', () => {
+    expect(normalizeSettings({ materialsBaseDir: '  D:\\materials  ' }).materialsBaseDir).toBe('D:\\materials');
+    expect(normalizeSettings({ materialsBaseDir: '   ' }).materialsBaseDir).toBeNull();
+    expect(normalizeSettings({ materialsBaseDir: 123 }).materialsBaseDir).toBeNull();
+  });
+
   // serverPort is read off disk and handed straight to the OS to bind, so
   // anything unusable has to become null and let the caller allocate afresh —
   // a bad value here would surface as a startup failure, not a bad preference.

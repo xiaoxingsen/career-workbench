@@ -15,7 +15,15 @@ import type {
   LiveSearchResult,
   PlatformSessionInfo,
 } from './types';
-import { detectChallengeText, detectPlatformFromUrl, websiteUserAgent } from './utils';
+import {
+  detectChallengeText,
+  detectPlatformFromUrl,
+  hasPrivateUseChars,
+  mergeLiveJob,
+  sanitizeJobSalary,
+  sanitizeJobTitle,
+  websiteUserAgent,
+} from './utils';
 
 export const DISCOVERY_PARTITION = 'persist:career-discovery';
 
@@ -47,6 +55,213 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+interface PassiveApiCaptureController {
+  getCapturedJobs: () => LiveJobRecord[];
+  getDetailPatch: (externalId?: string) => Partial<LiveJobRecord> | undefined;
+  getAuthStatus: () => 'login_required' | 'challenge' | null;
+  flush: () => Promise<void>;
+  stop: () => Promise<void>;
+}
+
+function applyJobPatch(job: LiveJobRecord, patch: Partial<LiveJobRecord>): boolean {
+  let enrichedJd = false;
+  if (typeof patch.jd === 'string' && patch.jd.trim().length > (job.jd ?? '').trim().length) {
+    job.jd = patch.jd.trim();
+    enrichedJd = job.jd.length > 20;
+  }
+  if (typeof patch.title === 'string' && patch.title.trim()) {
+    const clean = sanitizeJobTitle(patch.title, patch.salary);
+    if (clean && !hasPrivateUseChars(clean)) job.title = clean;
+  }
+  if (typeof patch.salary === 'string' && patch.salary.trim()) {
+    const clean = sanitizeJobSalary(patch.salary).salary;
+    if (clean) {
+      job.salary = clean;
+      if (job.sourceMeta) delete job.sourceMeta.salaryObfuscated;
+    }
+  }
+  if (typeof patch.city === 'string' && patch.city.trim() && !hasPrivateUseChars(patch.city)) {
+    job.city = patch.city.trim();
+  }
+  if (
+    typeof patch.company === 'string' &&
+    patch.company.trim() &&
+    patch.company !== '未标注公司' &&
+    job.company === '未标注公司'
+  ) {
+    job.company = patch.company.trim();
+  }
+  if (typeof patch.experience === 'string' && patch.experience.trim() && !job.experience) {
+    job.experience = patch.experience.trim();
+  }
+  if (typeof patch.education === 'string' && patch.education.trim() && !job.education) {
+    job.education = patch.education.trim();
+  }
+  if (typeof patch.hrName === 'string' && patch.hrName.trim() && !job.hrName) {
+    job.hrName = patch.hrName.trim();
+  }
+  if (typeof patch.hrActive === 'string' && patch.hrActive.trim()) {
+    job.hrActive = patch.hrActive.trim();
+  }
+  return enrichedJd;
+}
+
+async function attachPassiveApiCapture(
+  win: BrowserWindow,
+  adapter: LiveDiscoveryAdapter,
+): Promise<PassiveApiCaptureController> {
+  const capturedMap = new Map<string, LiveJobRecord>();
+  const detailPatches = new Map<string, Partial<LiveJobRecord>>();
+  let authStatus: 'login_required' | 'challenge' | null = null;
+  const inflight = new Set<Promise<void>>();
+
+  const patterns = adapter.apiUrlPatterns ?? [];
+  if (patterns.length === 0 || (!adapter.parseApiResponse && !adapter.parseDetailApiResponse)) {
+    return {
+      getCapturedJobs: () => [],
+      getDetailPatch: () => undefined,
+      getAuthStatus: () => null,
+      flush: async () => {},
+      stop: async () => {},
+    };
+  }
+
+  const wc = win.webContents;
+  const pendingRequests = new Map<string, string>();
+  let attachedByUs = false;
+  let active = false;
+
+  const processResponseBody = async (requestId: string, url: string) => {
+    try {
+      if (win.isDestroyed()) return;
+      const res = (await wc.debugger.sendCommand('Network.getResponseBody', {
+        requestId,
+      })) as { body?: string; base64Encoded?: boolean };
+      const raw = res?.base64Encoded
+        ? Buffer.from(res.body ?? '', 'base64').toString('utf8')
+        : (res?.body ?? '');
+      if (!raw) return;
+      const body = JSON.parse(raw) as unknown;
+
+      if (adapter.parseApiResponse) {
+        const parsed = adapter.parseApiResponse(url, body);
+        if (parsed) {
+          if (parsed.status === 'login_required' || parsed.status === 'challenge') {
+            authStatus = parsed.status;
+          }
+          for (const item of parsed.jobs) {
+            const key = item.externalId || item.url || `${item.company}::${item.title}`;
+            const prev = capturedMap.get(key);
+            capturedMap.set(key, prev ? mergeLiveJob(prev, item) : item);
+          }
+        }
+      }
+
+      if (adapter.parseDetailApiResponse) {
+        const detail = adapter.parseDetailApiResponse(url, body);
+        if (detail) {
+          if (detail.status === 'login_required' || detail.status === 'challenge') {
+            authStatus = detail.status;
+          }
+          const key = detail.externalId || detail.patch.externalId;
+          if (key) {
+            const prev = detailPatches.get(key) ?? {};
+            const prevJd = (prev.jd ?? '').trim();
+            const nextJd = (detail.patch.jd ?? '').trim();
+            detailPatches.set(key, {
+              ...prev,
+              ...detail.patch,
+              ...(prevJd.length > nextJd.length ? { jd: prevJd } : {}),
+            });
+          }
+        }
+      }
+    } catch {
+      // Passive capture is best-effort; fallback DOM/card fetch remains active
+    }
+  };
+
+  const onMessage = (_event: unknown, method: string, params: Record<string, unknown>) => {
+    if (!active) return;
+    if (method === 'Network.responseReceived') {
+      const requestId = typeof params.requestId === 'string' ? params.requestId : '';
+      const response = (params.response && typeof params.response === 'object'
+        ? params.response
+        : {}) as Record<string, unknown>;
+      const url = typeof response.url === 'string' ? response.url : '';
+      const status = typeof response.status === 'number' ? response.status : 0;
+      if (requestId && url && status >= 200 && status < 400 && patterns.some((p) => url.includes(p))) {
+        if (pendingRequests.size > 200) {
+          const oldest = pendingRequests.keys().next().value;
+          if (oldest) pendingRequests.delete(oldest);
+        }
+        pendingRequests.set(requestId, url);
+      }
+    } else if (method === 'Network.loadingFinished') {
+      const requestId = typeof params.requestId === 'string' ? params.requestId : '';
+      const url = pendingRequests.get(requestId);
+      if (url) {
+        pendingRequests.delete(requestId);
+        const task = processResponseBody(requestId, url).finally(() => {
+          inflight.delete(task);
+        });
+        inflight.add(task);
+      }
+    } else if (method === 'Network.loadingFailed') {
+      const requestId = typeof params.requestId === 'string' ? params.requestId : '';
+      if (requestId) pendingRequests.delete(requestId);
+    }
+  };
+
+  try {
+    if (!wc.debugger.isAttached()) {
+      wc.debugger.attach('1.3');
+      attachedByUs = true;
+    }
+    wc.debugger.on('message', onMessage);
+    await wc.debugger.sendCommand('Network.enable', {});
+    active = true;
+  } catch {
+    wc.debugger.removeListener('message', onMessage);
+    if (attachedByUs && wc.debugger.isAttached()) {
+      try {
+        wc.debugger.detach();
+      } catch {}
+    }
+    attachedByUs = false;
+    active = false;
+  }
+
+  return {
+    getCapturedJobs: () => Array.from(capturedMap.values()),
+    getDetailPatch: (externalId?: string) => (externalId ? detailPatches.get(externalId) : undefined),
+    getAuthStatus: () => authStatus,
+    flush: async () => {
+      if (inflight.size > 0) {
+        await Promise.allSettled(Array.from(inflight));
+      }
+    },
+    stop: async () => {
+      active = false;
+      pendingRequests.clear();
+      try {
+        wc.debugger.removeListener('message', onMessage);
+      } catch {}
+      if (inflight.size > 0) {
+        await Promise.allSettled(Array.from(inflight));
+      }
+      if (!win.isDestroyed() && attachedByUs) {
+        try {
+          await wc.debugger.sendCommand('Network.disable', {}).catch(() => {});
+        } catch {}
+        try {
+          if (wc.debugger.isAttached()) wc.debugger.detach();
+        } catch {}
+      }
+    },
+  };
 }
 
 export class DiscoveryManager {
@@ -272,23 +487,43 @@ export class DiscoveryManager {
     adapter: LiveDiscoveryAdapter,
     jobs: LiveJobRecord[],
     signal: AbortSignal,
+    capture?: PassiveApiCaptureController,
   ): Promise<{
     enrichedCount: number;
     haltedBy: 'challenge' | 'circuit_broken' | null;
     warnings: string[];
   }> {
-    if (!adapter.enrichDetailScript || jobs.length === 0) {
+    if (
+      jobs.length === 0 ||
+      (!adapter.enrichDetailScript &&
+        !(adapter.selectCardForInlineDetailScript && adapter.readInlineDetailScript))
+    ) {
       return { enrichedCount: 0, haltedBy: null, warnings: [] };
     }
 
     let enrichedCount = 0;
     let consecutiveFailures = 0;
+    let lastFailureReason = '';
+    let lastInlineJd = '';
     const warnings: string[] = [];
 
     for (let i = 0; i < jobs.length; i++) {
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
       const job = jobs[i];
-      if ((job.jd && job.jd.length > 40) || !job.url) continue;
+
+      // Step A: Apply passive detail API capture (e.g., job/detail.json) if already received
+      const passivePatch = capture?.getDetailPatch(job.externalId);
+      if (passivePatch) {
+        applyJobPatch(job, passivePatch);
+      }
+      if (job.jd && job.jd.trim().length > 40) {
+        enrichedCount += 1;
+        consecutiveFailures = 0;
+        lastInlineJd = job.jd.trim();
+        continue;
+      }
+
+      if (!job.url && !job.externalId) continue;
 
       this.emitProgress({
         phase: 'enriching',
@@ -299,58 +534,138 @@ export class DiscoveryManager {
         total: jobs.length,
       });
 
-      await sleepAbortable(randomDelayMs(1100, 2200), signal);
+      let enrichedThisJob = false;
 
-      try {
-        const script = adapter.enrichDetailScript(job.url);
-        if (script === 'null') continue;
-        const res = (await win.webContents.executeJavaScript(script, true)) as Record<string, unknown> | null;
-        if (!res) {
-          consecutiveFailures += 1;
-        } else if (res.errorCode === 35 || res.errorCode === 36 || res.errorCode === 37) {
-          warnings.push('平台返回安全验证或登录校验提示，已立即暂停详情补齐并保留已抓到的岗位卡片。');
-          return { enrichedCount, haltedBy: 'challenge', warnings };
-        } else if (typeof res.errorCode === 'number') {
-          consecutiveFailures += 1;
-        } else if (typeof res.html === 'string' && adapter.parseDetailHtml) {
-          if (detectChallengeText('', job.url, res.html.slice(0, 4000))) {
-            warnings.push('详情请求触发人机验证，已立即暂停并保留已抓到的岗位卡片。');
-            return { enrichedCount, haltedBy: 'challenge', warnings };
+      // Step B: For split-pane search pages (e.g., BOSS), gently click visible card and read rendered detail / passive JSON
+      const currentUrl = win.isDestroyed() ? '' : win.webContents.getURL();
+      const onListPage = !(adapter.isDetailPageUrl?.(currentUrl) ?? false);
+      if (
+        onListPage &&
+        adapter.selectCardForInlineDetailScript &&
+        adapter.readInlineDetailScript
+      ) {
+        await sleepAbortable(randomDelayMs(900, 1500), signal);
+        try {
+          const selectRes = (await win.webContents.executeJavaScript(
+            adapter.selectCardForInlineDetailScript(job),
+            true,
+          )) as { clicked?: boolean } | null;
+
+          if (selectRes?.clicked) {
+            const pollDeadline = Date.now() + 2800;
+            while (Date.now() < pollDeadline) {
+              if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+              await sleepAbortable(350, signal);
+              await capture?.flush();
+
+              const authState = capture?.getAuthStatus();
+              if (authState === 'challenge' || authState === 'login_required') {
+                warnings.push('平台返回安全验证或登录校验提示，已立即暂停详情补齐并保留已抓到的岗位卡片。');
+                return { enrichedCount, haltedBy: 'challenge', warnings };
+              }
+
+              const freshPatch = capture?.getDetailPatch(job.externalId);
+              if (freshPatch && applyJobPatch(job, freshPatch)) {
+                lastInlineJd = (job.jd ?? '').trim();
+                enrichedCount += 1;
+                consecutiveFailures = 0;
+                enrichedThisJob = true;
+                break;
+              }
+
+              const inlineRes = (await win.webContents.executeJavaScript(
+                adapter.readInlineDetailScript({
+                  previousJd: lastInlineJd,
+                  expectedTitle: job.title,
+                  expectedId: job.externalId,
+                }),
+                true,
+              )) as {
+                matched?: boolean;
+                jd?: string;
+                salary?: string;
+                city?: string;
+                hrName?: string;
+                hrActive?: string;
+              } | null;
+
+              if (inlineRes?.matched && inlineRes.jd && inlineRes.jd.trim().length > 20) {
+                applyJobPatch(job, inlineRes);
+                lastInlineJd = inlineRes.jd.trim();
+                enrichedCount += 1;
+                consecutiveFailures = 0;
+                enrichedThisJob = true;
+                break;
+              }
+            }
           }
-          const parsed = adapter.parseDetailHtml(res.html);
-          if (parsed) {
-            if (parsed.jd) job.jd = parsed.jd;
-            if (parsed.hrName && !job.hrName) job.hrName = parsed.hrName;
-            if (parsed.salary && !job.salary) job.salary = parsed.salary;
-            if (parsed.company && job.company === '未标注公司') job.company = parsed.company;
-            enrichedCount += 1;
-            consecutiveFailures = 0;
-          } else {
-            consecutiveFailures += 1;
-          }
-        } else if (typeof res.jd === 'string') {
-          if (res.jd) job.jd = res.jd;
-          if (typeof res.hrActive === 'string' && res.hrActive) job.hrActive = res.hrActive;
-          if (typeof res.hrName === 'string' && res.hrName && !job.hrName) job.hrName = res.hrName;
-          if (typeof res.salary === 'string' && res.salary && !job.salary) job.salary = res.salary;
-          if (typeof res.experience === 'string' && res.experience && !job.experience) job.experience = res.experience;
-          if (typeof res.education === 'string' && res.education && !job.education) job.education = res.education;
-          if (res.jd) {
-            enrichedCount += 1;
-            consecutiveFailures = 0;
-          } else {
-            consecutiveFailures += 1;
-          }
-        } else {
-          consecutiveFailures += 1;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          lastFailureReason = err instanceof Error ? err.message : '页面分栏详情读取异常';
         }
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      }
+
+      if (enrichedThisJob) continue;
+
+      // Step C: Fallback to direct detail API/HTML request (with securityId/lid tokens when present)
+      if (!adapter.enrichDetailScript || !job.url) {
         consecutiveFailures += 1;
+        lastFailureReason = lastFailureReason || '右侧分栏未返回岗位详情';
+      } else {
+        await sleepAbortable(randomDelayMs(1100, 2000), signal);
+
+        try {
+          const script = adapter.enrichDetailScript(job.url, job);
+          if (script === 'null') {
+            consecutiveFailures += 1;
+            lastFailureReason = '缺少详情请求标识';
+          } else {
+            const res = (await win.webContents.executeJavaScript(script, true)) as Record<string, unknown> | null;
+            if (!res) {
+              consecutiveFailures += 1;
+              lastFailureReason = '详情接口返回空响应';
+            } else if (res.errorCode === 35 || res.errorCode === 36 || res.errorCode === 37) {
+              warnings.push('平台返回安全验证或登录校验提示，已立即暂停详情补齐并保留已抓到的岗位卡片。');
+              return { enrichedCount, haltedBy: 'challenge', warnings };
+            } else if (typeof res.errorCode === 'number') {
+              consecutiveFailures += 1;
+              lastFailureReason = `详情接口错误码 ${res.errorCode}${res.errorMessage ? `（${String(res.errorMessage)}）` : ''}`;
+            } else if (typeof res.html === 'string' && adapter.parseDetailHtml) {
+              if (detectChallengeText('', job.url, res.html.slice(0, 4000))) {
+                warnings.push('详情请求触发人机验证，已立即暂停并保留已抓到的岗位卡片。');
+                return { enrichedCount, haltedBy: 'challenge', warnings };
+              }
+              const parsed = adapter.parseDetailHtml(res.html);
+              if (parsed && applyJobPatch(job, parsed)) {
+                enrichedCount += 1;
+                consecutiveFailures = 0;
+              } else {
+                consecutiveFailures += 1;
+                lastFailureReason = '详情页面未解析出 JD 正文';
+              }
+            } else if (typeof res.jd === 'string') {
+              if (applyJobPatch(job, res as Partial<LiveJobRecord>)) {
+                enrichedCount += 1;
+                consecutiveFailures = 0;
+              } else {
+                consecutiveFailures += 1;
+                lastFailureReason = '详情接口 JD 正文为空';
+              }
+            } else {
+              consecutiveFailures += 1;
+              lastFailureReason = '详情返回结构未包含正文';
+            }
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          consecutiveFailures += 1;
+          lastFailureReason = err instanceof Error ? err.message : '详情请求执行异常';
+        }
       }
 
       if (consecutiveFailures >= 4) {
-        warnings.push('连续 4 次详情拉取失败，已触发熔断保护，保留当前已采集岗位卡片。');
+        const reasonSuffix = lastFailureReason ? `（最近原因：${lastFailureReason}）` : '';
+        warnings.push(`连续 4 次详情拉取失败，已触发熔断保护，保留当前已采集岗位卡片${reasonSuffix}。`);
         return { enrichedCount, haltedBy: 'circuit_broken', warnings };
       }
     }
@@ -394,7 +709,9 @@ export class DiscoveryManager {
       };
     }
 
+    let capture: PassiveApiCaptureController | null = null;
     try {
+      capture = await attachPassiveApiCapture(win, adapter);
       const searchUrl = adapter.buildSearchUrl({ keyword: input.keyword, city: input.city });
       this.emitProgress({
         phase: 'loading',
@@ -405,6 +722,7 @@ export class DiscoveryManager {
       });
       await this.loadUrl(win, searchUrl, signal);
       await sleepAbortable(1600, signal);
+      await capture.flush();
 
       this.emitProgress({
         phase: 'extracting',
@@ -415,7 +733,10 @@ export class DiscoveryManager {
       });
 
       let snap = await this.extractListWithWait(win, adapter, signal);
-      if (detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
+      await capture.flush();
+
+      const apiAuth = capture.getAuthStatus();
+      if (apiAuth === 'challenge' || detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
         win.focus();
         this.emitProgress({
           phase: 'paused',
@@ -438,14 +759,18 @@ export class DiscoveryManager {
       const pushJobs = (rows: LiveJobRecord[]) => {
         for (const item of rows) {
           const key = item.externalId || item.url || `${item.company}::${item.title}`;
-          if (!collectedMap.has(key)) {
-            collectedMap.set(key, item);
-          }
+          const prev = collectedMap.get(key);
+          collectedMap.set(key, prev ? mergeLiveJob(prev, item) : item);
         }
       };
+      // Prefer clean passive JSON list data, merged with DOM fallback
+      pushJobs(capture.getCapturedJobs());
       pushJobs(snap.jobs ?? []);
 
-      if (collectedMap.size === 0 && (snap.hasLoginPrompt || /login|passport/i.test(snap.url ?? ''))) {
+      if (
+        collectedMap.size === 0 &&
+        (apiAuth === 'login_required' || snap.hasLoginPrompt || /login|passport/i.test(snap.url ?? ''))
+      ) {
         win.focus();
         this.emitProgress({
           phase: 'paused',
@@ -469,10 +794,15 @@ export class DiscoveryManager {
         await win.webContents.executeJavaScript('window.scrollBy(0, Math.floor(window.innerHeight * 0.85))', true);
         await sleepAbortable(randomDelayMs(1100, 1700), signal);
         snap = await this.extractListWithWait(win, adapter, signal, 2500);
-        if (detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
+        await capture.flush();
+        if (
+          capture.getAuthStatus() === 'challenge' ||
+          detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')
+        ) {
           win.focus();
           break;
         }
+        pushJobs(capture.getCapturedJobs());
         pushJobs(snap.jobs ?? []);
       }
 
@@ -489,11 +819,17 @@ export class DiscoveryManager {
         };
       }
 
-      let enrichedCount = 0;
+      // Apply any detail patches already captured from initial page load (e.g. default first item)
+      for (const job of jobs) {
+        const patch = capture.getDetailPatch(job.externalId);
+        if (patch) applyJobPatch(job, patch);
+      }
+
+      let enrichedCount = jobs.filter((j) => Boolean(j.jd && j.jd.trim().length > 20)).length;
       let warnings: string[] = [];
       let status: LiveSearchResult['status'] = 'ok';
       if (enrichDetails) {
-        const enrichRes = await this.enrichCollectedJobs(win, adapter, jobs, signal);
+        const enrichRes = await this.enrichCollectedJobs(win, adapter, jobs, signal, capture);
         enrichedCount = enrichRes.enrichedCount;
         warnings = enrichRes.warnings;
         if (enrichRes.haltedBy === 'challenge') {
@@ -549,6 +885,9 @@ export class DiscoveryManager {
         warnings: [],
       };
     } finally {
+      if (capture) {
+        await capture.stop().catch(() => {});
+      }
       if (this.abortController === controller) {
         this.abortController = null;
       }
@@ -577,25 +916,55 @@ export class DiscoveryManager {
     const adapter = resolveAdapter(detected, { baseUrl: input.customBaseUrl });
     const enrichDetails = input.enrichDetails !== false;
 
+    let capture: PassiveApiCaptureController | null = null;
     try {
-      let snap = (await this.win.webContents.executeJavaScript(
-        adapter.listExtractionScript(),
-        true,
-      )) as DomExtractPayload;
-      if (detectChallengeText(snap?.title ?? '', snap?.url ?? currentUrl, snap?.bodySample ?? '')) {
-        this.win.focus();
-        return {
-          status: 'challenge',
-          platform: adapter.id,
-          jobs: [],
-          enrichedCount: 0,
-          message: `${adapter.name} 当前页面存在安全验证，请先在浏览窗中完成验证。`,
-          warnings: [],
-        };
+      const preferDetail = adapter.isDetailPageUrl?.(currentUrl) ?? false;
+      if (enrichDetails && !preferDetail) {
+        capture = await attachPassiveApiCapture(this.win, adapter);
       }
 
-      let jobs = snap?.jobs ?? [];
+      let jobs: LiveJobRecord[] = [];
+      let snap: DomExtractPayload = { jobs: [] };
+
+      if (preferDetail) {
+        const detailSnap = (await this.win.webContents.executeJavaScript(
+          adapter.detailPageExtractionScript(),
+          true,
+        )) as DomExtractPayload;
+        if (detectChallengeText(detailSnap?.title ?? '', detailSnap?.url ?? currentUrl, detailSnap?.bodySample ?? '')) {
+          this.win.focus();
+          return {
+            status: 'challenge',
+            platform: adapter.id,
+            jobs: [],
+            enrichedCount: 0,
+            message: `${adapter.name} 当前页面存在安全验证，请先在浏览窗中完成验证。`,
+            warnings: [],
+          };
+        }
+        jobs = detailSnap?.jobs ?? [];
+      }
+
       if (jobs.length === 0) {
+        snap = (await this.win.webContents.executeJavaScript(
+          adapter.listExtractionScript(),
+          true,
+        )) as DomExtractPayload;
+        if (detectChallengeText(snap?.title ?? '', snap?.url ?? currentUrl, snap?.bodySample ?? '')) {
+          this.win.focus();
+          return {
+            status: 'challenge',
+            platform: adapter.id,
+            jobs: [],
+            enrichedCount: 0,
+            message: `${adapter.name} 当前页面存在安全验证，请先在浏览窗中完成验证。`,
+            warnings: [],
+          };
+        }
+        jobs = snap?.jobs ?? [];
+      }
+
+      if (jobs.length === 0 && !preferDetail) {
         const detailSnap = (await this.win.webContents.executeJavaScript(
           adapter.detailPageExtractionScript(),
           true,
@@ -614,11 +983,17 @@ export class DiscoveryManager {
         };
       }
 
-      let enrichedCount = 0;
+      let enrichedCount = jobs.filter((j) => Boolean(j.jd && j.jd.trim().length > 20)).length;
       let warnings: string[] = [];
       let status: LiveSearchResult['status'] = 'ok';
       if (enrichDetails && jobs.some((j) => !j.jd || j.jd.length < 40)) {
-        const res = await this.enrichCollectedJobs(this.win, adapter, jobs.slice(0, 30), signal);
+        const res = await this.enrichCollectedJobs(
+          this.win,
+          adapter,
+          jobs.slice(0, 30),
+          signal,
+          capture ?? undefined,
+        );
         enrichedCount = res.enrichedCount;
         warnings = res.warnings;
         if (res.haltedBy === 'challenge') status = 'challenge';
@@ -628,7 +1003,7 @@ export class DiscoveryManager {
       this.emitProgress({
         phase: 'done',
         platform: adapter.id,
-        message: `已抓取当前页面 ${jobs.length} 个岗位`,
+        message: `已抓取当前页面 ${jobs.length} 个岗位（含完整详情 ${enrichedCount} 个）`,
         collected: jobs.length,
         enriched: enrichedCount,
         total: jobs.length,
@@ -639,7 +1014,7 @@ export class DiscoveryManager {
         platform: adapter.id,
         jobs: jobs.slice(0, 30),
         enrichedCount,
-        message: `从当前浏览页抓取了 ${jobs.length} 个岗位`,
+        message: `从当前浏览页抓取了 ${jobs.length} 个岗位（补齐完整 JD ${enrichedCount} 个）`,
         warnings,
       };
     } catch (err) {
@@ -662,6 +1037,9 @@ export class DiscoveryManager {
         warnings: [],
       };
     } finally {
+      if (capture) {
+        await capture.stop().catch(() => {});
+      }
       if (this.abortController === controller) {
         this.abortController = null;
       }

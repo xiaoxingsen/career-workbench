@@ -16,14 +16,18 @@ import type { Fact } from '../types';
 import { scoreJobWithContext, type ScoringContext } from './dimensions';
 import { getMatchLens } from './lenses';
 import { getCareerProfile } from './profile';
-import type {
-  CareerProfileView,
-  DiscoveryQuadrant,
-  DiscoveryVisualSummary,
-  JobAiSemanticReview,
-  JobLensEvaluation,
-  MatchLensView,
+import {
+  QUADRANT_X_THRESHOLD,
+  QUADRANT_Y_THRESHOLD,
+  type CareerProfileView,
+  type DiscoveryQuadrant,
+  type DiscoveryVisualSummary,
+  type JobAiSemanticReview,
+  type JobLensEvaluation,
+  type MatchLensView,
 } from './types';
+
+export { QUADRANT_X_THRESHOLD, QUADRANT_Y_THRESHOLD };
 
 function readPersistedAiReview(sourceMeta: Record<string, unknown>): JobAiSemanticReview | null {
   const raw = sourceMeta?.aiReview;
@@ -51,16 +55,64 @@ function readPersistedAiReview(sourceMeta: Record<string, unknown>): JobAiSemant
       : [],
     modelUsed: String(r.modelUsed ?? 'local'),
     reviewedAt: String(r.reviewedAt ?? ''),
+    profileUpdatedAt:
+      typeof r.profileUpdatedAt === 'string' && r.profileUpdatedAt ? r.profileUpdatedAt : null,
+    lensId: typeof r.lensId === 'string' ? r.lensId : undefined,
+    masterRevision: Number.isFinite(Number(r.masterRevision)) && r.masterRevision !== undefined
+      ? Number(r.masterRevision)
+      : undefined,
   };
 }
 
+/**
+ * Determines whether a persisted AI review is out of date relative to the current scoring context.
+ * A review is stale when the career profile was saved after the review, the active lens differs,
+ * or the master resume revision moved on. Stale reviews keep their text but never adjust scores.
+ */
+export function detectAiReviewStaleness(
+  review: JobAiSemanticReview,
+  ctx: Pick<ScoringContext, 'lens' | 'profile'>,
+): string[] {
+  const reasons: string[] = [];
+  const profileUpdatedAt = ctx.profile.stored.updatedAt;
+  if (profileUpdatedAt) {
+    if (review.profileUpdatedAt !== undefined && review.profileUpdatedAt !== null) {
+      if (review.profileUpdatedAt !== profileUpdatedAt) reasons.push('职业画像已更新');
+    } else {
+      const reviewedMs = Date.parse(review.reviewedAt);
+      const profileMs = Date.parse(profileUpdatedAt);
+      if (!Number.isFinite(reviewedMs) || (Number.isFinite(profileMs) && profileMs > reviewedMs)) {
+        reasons.push('职业画像已更新');
+      }
+    }
+  }
+  if (review.lensId && ctx.lens.id && review.lensId !== ctx.lens.id) {
+    reasons.push('评分视角已切换');
+  }
+  const currentRevision = ctx.profile.snapshot.masterRevision;
+  if (
+    typeof review.masterRevision === 'number' &&
+    currentRevision > 0 &&
+    review.masterRevision !== currentRevision
+  ) {
+    reasons.push('母简历已更新');
+  }
+  return reasons;
+}
+
+/**
+ * Quadrant thresholds are shared with the visual board so that dot colour, quadrant counts and
+ * list filtering always agree: X (composite) split at 65, Y (preference) split at 60.
+ */
 export function classifyQuadrant(
   compositeScore: number,
   preferenceScore: number,
 ): DiscoveryQuadrant {
-  if (compositeScore >= 65 && preferenceScore >= 60) return 'priority_target';
-  if (compositeScore >= 65 && preferenceScore < 60) return 'high_fit_low_pref';
-  if (compositeScore < 65 && preferenceScore >= 65) return 'stretch_high_value';
+  const highFit = compositeScore >= QUADRANT_X_THRESHOLD;
+  const highPref = preferenceScore >= QUADRANT_Y_THRESHOLD;
+  if (highFit && highPref) return 'priority_target';
+  if (highFit) return 'high_fit_low_pref';
+  if (highPref) return 'stretch_high_value';
   return 'low_priority';
 }
 
@@ -102,10 +154,15 @@ export function evaluateJobsWithLens(
 
   const evaluated = jobs.map((job) => {
     const scored = scoreJobWithContext(job, ctx);
-    const aiReview = readPersistedAiReview(job.sourceMeta);
-    const adjustedComposite = aiReview
-      ? Math.max(0, Math.min(100, Math.round(scored.compositeScore + aiReview.scoreAdjustment)))
-      : scored.compositeScore;
+    const persistedReview = readPersistedAiReview(job.sourceMeta);
+    const staleReasons = persistedReview ? detectAiReviewStaleness(persistedReview, ctx) : [];
+    const aiReview: JobAiSemanticReview | null = persistedReview
+      ? { ...persistedReview, stale: staleReasons.length > 0, staleReasons }
+      : null;
+    const adjustedComposite =
+      aiReview && !aiReview.stale
+        ? Math.max(0, Math.min(100, Math.round(scored.compositeScore + aiReview.scoreAdjustment)))
+        : scored.compositeScore;
     const quadrant = classifyQuadrant(adjustedComposite, scored.preferenceScore);
 
     const lensEvaluation: JobLensEvaluation = {
@@ -488,9 +545,21 @@ export async function runAiSemanticReview(
     }
   }
 
+  // Snapshot the context the review was based on so later profile / lens / master changes can mark it stale.
+  review = {
+    ...review,
+    profileUpdatedAt: ctx.profile.stored.updatedAt ?? null,
+    lensId: ctx.lens.id,
+    masterRevision: ctx.profile.snapshot.masterRevision,
+    stale: false,
+    staleReasons: [],
+  };
+  const { stale: _stale, staleReasons: _staleReasons, ...persistable } = review;
+  void _stale;
+  void _staleReasons;
   const nextMeta = {
     ...(jobView.sourceMeta ?? {}),
-    aiReview: review,
+    aiReview: persistable,
   };
   await db
     .update(careerDiscoveredJobs)

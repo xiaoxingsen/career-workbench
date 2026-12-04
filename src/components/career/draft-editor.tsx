@@ -37,6 +37,7 @@ import { FileCheckPanel } from './file-check-panel';
 import { ProposalCard } from './proposal-card';
 import { ProvisionalModal, type UnconfirmedItem } from './provisional-modal';
 import { ContextPickerDrawer } from './context-picker-drawer';
+import { MaterialDetailDrawer } from './material-detail-drawer';
 import { ALL_TEMPLATES, TEMPLATE_GROUPS, templateLabel } from '@/lib/career/templates';
 import { detectCrossSectionDuplicates } from '@/lib/career/duplicate-check';
 import { downloadDraftResume, downloadFinal, formatTime, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
@@ -123,6 +124,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   const [clarifyAnswer, setClarifyAnswer] = useState('');
   const [clarifyScope, setClarifyScope] = useState<'draft_only' | 'saved_to_master'>('draft_only');
   const [investigating, setInvestigating] = useState(false);
+  const [inspectMaterialId, setInspectMaterialId] = useState<string | null>(null);
 
   // Right column state
   const [selectiveOpen, setSelectiveOpen] = useState(false);
@@ -894,7 +896,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
             <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-2.5 dark:border-zinc-800">
               <div>
-                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">按岗位要求选材（Ticket 07）</h3>
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">按岗位要求对照选材</h3>
                 <p className="text-[11px] text-zinc-500">
                   {draft.snapshot?.backgroundStatus === 'official'
                     ? '已结合公司官网背景对匹配度加权（蓝色标记表示受背景影响）'
@@ -1013,11 +1015,24 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                                         }
                                         className="mt-0.5"
                                       />
-                                      <div className="min-w-0 flex-1">
-                                        <span className="rounded bg-zinc-100 px-1 text-[9px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                                          {m.positioning}
-                                        </span>
-                                        <span className="ml-1 font-medium text-zinc-800 dark:text-zinc-200">{m.title}</span>
+                                      <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                                        <div className="min-w-0 truncate">
+                                          <span className="rounded bg-zinc-100 px-1 text-[9px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                                            {m.positioning}
+                                          </span>
+                                          <span className="ml-1 font-medium text-zinc-800 dark:text-zinc-200">{m.title}</span>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            setInspectMaterialId(m.id);
+                                          }}
+                                          className="shrink-0 rounded border border-zinc-200 bg-white px-1.5 py-0.5 text-[9px] text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                                        >
+                                          查看
+                                        </button>
                                       </div>
                                     </label>
                                   );
@@ -1084,7 +1099,11 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                               <Button size="xs" variant="outline" onClick={() => router.push('/career/growth')}>
                                 去技能成长补学
                               </Button>
-                              <Button size="xs" variant="outline" onClick={() => router.push('/career/materials')}>
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => router.push(`/career/materials?jobId=${encodeURIComponent(draft.jobId)}`)}
+                              >
                                 去参考素材库内化为专题/作品集
                               </Button>
                             </div>
@@ -1382,6 +1401,12 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           setProvisionalItems((prev) => prev.filter((i) => i.factId !== factId));
         }}
         onConfirmAllAndFinalize={() => runFinalize(true)}
+      />
+
+      <MaterialDetailDrawer
+        open={Boolean(inspectMaterialId)}
+        materialId={inspectMaterialId}
+        onClose={() => setInspectMaterialId(null)}
       />
     </div>
   );

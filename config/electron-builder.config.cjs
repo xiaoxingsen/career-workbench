@@ -37,7 +37,11 @@ const FORBIDDEN_EXTENSIONS = ['.db', '.db-wal', '.db-shm', '.sqlite', '.sqlite3'
  *   .next/**                  the compiled server and static chunks
  *   node_modules/**           the traced dependencies (see COMPLETE_PACKAGES)
  *   drizzle/**                migrations, applied on first run
- *   public/**                 the assets a page links to
+ *
+ * Note: `public/**` and `.next/static/**` are copied by their own dedicated
+ * `extraResources` entries below; excluding them from EXTRA_RESOURCES_FILTER
+ * prevents electron-builder from concurrently writing the same files twice on
+ * Windows (which causes EBUSY on large font files like NotoSansSC-Bold.otf).
  *
  * Everything else in the tracing output is the rest of the repository. A deny
  * list got this wrong twice: `data/`, then `.git/` (598 MB of history) with the
@@ -51,7 +55,6 @@ const EXTRA_RESOURCES_INCLUDE = [
   'node_modules/**/*',
   '.next/**/*',
   'drizzle/**/*',
-  'public/**/*',
 ];
 
 /**
@@ -64,6 +67,8 @@ const EXTRA_RESOURCES_FILTER = [
   ...EXTRA_RESOURCES_INCLUDE.flatMap((pattern) =>
     pattern.startsWith('.') ? [pattern.split('/')[0], pattern] : [pattern],
   ),
+  '!public/**/*',
+  '!.next/static/**/*',
   ...FORBIDDEN_DIRS.map((dir) => `!${dir}/**/*`),
   ...FORBIDDEN_EXTENSIONS.map((ext) => `!**/*${ext}`),
 ];
