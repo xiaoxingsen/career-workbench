@@ -15,9 +15,11 @@ import {
   Sparkles,
   Wand2,
 } from 'lucide-react';
-import { useRouter } from '@/i18n/routing';
+import { toast } from 'sonner';
+import { Link, useRouter } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import {
   DropdownMenu,
@@ -38,6 +40,8 @@ import { ProposalCard } from './proposal-card';
 import { ProvisionalModal, type UnconfirmedItem } from './provisional-modal';
 import { ContextPickerDrawer } from './context-picker-drawer';
 import { MaterialDetailDrawer } from './material-detail-drawer';
+import { QuickApplyModal } from './quick-apply-modal';
+import { emitSummaryRefresh, useDirtyForm } from './use-dirty-guard';
 import { ALL_TEMPLATES, TEMPLATE_GROUPS, templateLabel } from '@/lib/career/templates';
 import { detectCrossSectionDuplicates } from '@/lib/career/duplicate-check';
 import { downloadDraftResume, downloadFinal, formatTime, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
@@ -49,6 +53,7 @@ export interface DraftView extends Draft {
   previewText: string;
   requirements: Requirement[];
   unconfirmedItems?: UnconfirmedItem[];
+  latestMasterRevision?: number;
 }
 
 export interface FinalView {
@@ -58,6 +63,7 @@ export interface FinalView {
   company: string;
   title: string;
   pageCount: number;
+  pdfFileName?: string;
   createdAt: string;
 }
 
@@ -94,15 +100,25 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [creatingVersion, setCreatingVersion] = useState(false);
+  const [syncingMaster, setSyncingMaster] = useState(false);
+  const [showContextDrawer, setShowContextDrawer] = useState(false);
+  const [pendingFactIds, setPendingFactIds] = useState<Record<string, boolean>>({});
+  const reviseQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const latestRevisionRef = useRef<number>(0);
 
   // Left column state
   const [search, setSearch] = useState('');
+  const [leftFilter, setLeftFilter] = useState<'all' | 'picked' | 'unpicked'>('all');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
   const [openSources, setOpenSources] = useState<string | null>(null);
 
+  useDirtyForm(`draft-inline-edit-${draftId}`, Boolean(editing));
+
   // Middle column state
+  const [midTab, setMidTab] = useState<'requirements' | 'proposals'>('requirements');
   const [expandedReq, setExpandedReq] = useState<string | null>(null);
   const [showAllProposals, setShowAllProposals] = useState(false);
   const [deepReviewSingle, setDeepReviewSingle] = useState(false);
@@ -132,6 +148,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   const [provisionalModalOpen, setProvisionalModalOpen] = useState(false);
   const [provisionalItems, setProvisionalItems] = useState<UnconfirmedItem[]>([]);
   const [dismissedDupNotice, setDismissedDupNotice] = useState(false);
+  const [applyDefaultFinalId, setApplyDefaultFinalId] = useState<string | null>(null);
 
   // Resizable 3-column widths (%)
   const [leftPct, setLeftPct] = useState(28);
@@ -197,6 +214,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     try {
       const loadedDraft = await request<DraftView>(`/api/career/drafts/${draftId}`);
       setDraft(loadedDraft);
+      latestRevisionRef.current = loadedDraft.revision;
       const initCtx = loadedDraft.overrides?.initialContext;
       if (initCtx && appliedInitialCtxRef.current !== draftId) {
         appliedInitialCtxRef.current = draftId;
@@ -245,17 +263,134 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     try {
       const updated = await put<DraftView>(`/api/career/drafts/${draftId}`, {
         ...patchBody,
-        expectedRevision: draft.revision,
+        expectedRevision: latestRevisionRef.current || draft.revision,
       });
       setDraft(updated);
+      latestRevisionRef.current = updated.revision;
       const updatedResume = await request<Resume>(`/api/resume/${updated.resumeId}`).catch(() => null);
       if (updatedResume) setResume(updatedResume);
       setEditing(null);
-      if (done) setNotice(done);
+      if (done) {
+        setNotice(done);
+        toast.success(done);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const toggleFactOptimistic = (fact: Fact, currentlyChecked: boolean) => {
+    if (!draft) return;
+    setError('');
+    setDraft((prev) => {
+      if (!prev) return prev;
+      if (currentlyChecked) {
+        return {
+          ...prev,
+          picks: prev.picks.filter((p) => p.factId !== fact.id),
+        };
+      }
+      if (prev.picks.some((p) => p.factId === fact.id)) return prev;
+      const nextPick: Pick = {
+        factId: fact.id,
+        text: fact.text,
+        original: fact.text,
+        requirementIds: [],
+        reason: '手动勾选',
+        pinned: true,
+      };
+      return {
+        ...prev,
+        picks: [...prev.picks, nextPick],
+      };
+    });
+    setPendingFactIds((prev) => ({ ...prev, [fact.id]: true }));
+
+    reviseQueueRef.current = reviseQueueRef.current
+      .then(async () => {
+        const patchBody: Overrides = currentlyChecked
+          ? { removed: [fact.id] }
+          : { unremoved: [fact.id], pinned: [fact.id] };
+        const updated = await put<DraftView>(`/api/career/drafts/${draftId}`, {
+          ...patchBody,
+          expectedRevision: latestRevisionRef.current || draft.revision,
+        });
+        setDraft(updated);
+        latestRevisionRef.current = updated.revision;
+        const updatedResume = await request<Resume>(`/api/resume/${updated.resumeId}`).catch(() => null);
+        if (updatedResume) setResume(updatedResume);
+      })
+      .catch(async (err) => {
+        const msg = err instanceof Error ? err.message : '切换选材失败，已回滚';
+        setError(msg);
+        toast.error(msg);
+        await load();
+      })
+      .finally(() => {
+        setPendingFactIds((prev) => {
+          const next = { ...prev };
+          delete next[fact.id];
+          return next;
+        });
+      });
+  };
+
+  const syncWithLatestMaster = async () => {
+    if (!draft) return;
+    setSyncingMaster(true);
+    setError('');
+    try {
+      const updated = await put<DraftView>(`/api/career/drafts/${draftId}`, {
+        syncLatestMaster: true,
+        expectedRevision: latestRevisionRef.current || draft.revision,
+      });
+      setDraft(updated);
+      latestRevisionRef.current = updated.revision;
+      const updatedResume = await request<Resume>(`/api/resume/${updated.resumeId}`).catch(() => null);
+      if (updatedResume) setResume(updatedResume);
+      const msg = `已同步最新母稿（v${updated.masterRevision}）确认经历，原有定制改写保持不变`;
+      setNotice(msg);
+      toast.success(msg);
+      emitSummaryRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '同步最新母稿失败';
+      setError(msg);
+      toast.error(msg);
+    } finally {
+      setSyncingMaster(false);
+    }
+  };
+
+  const createNewDraftVersion = async () => {
+    if (!draft) return;
+    if (onRegenerate) {
+      onRegenerate();
+      return;
+    }
+    setCreatingVersion(true);
+    setError('');
+    try {
+      const useAi = hasModel();
+      const created = await post<{ draft: { id: string } }>(
+        `/api/career/jobs/${draft.jobId}/drafts`,
+        {
+          pages: draft.pageCount === 1 || draft.pageCount === 2 ? draft.pageCount : 0,
+          allowModel: useAi,
+          allowProvisional: draft.provisional,
+        },
+        useAi ? modelHeaders() : undefined,
+      );
+      toast.success('已生成新版本草稿');
+      emitSummaryRefresh();
+      router.push(`/career/jobs/${created.draft.id}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '创建新草稿版本失败';
+      setError(msg);
+      toast.error(msg);
+    } finally {
+      setCreatingVersion(false);
     }
   };
 
@@ -266,12 +401,14 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     try {
       const updated = await put<DraftView>(`/api/career/drafts/${draftId}`, {
         template,
-        expectedRevision: draft.revision,
+        expectedRevision: latestRevisionRef.current || draft.revision,
       });
       setDraft(updated);
+      latestRevisionRef.current = updated.revision;
       const updatedResume = await request<Resume>(`/api/resume/${updated.resumeId}`).catch(() => null);
       if (updatedResume) setResume(updatedResume);
       setNotice(`已切换模板为「${templateLabel(template)}」`);
+      toast.success(`已切换模板为「${templateLabel(template)}」`);
     } catch (err) {
       setError(err instanceof Error ? err.message : '切换模板失败');
     } finally {
@@ -304,7 +441,10 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         throw new Error(body?.error || '定稿失败');
       }
       setProvisionalModalOpen(false);
-      setNotice(`已定稿为第 ${body.version} 版，PDF 共 ${body.pageCount} 页。`);
+      const okMsg = `已定稿为第 ${body.version} 版，PDF 共 ${body.pageCount} 页。`;
+      setNotice(okMsg);
+      toast.success(okMsg);
+      emitSummaryRefresh();
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : '定稿失败');
@@ -337,8 +477,14 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         },
         modelHeaders(),
       );
-      if (res.draft) setDraft(res.draft);
-      setNotice(res.note || '已生成改写提案，请逐条审阅');
+      if (res.draft) {
+        setDraft(res.draft);
+        latestRevisionRef.current = res.draft.revision;
+        setMidTab('proposals');
+      }
+      const noteMsg = res.note || '已生成改写提案，请逐条审阅';
+      setNotice(noteMsg);
+      toast.success(noteMsg);
     } catch (err) {
       setError(err instanceof Error ? err.message : '生成改写提案失败');
     } finally {
@@ -428,9 +574,14 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         modelHeaders(),
       );
       setInvestigateResult(res.outcome);
-      if (res.draft) setDraft(res.draft);
+      if (res.draft) {
+        setDraft(res.draft);
+        latestRevisionRef.current = res.draft.revision;
+      }
       if (res.outcome.status === 'proposal') {
+        setMidTab('proposals');
         setNotice(res.outcome.note);
+        toast.success(res.outcome.note);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : '按岗查证失败');
@@ -463,13 +614,18 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         modelHeaders(),
       );
       setInvestigateResult(res.outcome);
-      if (res.draft) setDraft(res.draft);
+      if (res.draft) {
+        setDraft(res.draft);
+        latestRevisionRef.current = res.draft.revision;
+        setMidTab('proposals');
+      }
       setClarifyAnswer('');
-      setNotice(
-        res.nextMasterRevision
-          ? `已存入母简历第 ${res.nextMasterRevision} 版并生成主张级提案`
-          : res.outcome.note,
-      );
+      const msg = res.nextMasterRevision
+        ? `已存入母简历第 ${res.nextMasterRevision} 版并生成主张级提案`
+        : res.outcome.note;
+      setNotice(msg);
+      toast.success(msg);
+      if (res.nextMasterRevision) emitSummaryRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : '提交追问回答失败');
     } finally {
@@ -492,9 +648,12 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         expectedRevision: draft.revision,
       });
       setDraft(updated);
+      latestRevisionRef.current = updated.revision;
       const updatedResume = await request<Resume>(`/api/resume/${updated.resumeId}`).catch(() => null);
       if (updatedResume) setResume(updatedResume);
-      setNotice(params.action === 'reject' ? '已拒绝该改写建议，原文保持不变' : '已采纳并同步更新预览');
+      const msg = params.action === 'reject' ? '已拒绝该改写建议，原文保持不变' : '已采纳并同步更新预览';
+      setNotice(msg);
+      toast.success(msg);
     } catch (err) {
       setError(err instanceof Error ? err.message : '处理提案失败');
     } finally {
@@ -529,15 +688,25 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   const factSections = useMemo(() => {
     if (!draft) return [];
     const q = search.trim().toLowerCase();
-    const bullets = draft.facts.filter(
-      (f) => f.kind === 'bullet' && f.section !== '求职意向' && (!q || f.text.toLowerCase().includes(q) || f.group.toLowerCase().includes(q)),
-    );
-    const bySection = new Map<string, Fact[]>();
+    const bullets = draft.facts.filter((f) => {
+      if (f.kind !== 'bullet' || f.section === '求职意向') return false;
+      if (q && !f.text.toLowerCase().includes(q) && !f.group.toLowerCase().includes(q)) return false;
+      const picked = pickedMap.has(f.id);
+      if (leftFilter === 'picked' && !picked) return false;
+      if (leftFilter === 'unpicked' && picked) return false;
+      return true;
+    });
+    const bySection = new Map<string, Map<string, Fact[]>>();
     for (const f of bullets) {
-      bySection.set(f.section, [...(bySection.get(f.section) ?? []), f]);
+      const grpMap = bySection.get(f.section) ?? new Map<string, Fact[]>();
+      const grpName = f.group || '常规条目';
+      grpMap.set(grpName, [...(grpMap.get(grpName) ?? []), f]);
+      bySection.set(f.section, grpMap);
     }
-    return [...bySection.entries()];
-  }, [draft, search]);
+    return [...bySection.entries()].map(
+      ([sectionName, grpMap]) => [sectionName, [...grpMap.entries()]] as const,
+    );
+  }, [draft, search, leftFilter, pickedMap]);
 
   if (error && !draft) return <Notice tone="error">{error}</Notice>;
   if (!draft) return <p className="py-6 text-sm text-zinc-500">正在读取工作台…</p>;
@@ -548,6 +717,13 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   const shownProposals = showAllProposals ? proposals : pendingProposals;
   const orderIndex = { direct: 0, transferable: 1, gap: 2 };
   const sortedEvidence = [...draft.evidence].sort((a, b) => orderIndex[a.type] - orderIndex[b.type]);
+  const hardReqs = draft.requirements.filter((r) => r.kind === '硬性要求');
+  const hardDirectCount = hardReqs.filter((r) =>
+    draft.evidence.some((e) => e.requirementId === r.id && e.type === 'direct'),
+  ).length;
+  const masterOutdated =
+    typeof draft.latestMasterRevision === 'number' &&
+    draft.latestMasterRevision > draft.masterRevision;
   const rightPct = Math.max(24, 100 - leftPct - midPct);
 
   return (
@@ -583,11 +759,24 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
               ))}
             </select>
           )}
-          {onRegenerate && (
-            <Button variant="outline" size="sm" onClick={onRegenerate}>
-              重新生成
-            </Button>
-          )}
+          <Button
+            variant={showContextDrawer ? 'secondary' : 'outline'}
+            size="sm"
+            onClick={() => setShowContextDrawer((v) => !v)}
+          >
+            本次用料 ({contextFactIds.length + materialIds.length})
+          </Button>
+          <Button variant="outline" size="sm" asChild>
+            <Link href={`/career/new?jobId=${draft.jobId}`}>编辑岗位 JD</Link>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy || creatingVersion}
+            onClick={() => void createNewDraftVersion()}
+          >
+            {creatingVersion ? '生成中…' : onRegenerate ? '重新生成' : '新建草稿版本'}
+          </Button>
           <Button variant="outline" size="sm" onClick={() => void generateProposals('batch')} disabled={busy}>
             <Sparkles className="mr-1.5 h-3.5 w-3.5" />
             批量生成改写提案
@@ -601,19 +790,38 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         </div>
       </div>
 
-      <ContextPickerDrawer
-        compact
-        availableFacts={draft.facts
-          .filter((f) => f.kind === 'bullet' && (f.confirmed || f.provisional) && !f.archived)
-          .map((f) => ({ id: f.id, section: f.section, group: f.group, text: f.text }))}
-        selectedFactIds={contextFactIds}
-        onChangeFactIds={setContextFactIds}
-        selectedMaterialIds={materialIds}
-        onChangeMaterialIds={setMaterialIds}
-        includeGlobalSkeleton={includeGlobalSkeleton}
-        onChangeIncludeGlobalSkeleton={setIncludeGlobalSkeleton}
-        onPreviewPrompt={previewDraftPrompt}
-      />
+      {masterOutdated && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+          <span>
+            母简历已有更新（本草稿基于母稿 v{draft.masterRevision}，最新母稿为 v{draft.latestMasterRevision}）。可保留当前定制改写，仅补充新增确认经历。
+          </span>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={syncingMaster || busy}
+            onClick={() => void syncWithLatestMaster()}
+            className="border-amber-300 bg-background text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:text-amber-200"
+          >
+            {syncingMaster ? '同步中…' : '一键增量同步最新母稿'}
+          </Button>
+        </div>
+      )}
+
+      {showContextDrawer && (
+        <ContextPickerDrawer
+          compact
+          availableFacts={draft.facts
+            .filter((f) => f.kind === 'bullet' && (f.confirmed || f.provisional) && !f.archived)
+            .map((f) => ({ id: f.id, section: f.section, group: f.group, text: f.text }))}
+          selectedFactIds={contextFactIds}
+          onChangeFactIds={setContextFactIds}
+          selectedMaterialIds={materialIds}
+          onChangeMaterialIds={setMaterialIds}
+          includeGlobalSkeleton={includeGlobalSkeleton}
+          onChangeIncludeGlobalSkeleton={setIncludeGlobalSkeleton}
+          onPreviewPrompt={previewDraftPrompt}
+        />
+      )}
 
       {draft.provisional && (
         <Notice tone="info">
@@ -702,11 +910,34 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                 className="h-8 pl-8 text-xs"
               />
             </div>
+            <div className="mt-2 flex gap-1">
+              {(
+                [
+                  ['all', '全部'],
+                  ['picked', '已选'],
+                  ['unpicked', '未选'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setLeftFilter(key)}
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                    leftFilter === key
+                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
+                      : 'bg-zinc-100 text-zinc-600 hover:text-zinc-900 dark:bg-zinc-800 dark:text-zinc-400'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
-            {factSections.map(([sectionName, sectionFacts]) => {
-              const selectedCount = sectionFacts.filter((f) => pickedMap.has(f.id)).length;
+            {factSections.map(([sectionName, sectionGroups]) => {
+              const allSectionFacts = sectionGroups.flatMap(([, list]) => list);
+              const selectedCount = allSectionFacts.filter((f) => pickedMap.has(f.id)).length;
               const collapsed = collapsedGroups[sectionName] === true;
               const badgeTone = SECTION_BADGE_TONE[sectionName] ?? 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300';
               return (
@@ -721,43 +952,49 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                       <span className={`rounded px-1.5 py-0.5 text-[11px] ${badgeTone}`}>{sectionName}</span>
                     </div>
                     <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] tabular-nums text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                      {selectedCount}/{sectionFacts.length}
+                      {selectedCount}/{allSectionFacts.length}
                     </span>
                   </button>
                   {!collapsed && (
-                    <div className="divide-y divide-zinc-100 border-t border-zinc-100 dark:divide-zinc-800/80 dark:border-zinc-800">
-                      {sectionFacts.map((fact) => {
-                        const pick = pickedMap.get(fact.id);
-                        const checked = Boolean(pick);
-                        const displayText = pick?.text ?? fact.text;
-                        const isEdited = Boolean(pick && pick.text !== pick.original);
-                        return (
-                          <div key={fact.id} className="space-y-1 p-2 text-xs hover:bg-zinc-50/70 dark:hover:bg-zinc-900/50">
-                            <div className="flex items-start gap-2">
-                              <input
-                                type="checkbox"
-                                className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-600"
-                                checked={checked}
-                                disabled={busy}
-                                onChange={() => {
-                                  if (checked) void revise({ removed: [fact.id] }, '已从本稿移出');
-                                  else void revise({ unremoved: [fact.id], pinned: [fact.id] }, '已选入本稿');
-                                }}
-                              />
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-1 text-[11px] text-zinc-400">
-                                  <span className="truncate">{fact.group}</span>
-                                  {(!fact.confirmed || fact.provisional) && (
-                                    <span className="rounded bg-red-100 px-1 text-[10px] text-red-700 dark:bg-red-950 dark:text-red-300">
-                                      待核准
-                                    </span>
-                                  )}
-                                  {isEdited && (
-                                    <span className="rounded bg-sky-100 px-1 text-[10px] text-sky-700 dark:bg-sky-950 dark:text-sky-300">
-                                      已改写
-                                    </span>
-                                  )}
-                                </div>
+                    <div className="space-y-2 border-t border-zinc-100 p-2 dark:border-zinc-800">
+                      {sectionGroups.map(([groupName, sectionFacts]) => (
+                        <div key={groupName} className="rounded-md border border-zinc-100 bg-zinc-50/40 dark:border-zinc-800/80 dark:bg-zinc-900/30">
+                          <div className="border-b border-zinc-100 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:border-zinc-800 dark:text-zinc-300">
+                            {groupName}
+                          </div>
+                          <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                            {sectionFacts.map((fact) => {
+                              const pick = pickedMap.get(fact.id);
+                              const checked = Boolean(pick);
+                              const displayText = pick?.text ?? fact.text;
+                              const isEdited = Boolean(pick && pick.text !== pick.original);
+                              const isSavingToggle = Boolean(pendingFactIds[fact.id]);
+                              return (
+                                <div key={fact.id} className="space-y-1 p-2 text-xs hover:bg-zinc-50/70 dark:hover:bg-zinc-900/50">
+                                  <div className="flex items-start gap-2">
+                                    <input
+                                      type="checkbox"
+                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-600"
+                                      checked={checked}
+                                      disabled={busy}
+                                      onChange={() => toggleFactOptimistic(fact, checked)}
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex flex-wrap items-center gap-1 text-[11px] text-zinc-400">
+                                        {isSavingToggle && (
+                                          <span className="text-[10px] text-sky-600">同步中…</span>
+                                        )}
+                                        {(!fact.confirmed || fact.provisional) && (
+                                          <span className="rounded bg-red-100 px-1 text-[10px] text-red-700 dark:bg-red-950 dark:text-red-300">
+                                            待核准
+                                          </span>
+                                        )}
+                                        {isEdited && (
+                                          <span className="rounded bg-sky-100 px-1 text-[10px] text-sky-700 dark:bg-sky-950 dark:text-sky-300">
+                                            已改写
+                                          </span>
+                                        )}
+                                      </div>
                                 {editing === fact.id ? (
                                   <div className="mt-1 space-y-1.5">
                                     <Textarea rows={3} value={editText} onChange={(e) => setEditText(e.target.value)} className="text-xs" />
@@ -870,6 +1107,9 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                           </div>
                         );
                       })}
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -890,22 +1130,40 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         {/* MIDDLE COLUMN: JD 要求选材 + AI 改写提案 */}
         <section
           style={{ flexBasis: `${midPct}%` }}
-          className="flex min-w-0 flex-col gap-3 lg:max-h-[78vh]"
+          className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950 lg:max-h-[78vh]"
         >
-          {/* JD 逐条选材卡片 */}
-          <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
-            <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-2.5 dark:border-zinc-800">
-              <div>
-                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">按岗位要求对照选材</h3>
-                <p className="text-[11px] text-zinc-500">
-                  {draft.snapshot?.backgroundStatus === 'official'
-                    ? '已结合公司官网背景对匹配度加权（蓝色标记表示受背景影响）'
-                    : '按岗位原文逐条对照候选经历与缺口'}
-                </p>
-              </div>
-              <span className="text-xs text-zinc-500">{sortedEvidence.length} 项</span>
+          <Tabs
+            value={midTab}
+            onValueChange={(v) => setMidTab(v as 'requirements' | 'proposals')}
+            className="flex h-full flex-col overflow-hidden gap-0"
+          >
+            <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-2 dark:border-zinc-800">
+              <TabsList className="h-8">
+                <TabsTrigger value="requirements" className="text-xs">
+                  JD 对照与补经历 ({sortedEvidence.length})
+                </TabsTrigger>
+                <TabsTrigger value="proposals" className="text-xs">
+                  AI 改写提案 ({pendingProposals.length})
+                </TabsTrigger>
+              </TabsList>
+              {midTab === 'proposals' && proposals.length > pendingProposals.length && (
+                <button
+                  type="button"
+                  className="text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                  onClick={() => setShowAllProposals((v) => !v)}
+                >
+                  {showAllProposals ? '只看未审' : `查看全部 (${proposals.length})`}
+                </button>
+              )}
             </div>
-            <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
+
+            <TabsContent value="requirements" className="m-0 flex-1 overflow-y-auto p-2.5">
+              <p className="mb-2 text-[11px] text-zinc-500">
+                {draft.snapshot?.backgroundStatus === 'official'
+                  ? '已结合公司官网背景对匹配度加权（蓝色标记表示受背景影响）'
+                  : '按岗位原文逐条对照候选经历与缺口'}
+              </p>
+              <div className="space-y-2">
               {sortedEvidence.map((item) => {
                 const req = draft.requirements.find((r) => r.id === item.requirementId);
                 if (!req) return null;
@@ -1177,33 +1435,12 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                   </div>
                 );
               })}
-            </div>
-          </div>
-
-          {/* AI 改写提案区 */}
-          <div className="flex max-h-[44%] flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
-            <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-2 dark:border-zinc-800">
-              <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">AI 改写提案</h3>
-                {pendingProposals.length > 0 && (
-                  <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800 dark:bg-sky-950 dark:text-sky-300">
-                    {pendingProposals.length} 条待审
-                  </span>
-                )}
               </div>
-              {proposals.length > pendingProposals.length && (
-                <button
-                  type="button"
-                  className="text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
-                  onClick={() => setShowAllProposals((v) => !v)}
-                >
-                  {showAllProposals ? '只看未审' : `查看全部 (${proposals.length})`}
-                </button>
-              )}
-            </div>
-            <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
+            </TabsContent>
+
+            <TabsContent value="proposals" className="m-0 flex-1 space-y-2 overflow-y-auto p-2.5">
               {shownProposals.length === 0 ? (
-                <p className="py-4 text-center text-xs text-zinc-400">
+                <p className="py-8 text-center text-xs text-zinc-400">
                   暂无待审改写提案。可在上方点「批量生成改写提案」，或在左侧任意句子旁点「AI改写」生成。
                 </p>
               ) : (
@@ -1217,8 +1454,8 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                   />
                 ))
               )}
-            </div>
-          </div>
+            </TabsContent>
+          </Tabs>
         </section>
 
         {/* Splitter 2 */}
@@ -1236,7 +1473,23 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950 lg:max-h-[78vh]"
         >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-3 py-2.5 dark:border-zinc-800">
-            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">实时简历预览</h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">实时简历预览</h3>
+              {hardReqs.length > 0 && (
+                <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                  硬性覆盖 {hardDirectCount}/{hardReqs.length}
+                </span>
+              )}
+              <span
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                  (draft.pageCount ?? 0) > 2
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                    : 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
+                }`}
+              >
+                预计 {draft.pageCount || '?'} 页{(draft.pageCount ?? 0) > 2 ? '（篇幅偏长）' : ''}
+              </span>
+            </div>
             <select
               aria-label="选择简历模板"
               disabled={busy}
@@ -1382,6 +1635,23 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                       PDF
                     </Button>
                     <FileCheckPanel finalId={item.id} resumeId={draft.resumeId} />
+                    {typeof window !== 'undefined' && window.jade?.revealExport && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={() => void window.jade?.revealExport?.(item.pdfFileName)}
+                      >
+                        定位文件
+                      </Button>
+                    )}
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      className="border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-200"
+                      onClick={() => setApplyDefaultFinalId(item.id)}
+                    >
+                      记入投递台账
+                    </Button>
                     <InterviewStarter finalId={item.id} />
                   </div>
                 ))}
@@ -1408,6 +1678,18 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         materialId={inspectMaterialId}
         onClose={() => setInspectMaterialId(null)}
       />
+
+      {applyDefaultFinalId && (
+        <QuickApplyModal
+          open={Boolean(applyDefaultFinalId)}
+          onClose={() => setApplyDefaultFinalId(null)}
+          jobId={draft.jobId}
+          company={draft.company}
+          title={draft.jobTitle}
+          finals={finals.map((f) => ({ id: f.id, version: f.version }))}
+          defaultFinalId={applyDefaultFinalId}
+        />
+      )}
     </div>
   );
 }

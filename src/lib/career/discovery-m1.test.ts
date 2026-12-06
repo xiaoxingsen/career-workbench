@@ -30,6 +30,7 @@ import {
   parseStructuredJobsJson,
   promoteDiscoveredJobToJob,
   saveDiscoverySettings,
+  updateDiscoveredJob,
 } from './discovery';
 import { generateJobGreeting } from './greeting';
 import { listSkillGrowth } from './growth';
@@ -165,10 +166,23 @@ describe('M1 Pluggable Discovery Importers & Filters', () => {
     expect(pasted[1]?.platform).toBe('liepin');
 
     const jsonJobs = parseStructuredJobsJson({
-      jobs: [{ companyName: '星辰科技', jobName: 'Agent PM', jobUrl: 'https://www.liepin.com/job/1.shtml', description: '熟悉 Dify' }],
+      jobs: [
+        {
+          companyName: '星辰科技',
+          jobName: 'Agent PM',
+          jobUrl: 'https://www.liepin.com/job/1.shtml',
+          description: '熟悉 Dify',
+          sourceMeta: { importedFrom: 'electron-live-vue', securityId: 'sec_123', lid: 'lid_456' },
+        },
+      ],
     });
     expect(jsonJobs).toHaveLength(1);
     expect(jsonJobs[0]?.platform).toBe('liepin');
+    expect(jsonJobs[0]?.sourceMeta).toMatchObject({
+      importedFrom: 'electron-live-vue',
+      securityId: 'sec_123',
+      lid: 'lid_456',
+    });
 
     const csvJobs = parseCsvJobs('公司,岗位,薪资,链接,岗位描述\n云帆科技,产品经理,20-30K,https://www.zhipin.com/job_detail/2.html,熟悉客服与SQL');
     expect(csvJobs).toHaveLength(1);
@@ -344,6 +358,37 @@ describe('M1 End-to-End Discovery -> Skill Growth -> Greeting -> Promote -> Appl
     const afterBlacklist = await listDiscoveredJobs(TEST_USER_ID);
     const updatedLiepin = afterBlacklist.items.find((i) => i.id === liepinJob.id)!;
     expect(updatedLiepin.filterReasons.some((r) => r.includes('公司黑名单'))).toBe(true);
+
+    // Inline metadata editing backfills salary/city/experience/education & recalculates filters
+    const patchedMeta = await updateDiscoveredJob(TEST_USER_ID, liepinJob.id, {
+      salary: '35-50K·15薪',
+      city: '上海·徐汇区',
+      experience: '5-10年',
+      education: '硕士',
+    });
+    expect(patchedMeta.salary).toBe('35-50K·15薪');
+    expect(patchedMeta.city).toBe('上海·徐汇区');
+    expect(patchedMeta.experience).toBe('5-10年');
+    expect(patchedMeta.education).toBe('硕士');
+
+    // Marking ignored is preserved across subsequent re-collections/imports
+    await updateDiscoveredJob(TEST_USER_ID, liepinJob.id, { status: 'ignored' });
+    await importDiscoveredJobs(TEST_USER_ID, {
+      format: 'json',
+      platform: 'liepin',
+      json: [
+        {
+          company: '猎聘大厂示例',
+          title: 'AI 应用产品经理',
+          salary: '35-50K·15薪',
+          url: 'https://www.liepin.com/job/lp200.shtml',
+          jd: '任职要求\n1. 精通 Kubernetes 与企业级知识库搭建。',
+        },
+      ],
+    });
+    const afterReimport = await listDiscoveredJobs(TEST_USER_ID);
+    const reimportedLiepin = afterReimport.items.find((i) => i.id === liepinJob.id)!;
+    expect(reimportedLiepin.status).toBe('ignored');
   });
 
   it('renders a valid PDF into PNG and JPEG image resume buffers via mupdf', async () => {

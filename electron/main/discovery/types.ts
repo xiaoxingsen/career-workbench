@@ -55,6 +55,7 @@ export interface PlatformSessionInfo {
   loggedIn: boolean;
   windowOpen: boolean;
   currentUrl?: string;
+  loadError?: string;
 }
 
 export interface DiscoveryProgressEvent {

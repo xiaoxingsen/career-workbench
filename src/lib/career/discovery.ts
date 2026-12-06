@@ -938,7 +938,17 @@ export function parseStructuredJobsJson(payload: unknown, defaultPlatform = 'bos
       publishTime: pickField(rec, ['publishTime', 'publish_time', 'publishedAt']),
       url,
       jd,
-      sourceMeta: { importedFrom: 'json' },
+      sourceMeta: {
+        ...(rec.sourceMeta && typeof rec.sourceMeta === 'object'
+          ? (rec.sourceMeta as Record<string, unknown>)
+          : {}),
+        importedFrom:
+          rec.sourceMeta &&
+          typeof rec.sourceMeta === 'object' &&
+          typeof (rec.sourceMeta as Record<string, unknown>).importedFrom === 'string'
+            ? (rec.sourceMeta as Record<string, unknown>).importedFrom
+            : 'json',
+      },
     });
   }
   return out;
@@ -1243,7 +1253,7 @@ async function reevaluateDiscoveredJobs(
     .from(careerDiscoveredJobs)
     .where(eq(careerDiscoveredJobs.userId, userId));
   const now = new Date();
-  db.transaction((tx: any) => {
+  db.transaction((tx: { update: typeof db.update }) => {
     for (const row of rows as Array<Record<string, unknown>>) {
       const reasons = evaluateDiscoveryFilters(
         {
@@ -1296,7 +1306,7 @@ export async function listDiscoveredJobs(
   },
 ): Promise<DiscoveryListResponse> {
   await dbReady;
-  const [rows, settings, drafts, finals, latestMasterRows, lenses] = await Promise.all([
+  const [rows, settings, drafts, finals, latestMasterRows, lenses, apps] = await Promise.all([
     db
       .select()
       .from(careerDiscoveredJobs)
@@ -1320,6 +1330,11 @@ export async function listDiscoveredJobs(
       .orderBy(desc(careerMasterRevisions.revision))
       .limit(1),
     listMatchLenses(userId),
+    db
+      .select({ id: careerApplications.id, jobId: careerApplications.jobId, status: careerApplications.status })
+      .from(careerApplications)
+      .where(eq(careerApplications.userId, userId))
+      .orderBy(desc(careerApplications.updatedAt)),
   ]);
 
   const activeLens =
@@ -1343,6 +1358,12 @@ export async function listDiscoveredJobs(
   for (const f of finals as Array<{ id: string; jobId: string; version: number }>) {
     if (!latestFinalByJob.has(f.jobId)) {
       latestFinalByJob.set(f.jobId, { id: f.id, version: Number(f.version ?? 1) });
+    }
+  }
+  const latestAppByJob = new Map<string, { id: string; status: string }>();
+  for (const a of apps as Array<{ id: string; jobId: string; status: string }>) {
+    if (!latestAppByJob.has(a.jobId)) {
+      latestAppByJob.set(a.jobId, { id: a.id, status: String(a.status ?? '') });
     }
   }
 
@@ -1411,6 +1432,8 @@ export async function listDiscoveredJobs(
       status,
       filterReasons,
       linkedJobId,
+      applicationId: linkedJobId ? (latestAppByJob.get(linkedJobId)?.id ?? null) : null,
+      applicationStatus: linkedJobId ? (latestAppByJob.get(linkedJobId)?.status ?? null) : null,
       latestDraftId: linkedJobId ? (latestDraftByJob.get(linkedJobId)?.id ?? null) : null,
       latestDraftVersion: linkedJobId ? (latestDraftByJob.get(linkedJobId)?.version ?? null) : null,
       latestFinalId: linkedJobId ? (latestFinalByJob.get(linkedJobId)?.id ?? null) : null,
@@ -1588,7 +1611,7 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
   let filteredCount = 0;
   const touchedIds: string[] = [];
 
-  db.transaction((tx: any) => {
+  db.transaction((tx: { update: typeof db.update; insert: typeof db.insert }) => {
     for (const raw of rawJobs) {
       const company = (raw.company || '').trim() || '未标注公司';
       const cleanedTitle = cleanCollectedTitle(raw.title || '', raw.salary);
@@ -1601,11 +1624,19 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
 
       const key = `${platform}::${externalId}`;
       const prev = existingByKey.get(key);
+      const effectiveCompany =
+        company === '未标注公司' && prev && String(prev.company ?? '').trim() && String(prev.company) !== '未标注公司'
+          ? String(prev.company).trim()
+          : company;
+      const effectiveTitle =
+        title === '未命名岗位' && prev && String(prev.title ?? '').trim() && String(prev.title) !== '未命名岗位'
+          ? String(prev.title).trim()
+          : title;
       const prevJd = prev ? String(prev.jd ?? '') : '';
       const prevReqs =
         prev && Array.isArray(prev.requirements) ? (prev.requirements as Requirement[]) : [];
-      const effectiveJd = jd || prevJd;
-      const effectiveRequirements = requirements.length > 0 ? requirements : prevReqs;
+      const effectiveJd = jd.length >= prevJd.length ? (jd || prevJd) : prevJd;
+      const effectiveRequirements = effectiveJd === jd && requirements.length > 0 ? requirements : prevReqs.length > 0 ? prevReqs : requirements;
       const prevCleanSalary = prev ? cleanCollectedSalary(String(prev.salary ?? '')) : '';
       const effectiveSalary = cleanSalary || prevCleanSalary;
 
@@ -1614,8 +1645,8 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
       });
       const filterReasons = evaluateDiscoveryFilters(
         {
-          company,
-          title,
+          company: effectiveCompany,
+          title: effectiveTitle,
           salary: effectiveSalary,
           hrActive: raw.hrActive || (prev ? String(prev.hrActive ?? '') : ''),
           headhunter: Boolean(raw.headhunter ?? prev?.headhunter),
@@ -1629,13 +1660,23 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
       if (prev) {
         const id = String(prev.id);
         const preservedStatus =
-          prev.status === 'applied' || prev.status === 'shortlisted' || prev.status === 'imported' || prev.status === 'greeted'
+          prev.status === 'applied' ||
+          prev.status === 'shortlisted' ||
+          prev.status === 'imported' ||
+          prev.status === 'greeted' ||
+          prev.status === 'ignored'
             ? (prev.status as DiscoveryJobStatus)
             : raw.status ?? (prev.status as DiscoveryJobStatus) ?? 'new';
+        const mergedSourceMeta: Record<string, unknown> = {
+          ...(prev.sourceMeta && typeof prev.sourceMeta === 'object'
+            ? (prev.sourceMeta as Record<string, unknown>)
+            : {}),
+          ...(raw.sourceMeta && typeof raw.sourceMeta === 'object' ? raw.sourceMeta : {}),
+        };
         tx.update(careerDiscoveredJobs)
           .set({
-            company,
-            title,
+            company: effectiveCompany,
+            title: effectiveTitle,
             salary: effectiveSalary,
             city: raw.city || String(prev.city ?? ''),
             experience: raw.experience || String(prev.experience ?? ''),
@@ -1655,7 +1696,7 @@ export async function importDiscoveredJobs(userId: string, input: ImportDiscover
             scoredMasterRevision: masterRevision,
             status: preservedStatus,
             filterReasons,
-            sourceMeta: raw.sourceMeta ?? prev.sourceMeta ?? {},
+            sourceMeta: mergedSourceMeta,
             updatedAt: now,
           })
           .where(eq(careerDiscoveredJobs.id, id))
@@ -1723,6 +1764,12 @@ export async function updateDiscoveredJob(
     greetingDraft: string;
     jd: string;
     url: string;
+    salary: string;
+    city: string;
+    experience: string;
+    education: string;
+    company: string;
+    title: string;
     requirements: Requirement[];
   }>,
 ): Promise<DiscoveredJobView> {
@@ -1780,6 +1827,37 @@ export async function updateDiscoveredJob(
     };
   }
 
+  const nextSalary =
+    patch.salary !== undefined ? cleanCollectedSalary(patch.salary) : String(existing.salary ?? '');
+  const nextCompany =
+    patch.company !== undefined ? patch.company.trim() || String(existing.company ?? '未标注公司') : String(existing.company ?? '未标注公司');
+  const nextTitle =
+    patch.title !== undefined
+      ? cleanCollectedTitle(patch.title, nextSalary) || String(existing.title ?? '未命名岗位')
+      : String(existing.title ?? '未命名岗位');
+
+  const needFilterReeval =
+    patch.company !== undefined ||
+    patch.title !== undefined ||
+    patch.salary !== undefined ||
+    patch.jd !== undefined;
+  let filterPatch: Record<string, unknown> = {};
+  if (needFilterReeval) {
+    const settings = await getDiscoverySettings(userId);
+    const reasons = evaluateDiscoveryFilters(
+      {
+        company: nextCompany,
+        title: nextTitle,
+        salary: nextSalary,
+        hrActive: String(existing.hrActive ?? ''),
+        headhunter: Boolean(existing.headhunter),
+        jd: nextJd,
+      },
+      settings,
+    );
+    filterPatch = { filterReasons: reasons };
+  }
+
   const now = new Date();
   await db
     .update(careerDiscoveredJobs)
@@ -1787,16 +1865,47 @@ export async function updateDiscoveredJob(
       ...(patch.status !== undefined ? { status: patch.status } : {}),
       ...(patch.greetingDraft !== undefined ? { greetingDraft: patch.greetingDraft } : {}),
       ...(patch.url !== undefined ? { url: canonicalizeJobUrl(patch.url) } : {}),
+      ...(patch.salary !== undefined ? { salary: nextSalary } : {}),
+      ...(patch.city !== undefined ? { city: patch.city.trim() } : {}),
+      ...(patch.experience !== undefined ? { experience: patch.experience.trim() } : {}),
+      ...(patch.education !== undefined ? { education: patch.education.trim() } : {}),
+      ...(patch.company !== undefined ? { company: nextCompany } : {}),
+      ...(patch.title !== undefined ? { title: nextTitle } : {}),
       ...scorePatch,
+      ...filterPatch,
       updatedAt: now,
     })
     .where(and(eq(careerDiscoveredJobs.id, id), eq(careerDiscoveredJobs.userId, userId)));
 
-  if (patch.requirements !== undefined && typeof existing.linkedJobId === 'string' && existing.linkedJobId) {
-    await db
-      .update(careerJobs)
-      .set({ requirements: nextRequirements, updatedAt: now })
-      .where(and(eq(careerJobs.id, existing.linkedJobId), eq(careerJobs.userId, userId)));
+  if (
+    (patch.jd !== undefined || patch.requirements !== undefined || patch.company !== undefined || patch.title !== undefined) &&
+    typeof existing.linkedJobId === 'string' &&
+    existing.linkedJobId
+  ) {
+    const [linkedJob] = await db
+      .select({ id: careerJobs.id, jd: careerJobs.jd, jdRevisions: careerJobs.jdRevisions })
+      .from(careerJobs)
+      .where(and(eq(careerJobs.id, existing.linkedJobId), eq(careerJobs.userId, userId)))
+      .limit(1);
+    if (linkedJob) {
+      const prevRevs = Array.isArray(linkedJob.jdRevisions)
+        ? [...(linkedJob.jdRevisions as Array<{ version: number; jd: string; savedAt: string }>)]
+        : [{ version: 1, jd: String(linkedJob.jd ?? ''), savedAt: now.toISOString() }];
+      const shouldAppendRev = patch.jd !== undefined && nextJd && nextJd !== String(linkedJob.jd ?? '');
+      const nextRevs = shouldAppendRev
+        ? [...prevRevs, { version: prevRevs.length + 1, jd: nextJd, savedAt: now.toISOString() }]
+        : prevRevs;
+      await db
+        .update(careerJobs)
+        .set({
+          ...(patch.company !== undefined ? { company: nextCompany } : {}),
+          ...(patch.title !== undefined ? { roleTitle: nextTitle } : {}),
+          ...(patch.jd !== undefined && nextJd ? { jd: nextJd, jdRevisions: nextRevs } : {}),
+          ...(patch.jd !== undefined || patch.requirements !== undefined ? { requirements: nextRequirements } : {}),
+          updatedAt: now,
+        })
+        .where(and(eq(careerJobs.id, existing.linkedJobId), eq(careerJobs.userId, userId)));
+    }
   }
 
   const listing = await listDiscoveredJobs(userId);
@@ -1840,7 +1949,7 @@ export async function rescoreDiscoveredJobs(
 
   const now = new Date();
   let updated = 0;
-  db.transaction((tx: any) => {
+  db.transaction((tx: { update: typeof db.update }) => {
     for (const row of jobRows as Array<Record<string, unknown>>) {
       const jd = String(row.jd ?? '');
       const existingReqs = Array.isArray(row.requirements) ? (row.requirements as Requirement[]) : [];
@@ -1892,12 +2001,12 @@ export async function batchUpdateDiscoveredJobsStatus(
   }
   const now = new Date();
   let updated = 0;
-  db.transaction((tx: any) => {
+  db.transaction((tx: { update: typeof db.update }) => {
     const res = tx
       .update(careerDiscoveredJobs)
       .set({ status, updatedAt: now })
       .where(and(eq(careerDiscoveredJobs.userId, userId), inArray(careerDiscoveredJobs.id, cleanIds)))
-      .run();
+      .run() as { changes?: number } | undefined;
     updated = Number(res?.changes ?? 0);
   });
   return { updated };

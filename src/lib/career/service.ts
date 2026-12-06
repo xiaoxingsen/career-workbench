@@ -215,7 +215,7 @@ export interface SaveMasterInput {
 }
 
 /** One save, one revision. A save built on a revision that is no longer the latest is refused, not merged. */
-async function triggerDiscoveryRescore(userId: string): Promise<void> {
+export async function triggerDiscoveryRescore(userId: string): Promise<void> {
   try {
     const { rescoreDiscoveredJobs } = await import('./discovery');
     await rescoreDiscoveredJobs(userId);
@@ -609,34 +609,44 @@ export async function updateJob(
     })
     .where(and(eq(careerJobs.id, jobId), eq(careerJobs.userId, userId)));
 
-  // Keep any linked discovered job in sync with edited requirements / JD, without touching finals
-  if (jdChanged || Array.isArray(input.requirements)) {
+  // Keep any linked discovered job in sync with edited company / title / link / requirements / JD, without touching finals
+  const infoChanged = company !== existing.company || title !== existing.title || link !== existing.link;
+  if (jdChanged || Array.isArray(input.requirements) || infoChanged) {
     try {
       const linked = await db
-        .select({ id: careerDiscoveredJobs.id })
+        .select({ id: careerDiscoveredJobs.id, url: careerDiscoveredJobs.url })
         .from(careerDiscoveredJobs)
         .where(and(eq(careerDiscoveredJobs.linkedJobId, jobId), eq(careerDiscoveredJobs.userId, userId)));
       if (linked.length > 0) {
-        const [{ scoreDiscoveredJob, readConfirmedYearsOverride }, master] = await Promise.all([
-          import('./discovery'),
-          getMaster(userId),
-        ]);
-        const yearsExperienceOverride = await readConfirmedYearsOverride(userId);
-        const masterFacts = (master?.facts as Fact[] | undefined) ?? [];
-        const masterRevision = master?.revision ?? 0;
-        const score = scoreDiscoveredJob(jd, requirements, masterFacts, { yearsExperienceOverride });
-        for (const row of linked as Array<{ id: string }>) {
+        let scorePatch: Record<string, unknown> = {};
+        if (jdChanged || Array.isArray(input.requirements)) {
+          const [{ scoreDiscoveredJob, readConfirmedYearsOverride }, master] = await Promise.all([
+            import('./discovery'),
+            getMaster(userId),
+          ]);
+          const yearsExperienceOverride = await readConfirmedYearsOverride(userId);
+          const masterFacts = (master?.facts as Fact[] | undefined) ?? [];
+          const masterRevision = master?.revision ?? 0;
+          const score = scoreDiscoveredJob(jd, requirements, masterFacts, { yearsExperienceOverride });
+          scorePatch = {
+            jd,
+            requirements,
+            matchScore: score.matchScore,
+            fitLevel: score.fitLevel,
+            missingSkills: score.missingSkills,
+            highlights: score.highlights,
+            matchBreakdown: score.matchBreakdown,
+            scoredMasterRevision: masterRevision,
+          };
+        }
+        for (const row of linked as Array<{ id: string; url: string }>) {
           await db
             .update(careerDiscoveredJobs)
             .set({
-              jd,
-              requirements,
-              matchScore: score.matchScore,
-              fitLevel: score.fitLevel,
-              missingSkills: score.missingSkills,
-              highlights: score.highlights,
-              matchBreakdown: score.matchBreakdown,
-              scoredMasterRevision: masterRevision,
+              company,
+              title,
+              ...(link ? { url: link } : {}),
+              ...scorePatch,
               updatedAt: stamp,
             })
             .where(eq(careerDiscoveredJobs.id, row.id));
@@ -1005,7 +1015,7 @@ export function collectUnconfirmedItems(draft: { facts: Fact[]; picks: Pick[] })
 export async function getDraft(
   userId: string,
   draftId: string,
-): Promise<(Draft & { provisional: boolean; editedInEditor: boolean; previewText: string; requirements: Requirement[]; unconfirmedItems: UnconfirmedDraftItem[] }) | null> {
+): Promise<(Draft & { latestMasterRevision: number; provisional: boolean; editedInEditor: boolean; previewText: string; requirements: Requirement[]; unconfirmedItems: UnconfirmedDraftItem[] }) | null> {
   await dbReady;
   const rows = await db
     .select({ draft: careerDrafts, job: careerJobs })
@@ -1016,12 +1026,16 @@ export async function getDraft(
   const row = rows[0];
   if (!row) return null;
   const draft = toDraft(row.draft, row.job.company, row.job.title);
-  const resume = await resumeRepository.findById(draft.resumeId);
+  const [resume, latestMaster] = await Promise.all([
+    resumeRepository.findById(draft.resumeId),
+    getMaster(userId),
+  ]);
   const fromPicks = plainText(buildSections(draft.facts, draft.picks, row.job.title, draft.overrides)).replace(/\s/g, '');
   const fromResume = resume ? plainText((resume.sections as ResumeSection[]).filter((section) => section.visible !== false)).replace(/\s/g, '') : '';
   const unconfirmedItems = collectUnconfirmedItems(draft);
   return {
     ...draft,
+    latestMasterRevision: latestMaster?.revision ?? draft.masterRevision,
     provisional: draft.provisional || unconfirmedItems.length > 0,
     requirements: (row.job.requirements as Requirement[]) ?? [],
     editedInEditor: fromPicks !== fromResume,
@@ -1095,6 +1109,65 @@ export async function reviseDraft(
     sections: buildSections(allFacts, fitted.picks, job.title, merged),
     overrides: merged,
     patch: { picks: fitted.picks, gaps: applied.gaps, evidence: applied.evidence, pageCount: fitted.pageCount },
+    expectedRevision,
+  });
+  return getDraft(userId, draftId);
+}
+
+/** Incrementally syncs an existing draft with the latest master revision while preserving manual edits, pins, removals, and proposals. */
+export async function syncDraftWithLatestMaster(
+  userId: string,
+  draftId: string,
+  expectedRevision?: number,
+) {
+  await dbReady;
+  const current = await getDraft(userId, draftId);
+  if (!current) throw new Error('稿件不存在');
+  if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+    throw new DraftConflictError(current);
+  }
+  const latestMaster = await getMaster(userId);
+  if (!latestMaster) return current;
+  const job = await getJob(userId, current.jobId);
+  if (!job) throw new Error('岗位不存在');
+
+  const hadProvisional = current.facts.some((f) => f.provisional);
+  const facts = eligibleFacts(latestMaster.facts as Fact[], hadProvisional);
+  const reworded = Object.fromEntries(
+    current.picks.filter((pick) => pick.text !== pick.original).map((pick) => [pick.factId, pick.text]),
+  );
+  const merged: Overrides = {
+    ...current.overrides,
+    edits: { ...reworded, ...(current.overrides.edits ?? {}) },
+  };
+  const automatic = tailor({
+    facts,
+    requirements: job.requirements,
+    background: job.research?.status === 'official' ? job.research.background : '',
+    pages: current.pages,
+    pinned: merged.pinned,
+    removed: merged.removed,
+  });
+  const applied = applyOverrides(automatic, merged);
+  const allFacts = [...facts, ...manualFacts(merged)];
+  const fitted = await fitPages(current.resumeId, allFacts, applied.picks, job.title, current.pages, merged);
+  const provisional = facts.some((fact) => fact.provisional && fitted.picks.some((pick) => pick.factId === fact.id));
+
+  await writeDraftState({
+    userId,
+    draft: current,
+    resumeId: current.resumeId,
+    sections: buildSections(allFacts, fitted.picks, job.title, merged),
+    overrides: merged,
+    patch: {
+      facts,
+      masterRevision: latestMaster.revision,
+      provisional,
+      picks: fitted.picks,
+      gaps: applied.gaps,
+      evidence: applied.evidence,
+      pageCount: fitted.pageCount,
+    },
     expectedRevision,
   });
   return getDraft(userId, draftId);
@@ -1373,6 +1446,7 @@ export async function investigateDraftRequirement(
         kind: 'bullet',
       });
       nextMasterRevision = appended.revision;
+      await triggerDiscoveryRescore(userId);
       const refreshedMaster = await getMaster(userId);
       masterFacts = (refreshedMaster?.facts as Fact[] | undefined) ?? masterFacts;
       const createdFact = masterFacts.find((f) => f.text === answerText && f.group === group);
@@ -1550,7 +1624,11 @@ export async function decideDraftProposal(
 
 export async function listFinals(userId: string) {
   await dbReady;
-  return db.select().from(careerFinals).where(eq(careerFinals.userId, userId)).orderBy(desc(careerFinals.createdAt));
+  const rows = await db.select().from(careerFinals).where(eq(careerFinals.userId, userId)).orderBy(desc(careerFinals.createdAt));
+  return rows.map((row: FinalRow) => ({
+    ...row,
+    pdfFileName: row.pdfPath ? basename(row.pdfPath) : '',
+  }));
 }
 
 export async function getFinal(userId: string, finalId: string) {

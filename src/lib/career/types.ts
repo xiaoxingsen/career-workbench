@@ -374,6 +374,7 @@ export interface FinalRecord {
   sources: { factId: string; text: string; original: string; sources: FactSource[]; requirementIds: string[] }[];
   docxPath: string;
   pdfPath: string;
+  pdfFileName?: string;
   pageCount: number;
   createdAt: string;
 }

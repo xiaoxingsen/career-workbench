@@ -109,15 +109,36 @@ export function parseLiepinJobDetailHtml(html: string): Partial<LiveJobRecord> |
   const src = String(html ?? '');
   if (src.length < 300) return null;
 
-  const jd =
-    extractBlockByPattern(src, /<dd[^>]*data-selector=["']job-intro-content["'][^>]*>([\s\S]*?)<\/dd>/i) ||
+  let jd =
+    extractBlockByPattern(src, /<(?:dd|div|section)[^>]*data-selector=["']job-intro-content["'][^>]*>([\s\S]*?)<\/(?:dd|div|section)>/i) ||
     extractBlockByPattern(src, /<section[^>]*class=["'][^"']*job-intro-container[^"']*["'][^>]*>[\s\S]*?<dd[^>]*>([\s\S]*?)<\/dd>/i) ||
-    extractBlockByPattern(src, /<div[^>]*class=["'][^"']*job-intro-container[^"']*["'][^>]*>[\s\S]*?<dd[^>]*>([\s\S]*?)<\/dd>/i);
+    extractBlockByPattern(src, /<div[^>]*class=["'][^"']*job-intro-container[^"']*["'][^>]*>[\s\S]*?<dd[^>]*>([\s\S]*?)<\/dd>/i) ||
+    extractBlockByPattern(src, /<(?:dd|div|section)[^>]*class=["'][^"']*job-intro-content[^"']*["'][^>]*>([\s\S]*?)<\/(?:dd|div|section)>/i) ||
+    extractBlockByPattern(src, /<div[^>]*class=["'][^"']*paragraph[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
 
-  const title =
+  if (!jd) {
+    const jsonDescMatch = /"(?:jobDesc|postDescription|jobIntroContent)"\s*:\s*"((?:\\.|[^"\\])+)"/.exec(src);
+    if (jsonDescMatch) {
+      try {
+        jd = stripHtmlToText(JSON.parse(`"${jsonDescMatch[1]}"`) as string);
+      } catch {
+        jd = stripHtmlToText(jsonDescMatch[1]);
+      }
+    }
+  }
+
+  let title =
     extractBlockByPattern(src, /<div[^>]*class=["'][^"']*name-box[^"']*["'][^>]*>[\s\S]*?<span[^>]*class=["'][^"']*job-title[^"']*["'][^>]*>([\s\S]*?)<\/span>/i) ||
     extractBlockByPattern(src, /<span[^>]*class=["'][^"']*job-title[^"']*["'][^>]*>([\s\S]*?)<\/span>/i) ||
     extractBlockByPattern(src, /<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  if (!title) {
+    const jsonTitle = /"jobTitle"\s*:\s*"((?:\\.|[^"\\])+)"/.exec(src);
+    if (jsonTitle) {
+      try {
+        title = String(JSON.parse(`"${jsonTitle[1]}"`)).trim();
+      } catch {}
+    }
+  }
 
   const salary =
     extractBlockByPattern(src, /<span[^>]*class=["'][^"']*salary[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
@@ -129,11 +150,33 @@ export function parseLiepinJobDetailHtml(html: string): Partial<LiveJobRecord> |
   const hrName =
     extractBlockByPattern(src, /<div[^>]*class=["'][^"']*recruiter-container[^"']*["'][^>]*>[\s\S]*?<span[^>]*class=["'][^"']*name[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
 
+  let city = '';
+  let experience = '';
+  let education = '';
+  const propBox = /<div[^>]*class=["'][^"']*job-properties[^"']*["'][^>]*>([\s\S]*?)<\/div>/i.exec(src);
+  if (propBox) {
+    const spans = Array.from(propBox[1].matchAll(/<span[^>]*>([\s\S]*?)<\/span>/gi))
+      .map((m) => stripHtmlToText(m[1] ?? ''))
+      .filter(Boolean);
+    for (const token of spans) {
+      if (/经验不限|应届|在校|一年以内|\d+\s*[-~～]?\s*\d*\s*年/.test(token)) {
+        if (!experience) experience = token;
+      } else if (/学历不限|初中|中专|高中|大专|本科|硕士|博士|MBA|EMBA/i.test(token)) {
+        if (!education) education = token;
+      } else if (!city) {
+        city = token;
+      }
+    }
+  }
+
   if (!jd && !title) return null;
   return {
     ...(jd ? { jd } : {}),
     ...(title ? { title } : {}),
     ...(salary ? { salary } : {}),
+    ...(city ? { city } : {}),
+    ...(experience ? { experience } : {}),
+    ...(education ? { education } : {}),
     ...(company ? { company } : {}),
     ...(hrName ? { hrName } : {}),
   };
@@ -144,10 +187,13 @@ function liepinListScript(): string {
     const selectors = [
       'div[class*="jobCardPcContainer"]',
       'div[class*="job-card-pc-container"]',
+      '.job-card',
+      '.job-card-item',
       'a[data-nick="job-detail-job-info"]',
       'li[data-tlg-ext]',
       'a[href*="/job/"]',
-      'a[href*="/a/"]'
+      'a[href*="/a/"]',
+      'a[href*="/lptjob/"]'
     ];
     let nodes = [];
     for (const sel of selectors) {
@@ -158,29 +204,163 @@ function liepinListScript(): string {
       }
     }
     const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+    const expRe = /经验不限|应届|在校|一年以内|\\d+\\s*[-~～]?\\s*\\d*\\s*年(?:以内|以上)?/;
+    const eduRe = /学历不限|初中|中专|高中|大专|本科|硕士|博士|MBA|EMBA/i;
+
+    const toAbsUrl = (rawHref) => {
+      const s = clean(rawHref);
+      if (!s || /^javascript:/i.test(s)) return '';
+      if (s.startsWith('http://') || s.startsWith('https://')) return s;
+      if (s.startsWith('//')) return 'https:' + s;
+      if (s.startsWith('/')) return 'https://www.liepin.com' + s;
+      return '';
+    };
+    const extractId = (raw) => {
+      const m = /\\/(?:job|a|lptjob)\\/([A-Za-z0-9_-]+)/i.exec(String(raw || ''));
+      return m ? m[1] : '';
+    };
+
+    // Cycle-safe bounded React Fiber & hook harvester (walks up to 16 parent fibers & 20 hooks)
+    const reactById = new Map();
+    const reactByTitleCompany = new Map();
+    const reactOrdered = [];
+    const reactSeenIds = new Set();
+    const visitedObjects = new WeakSet();
+
+    const recordReactItem = (item) => {
+      if (!item || typeof item !== 'object') return;
+      const rJob = (item.job && typeof item.job === 'object') ? item.job : item;
+      const rComp = (item.comp && typeof item.comp === 'object') ? item.comp : (item.company && typeof item.company === 'object' ? item.company : {});
+      const rRec = (item.recruiter && typeof item.recruiter === 'object') ? item.recruiter : {};
+      const title = clean(rJob.title || rJob.jobName || '');
+      const company = clean(rComp.compName || rComp.brandName || rComp.name || '');
+      const rawLink = typeof rJob.link === 'string' ? rJob.link.trim() : (typeof item.link === 'string' ? item.link.trim() : '');
+      const rawJobId = rJob.jobId != null ? String(rJob.jobId).trim() : (extractId(rawLink) || '');
+      if (!rawJobId && (!title || !company)) return;
+      const entry = { job: rJob, comp: rComp, recruiter: rRec, title, company, rawLink, rawJobId };
+      if (rawJobId) {
+        reactById.set(rawJobId, entry);
+        if (!reactSeenIds.has(rawJobId)) {
+          reactSeenIds.add(rawJobId);
+          reactOrdered.push(entry);
+        }
+      }
+      if (title && company) {
+        reactByTitleCompany.set(company + '::' + title, entry);
+        if (!rawJobId) reactOrdered.push(entry);
+      }
+    };
+
+    const scanObject = (val, depth) => {
+      if (!val || typeof val !== 'object' || depth > 3) return;
+      if (visitedObjects.has(val)) return;
+      try { visitedObjects.add(val); } catch { return; }
+
+      if (Array.isArray(val)) {
+        const limit = Math.min(val.length, 45);
+        for (let i = 0; i < limit; i++) {
+          const el = val[i];
+          if (el && typeof el === 'object' && (el.job || (el.jobId && el.title))) {
+            recordReactItem(el);
+          } else {
+            scanObject(el, depth + 1);
+          }
+        }
+        return;
+      }
+
+      if (val.job && typeof val.job === 'object') {
+        recordReactItem(val);
+      } else if ((val.jobId || val.link) && (val.title || val.comp)) {
+        recordReactItem(val);
+      }
+
+      const keys = ['data', 'jobCardList', 'list', 'jobList', 'records', 'items', 'item', 'cardData', 'value', 'current'];
+      for (const k of keys) {
+        if (val[k] && typeof val[k] === 'object') {
+          scanObject(val[k], depth + 1);
+        }
+      }
+    };
+
+    const harvestReactFromElement = (el) => {
+      if (!el) return;
+      try {
+        const propKeys = Object.keys(el).filter((k) => k.startsWith('__reactProps$') || k.startsWith('__reactFiber$'));
+        for (const key of propKeys) {
+          let fiber = el[key];
+          if (!fiber || typeof fiber !== 'object') continue;
+          if (key.startsWith('__reactProps$')) {
+            scanObject(fiber, 0);
+            continue;
+          }
+          for (let up = 0; fiber && up < 16; up++) {
+            scanObject(fiber.memoizedProps, 0);
+            let hook = fiber.memoizedState;
+            for (let h = 0; hook && h < 20; h++) {
+              scanObject(hook.memoizedState, 0);
+              hook = hook.next;
+            }
+            fiber = fiber.return;
+          }
+        }
+      } catch {}
+    };
+
+    const containerSelectors = ['[class*="job-list-box"]', '[class*="left-list-box"]', '#lp-search-job-box', 'main', '#root', '#app'];
+    for (const cSel of containerSelectors) {
+      const cEl = document.querySelector(cSel);
+      if (cEl) harvestReactFromElement(cEl);
+    }
+
     const seen = new Set();
     const jobs = [];
     for (const raw of nodes) {
-      const card = raw.closest('div[class*="jobCardPcContainer"], div[class*="job-card-pc-container"], li[data-tlg-ext], .job-card-pc-container') || raw;
-      const anchor = card.matches('a[href*="/job/"], a[href*="/a/"]')
+      const card = raw.closest('div[class*="jobCardPcContainer"], div[class*="job-card-pc-container"], .job-card, .job-card-item, li[data-tlg-ext], .job-card-pc-container') || raw;
+      harvestReactFromElement(card);
+      if (card !== raw) harvestReactFromElement(raw);
+
+      const anchor = card.matches('a[href*="/job/"], a[href*="/a/"], a[href*="/lptjob/"]')
         ? card
-        : card.querySelector('a[data-nick="job-detail-job-info"], a[href*="/job/"], a[href*="/a/"]');
-      const href = anchor ? (anchor.href || anchor.getAttribute('href') || '') : '';
-      const idMatch = /\\/(?:job|a)\\/(\\d+)\\.shtml/i.exec(href);
-      const externalId = idMatch ? idMatch[1] : '';
-      const absUrl = externalId ? ('https://www.liepin.com/job/' + externalId + '.shtml') : (href.startsWith('http') ? href : '');
-      const key = externalId || absUrl;
+        : card.querySelector('a[data-nick="job-detail-job-info"], .job-title-box a, .job-detail-box a, a[href*="/job/"], a[href*="/a/"], a[href*="/lptjob/"], a[href*="liepin.com"]');
+      const domHref = toAbsUrl(anchor ? (anchor.href || anchor.getAttribute('href') || '') : '');
+      const domId = extractId(domHref) || clean(card.getAttribute('data-job-id') || card.getAttribute('data-id') || '');
+
+      const domTitle = clean((card.querySelector('[class*="job-title"], [data-nick="job-detail-job-info"] [class*="title"], a[data-nick="job-detail-job-info"]')?.innerText) || '');
+      const domSalary = clean((card.querySelector('[class*="job-salary"], [class*="salary"]')?.innerText) || '');
+      const domCompany = clean((card.querySelector('[class*="company-name"], [data-nick="job-detail-company-info"]')?.innerText) || '');
+      const domCity = clean((card.querySelector('[class*="job-dq"], [class*="dq-box"]')?.innerText) || '');
+      const labels = Array.from(card.querySelectorAll('[class*="job-labels-box"] span, [class*="labels-tag"]')).map((el) => clean(el.innerText)).filter(Boolean);
+      const domExperience = labels.find((t) => expRe.test(t)) || '';
+      const domEducation = labels.find((t) => eduRe.test(t)) || '';
+      const domHrName = clean((card.querySelector('[class*="recruiter-name"]')?.innerText) || '');
+      const domHrActive = clean((card.querySelector('[class*="active-time"], [class*="recruiter-active"]')?.innerText) || '');
+
+      const rEntry =
+        (domId && reactById.get(domId)) ||
+        (domTitle && domCompany && reactByTitleCompany.get(domCompany + '::' + domTitle)) ||
+        null;
+      const rJob = (rEntry && rEntry.job) || {};
+      const rComp = (rEntry && rEntry.comp) || {};
+      const rRec = (rEntry && rEntry.recruiter) || {};
+
+      const title = clean(rJob.title || rJob.jobName || domTitle);
+      const salary = clean(rJob.salary || domSalary);
+      const company = clean(rComp.compName || rComp.brandName || domCompany);
+      const city = clean(rJob.dq || domCity);
+      const experience = clean(rJob.requireWorkYears || domExperience);
+      const education = clean(rJob.requireEduLevel || domEducation);
+      const hrName = clean(rRec.recruiterName || domHrName);
+      const hrActive = clean(rRec.recruiterActiveTime || domHrActive);
+      const headhunter = rJob.jobKind != null ? String(rJob.jobKind) === '1' : (/猎头/.test(card.innerText || '') || /\\/a\\//i.test(domHref));
+
+      const rawLink = toAbsUrl(rJob.link || domHref || '');
+      const externalId = (rJob.jobId != null && String(rJob.jobId).trim()) || extractId(rawLink) || domId || '';
+      const absUrl = rawLink || (/^\\d{4,}$/.test(externalId) ? ('https://www.liepin.com/' + (headhunter ? 'a' : 'job') + '/' + externalId + '.shtml') : '');
+      const key = externalId || absUrl || (company + '::' + title);
       if (key && seen.has(key)) continue;
       if (key) seen.add(key);
 
-      const title = clean((card.querySelector('[class*="job-title"], [data-nick="job-detail-job-info"] [class*="title"], a[data-nick="job-detail-job-info"]')?.innerText) || '');
-      const salary = clean((card.querySelector('[class*="job-salary"], [class*="salary"]')?.innerText) || '');
-      const company = clean((card.querySelector('[class*="company-name"], [data-nick="job-detail-company-info"]')?.innerText) || '');
-      const city = clean((card.querySelector('[class*="job-dq"], [class*="dq-box"]')?.innerText) || '');
-      const labels = Array.from(card.querySelectorAll('[class*="job-labels-box"] span, [class*="labels-tag"]')).map((el) => clean(el.innerText)).filter(Boolean);
-      const hrName = clean((card.querySelector('[class*="recruiter-name"]')?.innerText) || '');
-      const hrActive = clean((card.querySelector('[class*="active-time"], [class*="recruiter-active"]')?.innerText) || '');
-      const headhunter = /猎头/.test(card.innerText || '');
       if (!title && !company) continue;
       jobs.push({
         platform: 'liepin',
@@ -189,15 +369,50 @@ function liepinListScript(): string {
         title: title || '未命名岗位',
         salary,
         city,
-        experience: labels[0] || '',
-        education: labels[1] || '',
+        experience,
+        education,
         hrName,
         hrActive,
         headhunter,
         url: absUrl,
-        sourceMeta: { importedFrom: 'electron-live-dom' }
+        sourceMeta: { importedFrom: rEntry ? 'electron-live-react' : 'electron-live-dom' }
       });
     }
+
+    // Append any remaining current-page React jobCardList items not rendered in DOM
+    for (const rEntry of reactOrdered) {
+      if (jobs.length >= 40) break;
+      const rJob = rEntry.job || {};
+      const rComp = rEntry.comp || {};
+      const rRec = rEntry.recruiter || {};
+      const title = clean(rJob.title || rJob.jobName || rEntry.title || '');
+      const company = clean(rComp.compName || rComp.brandName || rEntry.company || '');
+      if (!title && !company) continue;
+      const headhunter = String(rJob.jobKind ?? '') === '1';
+      const rawLink = toAbsUrl(rJob.link || rEntry.rawLink || '');
+      const externalId = (rJob.jobId != null && String(rJob.jobId).trim()) || extractId(rawLink) || rEntry.rawJobId || '';
+      const absUrl = rawLink || (/^\\d{4,}$/.test(externalId) ? ('https://www.liepin.com/' + (headhunter ? 'a' : 'job') + '/' + externalId + '.shtml') : '');
+      const key = externalId || absUrl || (company + '::' + title);
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      jobs.push({
+        platform: 'liepin',
+        externalId: externalId || undefined,
+        company: company || '未标注公司',
+        title: title || '未命名岗位',
+        salary: clean(rJob.salary || ''),
+        city: clean(rJob.dq || ''),
+        experience: clean(rJob.requireWorkYears || ''),
+        education: clean(rJob.requireEduLevel || ''),
+        hrName: clean(rRec.recruiterName || ''),
+        hrActive: clean(rRec.recruiterActiveTime || ''),
+        headhunter,
+        url: absUrl,
+        sourceMeta: { importedFrom: 'electron-live-react' }
+      });
+    }
+
     return {
       url: location.href,
       title: document.title,
@@ -215,11 +430,26 @@ function liepinDetailScript(): string {
     const salary = clean(document.querySelector('.job-apply-content .name-box .salary, .job-apply-content .salary')?.innerText || '');
     const company = clean(document.querySelector('.recruiter-container .title-box a, .company-info a')?.innerText || '');
     const hrName = clean(document.querySelector('.recruiter-container .name-box .name')?.innerText || '');
-    const jd = (document.querySelector('[data-selector="job-intro-content"], section.job-intro-container dd, .job-intro-container dd')?.innerText || '').trim();
+    const jd = (document.querySelector('[data-selector="job-intro-content"], section.job-intro-container dd, .job-intro-container dd, [class*="job-intro-content"]')?.innerText || '').trim();
     const propsEl = document.querySelector('.job-apply-content .job-properties, .job-properties');
-    const city = propsEl ? clean((propsEl.querySelector('span')?.innerText) || '') : '';
-    const canonical = /\\/(?:job|a)\\/(\\d+)\\.shtml/i.exec(location.href);
-    const url = canonical ? ('https://www.liepin.com/job/' + canonical[1] + '.shtml') : location.href;
+    let city = '';
+    let experience = '';
+    let education = '';
+    if (propsEl) {
+      const spans = Array.from(propsEl.querySelectorAll('span')).map((el) => clean(el.innerText)).filter(Boolean);
+      for (const token of spans) {
+        if (/经验不限|应届|在校|一年以内|\\d+\\s*[-~～]?\\s*\\d*\\s*年/.test(token)) {
+          if (!experience) experience = token;
+        } else if (/学历不限|初中|中专|高中|大专|本科|硕士|博士|MBA|EMBA/i.test(token)) {
+          if (!education) education = token;
+        } else if (!city) {
+          city = token;
+        }
+      }
+    }
+    const canonical = /\\/(?:job|a|lptjob)\\/(\\d+)/i.exec(location.href);
+    const isHeadhunter = /\\/a\\//i.test(location.href);
+    const url = canonical ? ('https://www.liepin.com/' + (isHeadhunter ? 'a' : 'job') + '/' + canonical[1] + '.shtml') : location.href;
     if (!title && !jd) return { jobs: [] };
     return {
       url: location.href,
@@ -232,7 +462,10 @@ function liepinDetailScript(): string {
         title: title || '未命名岗位',
         salary,
         city,
+        experience,
+        education,
         hrName,
+        headhunter: isHeadhunter,
         url,
         jd,
         sourceMeta: { importedFrom: 'electron-live-detail' }
@@ -241,18 +474,56 @@ function liepinDetailScript(): string {
   })()`;
 }
 
-function liepinEnrichScript(url: string): string {
-  const target = liepinJobDetailUrl(url);
-  if (!target) return 'null';
-  return `(async () => {
-    try {
-      const res = await fetch(${JSON.stringify(target)}, { credentials: 'include' });
-      if (!res.ok) return { errorCode: res.status };
-      const html = await res.text();
-      return { html };
-    } catch {
-      return null;
+function liepinEnrichScript(url: string, job?: LiveJobRecord): string {
+  const candidates: string[] = [];
+  const push = (u: string) => {
+    const trimmed = u.trim();
+    if (trimmed && /^https?:\/\//i.test(trimmed) && !candidates.includes(trimmed)) {
+      candidates.push(trimmed);
     }
+  };
+
+  if (url) {
+    try {
+      const parsed = new URL(url);
+      if (/\.(?:shtml|html)$/i.test(parsed.pathname)) {
+        push(`${parsed.origin}${parsed.pathname}`);
+      }
+      push(url);
+    } catch {
+      push(url);
+    }
+  }
+
+  const rawId =
+    (job?.externalId ?? '').trim() ||
+    (/\/(?:job|a|lptjob)\/([A-Za-z0-9_-]+)/i.exec(url || '')?.[1] ?? '');
+  if (/^\d{4,}$/.test(rawId)) {
+    if (job?.headhunter) {
+      push(`https://www.liepin.com/a/${rawId}.shtml`);
+      push(`https://www.liepin.com/job/${rawId}.shtml`);
+    } else {
+      push(`https://www.liepin.com/job/${rawId}.shtml`);
+      push(`https://www.liepin.com/a/${rawId}.shtml`);
+    }
+  }
+
+  if (candidates.length === 0) return 'null';
+  return `(async () => {
+    const candidates = ${JSON.stringify(candidates)};
+    let lastStatus = 0;
+    for (const target of candidates) {
+      try {
+        const res = await fetch(target, { credentials: 'include' });
+        lastStatus = res.status;
+        if (!res.ok) continue;
+        const html = await res.text();
+        if (html && html.length > 500 && (/job-intro|job-detail|jobDesc|<h1/i.test(html))) {
+          return { html };
+        }
+      } catch {}
+    }
+    return lastStatus ? { errorCode: lastStatus } : null;
   })()`;
 }
 
@@ -267,7 +538,7 @@ export const liepinAdapter: LiveDiscoveryAdapter = {
   buildSearchUrl: buildLiepinSearchUrl,
   listExtractionScript: liepinListScript,
   detailPageExtractionScript: liepinDetailScript,
-  isDetailPageUrl: (url: string) => /\/(?:job|a)\/\d+\.shtml/i.test(url || ''),
+  isDetailPageUrl: (url: string) => /\/(?:job|a|lptjob)\//i.test(url || ''),
   enrichDetailScript: liepinEnrichScript,
   parseDetailHtml: parseLiepinJobDetailHtml,
   parseApiResponse: parseLiepinApiResponse,

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { toast } from 'sonner';
 import { del, hasModel, modelHeaders, post, put } from '@/lib/career/client';
 import type {
   CareerProfileSaveResult,
@@ -8,10 +9,13 @@ import type {
   MatchLensView,
   MatchLensWeights,
 } from '@/lib/career/matching/types';
+import { ConfirmActionDialog } from './confirm-action-dialog';
+import { emitSummaryRefresh, useDirtyForm } from './use-dirty-guard';
 
 interface CareerProfileDrawerProps {
   open: boolean;
   onClose: () => void;
+  initialTab?: 'profile' | 'lenses';
   profile: CareerProfileView | null;
   lenses: MatchLensView[];
   activeLensId?: string;
@@ -42,6 +46,7 @@ const COMPACT_INPUT_CLS =
 export function CareerProfileDrawer({
   open,
   onClose,
+  initialTab,
   profile,
   lenses,
   activeLensId,
@@ -49,7 +54,8 @@ export function CareerProfileDrawer({
   onSaved,
   onRefresh,
 }: CareerProfileDrawerProps) {
-  const [tab, setTab] = useState<'profile' | 'lenses'>('profile');
+  const [tab, setTab] = useState<'profile' | 'lenses'>(initialTab ?? 'profile');
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -71,7 +77,7 @@ export function CareerProfileDrawer({
 
   // Cascade options
   const [syncDirectionConfirm, setSyncDirectionConfirm] = useState(true);
-  const [syncHardRules, setSyncHardRules] = useState(false);
+  const [syncHardRules, setSyncHardRules] = useState(true);
 
   // Lens editor state
   const [editingLensId, setEditingLensId] = useState<string>('');
@@ -93,6 +99,12 @@ export function CareerProfileDrawer({
   // New lens inline form
   const [creatingLens, setCreatingLens] = useState(false);
   const [newLensName, setNewLensName] = useState('');
+
+  useEffect(() => {
+    if (open && initialTab) {
+      setTab(initialTab);
+    }
+  }, [open, initialTab]);
 
   useEffect(() => {
     if (!open || !profile) return;
@@ -139,10 +151,60 @@ export function CareerProfileDrawer({
     }
   }, [open, lenses, activeLensId, editingLensId]);
 
-  if (!open) return null;
-
   const activeLens = lenses.find((l) => l.id === editingLensId);
   const directions = profile?.snapshot.activeDirections ?? [];
+
+  const profileDirty = Boolean(
+    profile &&
+      (headline !== profile.stored.headline ||
+        primaryDir !== profile.stored.primaryDirectionKey ||
+        secondaryDirs.join(',') !== profile.stored.secondaryDirectionKeys.join(',') ||
+        citiesText !== profile.stored.preferredCities.join('、') ||
+        salaryMinK !== profile.stored.targetSalaryMinK ||
+        salaryMaxK !== profile.stored.targetSalaryMaxK ||
+        workModes.join(',') !== profile.stored.workModes.join(',') ||
+        companyStages.join(',') !== profile.stored.companyStages.join(',') ||
+        industriesText !== profile.stored.targetIndustries.join('、') ||
+        dealbreakersText !== profile.stored.dealbreakers.join('、') ||
+        coreStrengthsText !== profile.stored.coreStrengths.join('\n') ||
+        aiSummary !== profile.stored.aiSummary ||
+        yearsOverride !==
+          (profile.stored.yearsExperienceOverride !== null
+            ? String(profile.stored.yearsExperienceOverride)
+            : '')),
+  );
+
+  const lensDirty = Boolean(
+    activeLens &&
+      (lensName !== activeLens.name ||
+        lensDesc !== activeLens.description ||
+        lensDefault !== activeLens.isDefault ||
+        lensWeights.resume_evidence !== activeLens.weights.resume_evidence ||
+        lensWeights.direction_fit !== activeLens.weights.direction_fit ||
+        lensWeights.material_potential !== activeLens.weights.material_potential ||
+        lensWeights.preference_fit !== activeLens.weights.preference_fit ||
+        lensBoostDirs.join(',') !== activeLens.directionBoost.join(',') ||
+        lensMinSalary !==
+          (activeLens.preferenceOverrides.minSalaryK !== undefined
+            ? String(activeLens.preferenceOverrides.minSalaryK)
+            : '') ||
+        lensCities !== (activeLens.preferenceOverrides.preferredCities ?? []).join('、') ||
+        lensMustKeywords !== (activeLens.preferenceOverrides.mustIncludeKeywords ?? []).join('、') ||
+        lensExcludeKeywords !== (activeLens.preferenceOverrides.excludeKeywords ?? []).join('、')),
+  );
+
+  const isDirty = profileDirty || lensDirty;
+  useDirtyForm('career-profile-drawer', open && isDirty);
+
+  const attemptClose = () => {
+    if (isDirty) {
+      setDiscardConfirmOpen(true);
+      return;
+    }
+    onClose();
+  };
+
+  if (!open) return null;
 
   async function handleSaveProfile() {
     setBusy('save-profile');
@@ -181,7 +243,10 @@ export function CareerProfileDrawer({
       if ((res.cascade?.shortlistedDropped?.length ?? 0) > 0) {
         notes.push(`${res.cascade.shortlistedDropped.length} 个已收藏岗位分值明显下降，建议复核`);
       }
-      setNotice(`${notes.join('；')}。`);
+      const finalNotice = `${notes.join('；')}。`;
+      setNotice(finalNotice);
+      toast.success(finalNotice);
+      emitSummaryRefresh();
       onSaved?.(res);
       await onRefresh();
     } catch (err) {
@@ -210,11 +275,12 @@ export function CareerProfileDrawer({
         setCoreStrengthsText(s.coreStrengths.join('\n'));
         setAiSummary(s.aiSummary);
       }
-      setNotice(
+      const refineMsg =
         json.mode === 'model'
           ? '已完成 AI 事实级职业定位提炼（仅基于已确认母简历事实，未混入未确认外部素材）。'
-          : '已按本地结构化规则从母简历提炼职业画像（配置 AI 模型后可获得更强语义总结）。',
-      );
+          : '已按本地结构化规则从母简历提炼职业画像（配置 AI 模型后可获得更强语义总结）。';
+      setNotice(refineMsg);
+      toast.success(refineMsg);
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'AI 提炼失败');
@@ -255,6 +321,8 @@ export function CareerProfileDrawer({
       const json = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(json.error || '保存评分视角失败');
       setNotice(`评分视角「${lensName}」已更新。`);
+      toast.success(`评分视角「${lensName}」已更新`);
+      emitSummaryRefresh();
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存评分视角失败');
@@ -282,6 +350,8 @@ export function CareerProfileDrawer({
       setEditingLensId(res.lens.id);
       onSelectLens?.(res.lens.id);
       setNotice(`已创建自定义视角「${res.lens.name}」。`);
+      toast.success(`已创建自定义视角「${res.lens.name}」`);
+      emitSummaryRefresh();
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : '新建视角失败');
@@ -317,6 +387,8 @@ export function CareerProfileDrawer({
     try {
       await post(`/api/career/lenses/${editingLensId}`, { action: 'reset' });
       setNotice('已重置该内置评分视角的默认参数。');
+      toast.success('已重置评分视角默认参数');
+      emitSummaryRefresh();
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : '重置失败');
@@ -333,6 +405,8 @@ export function CareerProfileDrawer({
       await del(`/api/career/lenses/${editingLensId}`);
       setEditingLensId('');
       setNotice('已删除自定义评分视角。');
+      toast.success('已删除自定义评分视角');
+      emitSummaryRefresh();
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : '删除视角失败');
@@ -362,7 +436,7 @@ export function CareerProfileDrawer({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={attemptClose}
             className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
           >
             关闭
@@ -923,57 +997,62 @@ export function CareerProfileDrawer({
                       })}
                     </div>
 
-                    <div className="grid gap-2.5 pt-2 sm:grid-cols-2">
-                      <div>
-                        <label className="block text-[11px] text-muted-foreground">
-                          视角覆盖最低薪资 (K，留空用画像/全局设置)
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={lensMinSalary}
-                          onChange={(e) => setLensMinSalary(e.target.value)}
-                          placeholder="留空不覆盖"
-                          className={COMPACT_INPUT_CLS}
-                        />
+                    <details className="mt-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2">
+                      <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground hover:text-foreground">
+                        高级覆盖项：仅当前视角生效的薪资 / 城市 / 关键词规则
+                      </summary>
+                      <div className="grid gap-2.5 pt-2 sm:grid-cols-2">
+                        <div>
+                          <label className="block text-[11px] text-muted-foreground">
+                            视角覆盖最低薪资 (K，留空用画像/全局设置)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={lensMinSalary}
+                            onChange={(e) => setLensMinSalary(e.target.value)}
+                            placeholder="留空不覆盖"
+                            className={COMPACT_INPUT_CLS}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-muted-foreground">
+                            视角限定城市（顿号分隔，留空不覆盖）
+                          </label>
+                          <input
+                            type="text"
+                            value={lensCities}
+                            onChange={(e) => setLensCities(e.target.value)}
+                            placeholder="例如：深圳、上海"
+                            className={COMPACT_INPUT_CLS}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-muted-foreground">
+                            必含优先词（加分，否则扣偏好分）
+                          </label>
+                          <input
+                            type="text"
+                            value={lensMustKeywords}
+                            onChange={(e) => setLensMustKeywords(e.target.value)}
+                            placeholder="例如：Agent、RAG、双休"
+                            className={COMPACT_INPUT_CLS}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-muted-foreground">
+                            额外排除词（命中即重扣分）
+                          </label>
+                          <input
+                            type="text"
+                            value={lensExcludeKeywords}
+                            onChange={(e) => setLensExcludeKeywords(e.target.value)}
+                            placeholder="例如：外包、兼职"
+                            className={COMPACT_INPUT_CLS}
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block text-[11px] text-muted-foreground">
-                          视角限定城市（顿号分隔，留空不覆盖）
-                        </label>
-                        <input
-                          type="text"
-                          value={lensCities}
-                          onChange={(e) => setLensCities(e.target.value)}
-                          placeholder="例如：深圳、上海"
-                          className={COMPACT_INPUT_CLS}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] text-muted-foreground">
-                          必含优先词（加分，否则扣偏好分）
-                        </label>
-                        <input
-                          type="text"
-                          value={lensMustKeywords}
-                          onChange={(e) => setLensMustKeywords(e.target.value)}
-                          placeholder="例如：Agent、RAG、双休"
-                          className={COMPACT_INPUT_CLS}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] text-muted-foreground">
-                          额外排除词（命中即重扣分）
-                        </label>
-                        <input
-                          type="text"
-                          value={lensExcludeKeywords}
-                          onChange={(e) => setLensExcludeKeywords(e.target.value)}
-                          placeholder="例如：外包、兼职"
-                          className={COMPACT_INPUT_CLS}
-                        />
-                      </div>
-                    </div>
+                    </details>
                   </div>
                 </div>
               )}
@@ -989,10 +1068,10 @@ export function CareerProfileDrawer({
           <div className="flex gap-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={attemptClose}
               className="rounded-lg border border-border bg-background px-4 py-2 text-xs font-medium text-foreground hover:bg-accent"
             >
-              关闭
+              {isDirty ? '关闭（有未保存修改）' : '关闭'}
             </button>
             {tab === 'profile' ? (
               <button
@@ -1016,6 +1095,19 @@ export function CareerProfileDrawer({
           </div>
         </div>
       </div>
+      <ConfirmActionDialog
+        open={discardConfirmOpen}
+        onOpenChange={setDiscardConfirmOpen}
+        title="放弃未保存修改？"
+        description="职业画像或评分视角有未保存的更改，关闭后将不会写入本地数据库。"
+        confirmText="放弃并关闭"
+        cancelText="继续编辑"
+        variant="destructive"
+        onConfirm={() => {
+          setDiscardConfirmOpen(false);
+          onClose();
+        }}
+      />
     </div>
   );
 }

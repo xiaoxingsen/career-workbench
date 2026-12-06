@@ -1,18 +1,26 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronRight, Layers, Merge, Plus } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, Layers, Merge, MoreHorizontal, Plus, Upload } from 'lucide-react';
+import { toast } from 'sonner';
 import { Link } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Textarea } from '@/components/ui/textarea';
 import { Notice } from './notice';
 import { CONFLICT_TYPE, Sources, StatusBadge } from './sources';
 import { ExperienceGroupOptimizer, ExperienceOptimizer } from './experience-optimizer';
 import { MasterExportModal } from './master-export-modal';
 import { SectionAdder } from './section-adder';
+import { emitOpenProfileDrawer, emitSummaryRefresh, useDirtyForm } from './use-dirty-guard';
+import { MasterSkeleton } from './workbench-skeletons';
 import { EDITED_NOTE } from '@/lib/career/types';
-import { downloadMasterBackup, post, put, request } from '@/lib/career/client';
-import type { BundleCounts } from '@/lib/career/transfer';
+import { post, put, request } from '@/lib/career/client';
 import type { Conflict, Fact } from '@/lib/career/types';
 
 /**
@@ -53,7 +61,7 @@ interface ImportResult {
   warnings: string[];
 }
 
-const SECTIONS = ['工作经历', '实习经历', '项目经历', '科研经历', '教育背景', '专业技能', '个人简介', '荣誉奖项', '证书', '基本信息'];
+const SECTIONS = ['基本信息', '个人简介', '工作经历', '实习经历', '项目经历', '科研经历', '教育背景', '专业技能', '荣誉奖项', '证书'];
 /** Sections printed as a plain list: every paragraph stands on its own. */
 const FLAT = new Set(['个人简介', '专业技能', '证书', '补充说明']);
 const LEAD_TITLE_RE = /^([^\s：:|｜]{2,16})([：:])\s*([\s\S]+)$/;
@@ -113,14 +121,7 @@ export function MasterPage() {
   const [edit, setEdit] = useState<{ id: string; text: string } | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
-  const [backupOpen, setBackupOpen] = useState(false);
-  const [backupCounts, setBackupCounts] = useState<BundleCounts | null>(null);
-  const [pendingRestore, setPendingRestore] = useState<{
-    fileName: string;
-    payload: Record<string, unknown>;
-    isBundle: boolean;
-    counts: Partial<BundleCounts>;
-  } | null>(null);
+  const [importPanelOpen, setImportPanelOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [addingSection, setAddingSection] = useState<string | null>(null);
   const [profileConfigured, setProfileConfigured] = useState(false);
@@ -128,7 +129,6 @@ export function MasterPage() {
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [highlightedFactId, setHighlightedFactId] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-  const restoreInput = useRef<HTMLInputElement>(null);
   const [pasted, setPasted] = useState('');
   const [queue, setQueue] = useState<ImportItem[]>([]);
   const [previewExpanded, setPreviewExpanded] = useState<Record<string, boolean>>({});
@@ -140,12 +140,11 @@ export function MasterPage() {
     try {
       const [masterData, summaryData, profileData] = await Promise.all([
         request<MasterRow | null>('/api/career/master'),
-        request<BundleCounts>('/api/career/master/export?summary=1').catch(() => null),
+        request<{ jobs?: number; discoveredJobs?: number }>('/api/career/master/export?summary=1').catch(() => null),
         request<{ stored: { headline?: string; primaryDirectionKey?: string; preferredCities?: string[] } }>('/api/career/profile').catch(() => null),
       ]);
       setMaster(masterData ?? null);
       if (summaryData) {
-        setBackupCounts(summaryData);
         setHasCareerJobs((summaryData.jobs ?? 0) > 0 || (summaryData.discoveredJobs ?? 0) > 0);
       }
       if (profileData?.stored) {
@@ -161,6 +160,14 @@ export function MasterPage() {
       setLoaded(true);
     }
   }, []);
+
+  useEffect(() => {
+    const onRefresh = () => {
+      void load();
+    };
+    window.addEventListener('cw:summary-refresh', onRefresh);
+    return () => window.removeEventListener('cw:summary-refresh', onRefresh);
+  }, [load]);
 
   useEffect(() => {
     try {
@@ -193,16 +200,19 @@ export function MasterPage() {
     return () => clearTimeout(timer);
   }, [highlightedFactId, master?.facts]);
 
-  const save = async (facts: Fact[], note: string) => {
+  const save = async (facts: Fact[], note: string, silentToast = false) => {
     if (!master) return;
     setBusy(true);
     setMessage('');
     try {
       await put('/api/career/master', { baseRevision: master.revision, facts, note });
       await load();
+      emitSummaryRefresh();
+      if (!silentToast && note) toast.success(note);
     } catch (err) {
       const e = err as Error & { status?: number };
       setError(e.status === 409 ? `${e.message}` : e.message);
+      toast.error(e.message);
     } finally {
       setBusy(false);
     }
@@ -306,115 +316,22 @@ export function MasterPage() {
         provisional += result.provisional;
         lines.push(`${item.name}：新增 ${result.added} 段，并入已有段落 ${result.mergedIntoExisting} 处${result.warnings.length ? `（${result.warnings.join('；')}）` : ''}`);
       }
-      setMessage(
+      const okMsg =
         `已导入 ${queue.length} 份材料。${lines.join(' | ')}` +
           (conflicts > 0 ? ` 新发现 ${conflicts} 处需要你核准。` : '') +
           (provisional > 0 ? ` 其中 ${provisional} 段暂按最近修改文件的写法采用，待你核准。` : '') +
-          (!adopt && waiting > 0 ? ` 这 ${waiting} 段还没有确认，确认后才会用于岗位稿。` : ''),
-      );
+          (!adopt && waiting > 0 ? ` 这 ${waiting} 段还没有确认，确认后才会用于岗位稿。` : '');
+      setMessage(okMsg);
+      toast.success(`已导入 ${queue.length} 份材料`);
       setQueue([]);
       setPasted('');
+      setImportPanelOpen(false);
       await load();
+      emitSummaryRefresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '导入失败');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const exportBackup = async (scope: 'bundle' | 'master' = 'bundle') => {
-    setBusy(true);
-    setError('');
-    try {
-      const { fileName, summary } = await downloadMasterBackup(scope);
-      const countNote =
-        scope === 'bundle' && summary
-          ? `（母简历 ${Number(summary.revisions ?? 0)} 次修订 / ${Number(summary.facts ?? 0)} 段、目标岗位 ${Number(summary.jobs ?? 0)}、草稿 ${Number(summary.drafts ?? 0)}、定稿 ${Number(summary.finals ?? 0)}、投递台账 ${Number(summary.applications ?? 0)}、发现岗位 ${Number(summary.discoveredJobs ?? 0)}[含收藏 ${Number(summary.shortlistedJobs ?? 0)}]、投递队列 ${Number(summary.deliveryQueue ?? 0)}、参考素材 ${Number(summary.referenceMaterials ?? 0)}、求职方向 ${Number(summary.targetDirections ?? 0)}[自定义 ${Number(summary.customDirections ?? 0)}]、技能成长 ${Number(summary.skillsGrowth ?? 0)}）`
-          : '';
-      setMessage(`已导出 ${fileName}${countNote}。请存到本机之外（网盘、U 盘或另一台机器），重装后再导入（不含模型密钥与本机绝对路径）。`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '导出失败');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const inspectBackupFile = async (file: File) => {
-    setError('');
-    try {
-      const payload = JSON.parse(await file.text()) as Record<string, unknown>;
-      const isBundle = payload?.format === 'career-workbench/bundle';
-      const rawRevisions = Array.isArray(payload.revisions) ? payload.revisions : [];
-      const latestRev = rawRevisions[rawRevisions.length - 1] as { facts?: unknown[] } | undefined;
-      const rawJobs = Array.isArray(payload.jobs) ? payload.jobs : [];
-      const rawDrafts = Array.isArray(payload.drafts) ? payload.drafts : [];
-      const rawFinals = Array.isArray(payload.finals) ? payload.finals : [];
-      const rawApps = Array.isArray(payload.applications) ? payload.applications : [];
-      const rawGrowth = Array.isArray(payload.skillsGrowth) ? payload.skillsGrowth : [];
-      const rawDiscovered = Array.isArray(payload.discoveredJobs) ? (payload.discoveredJobs as Array<Record<string, unknown>>) : [];
-      const rawQueue = Array.isArray(payload.deliveryQueue) ? payload.deliveryQueue : [];
-      const rawDirs = Array.isArray(payload.targetDirections) ? (payload.targetDirections as Array<Record<string, unknown>>) : [];
-      const rawMaterials = Array.isArray(payload.referenceMaterials) ? payload.referenceMaterials : [];
-      setPendingRestore({
-        fileName: file.name,
-        payload,
-        isBundle,
-        counts: {
-          revisions: rawRevisions.length,
-          facts: Array.isArray(latestRev?.facts) ? latestRev.facts.length : 0,
-          jobs: rawJobs.length,
-          drafts: rawDrafts.length,
-          finals: rawFinals.length,
-          applications: rawApps.length,
-          skillsGrowth: rawGrowth.length,
-          discoveredJobs: rawDiscovered.length,
-          shortlistedJobs: rawDiscovered.filter((d) => d.status === 'shortlisted').length,
-          deliveryQueue: rawQueue.length,
-          targetDirections: rawDirs.length,
-          customDirections: rawDirs.filter((d) => !d.builtin).length,
-          referenceMaterials: rawMaterials.length,
-          hasDiscoverySettings: Boolean(payload.discoverySettings),
-        },
-      });
-      setBackupOpen(true);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '读取备份文件失败，请确认是有效的 JSON 备份');
-    } finally {
-      if (restoreInput.current) restoreInput.current.value = '';
-    }
-  };
-
-  const executeRestore = async (scope: 'master' | 'all') => {
-    if (!pendingRestore) return;
-    setBusy(true);
-    setError('');
-    try {
-      const send = (replace: boolean) =>
-        post<{ message: string }>('/api/career/master/restore', {
-          exchange: pendingRestore.payload,
-          replace,
-          scope,
-        });
-      let result: { message: string };
-      try {
-        result = await send(false);
-      } catch (err) {
-        const typed = err as Error & { status?: number };
-        if (typed.status !== 409) throw err;
-        const label = scope === 'all' ? '全部工作台数据' : '现有母简历';
-        const confirmed = window.confirm(`${typed.message}\n\n恢复会用备份替换${label}，且无法撤销。确定继续吗？`);
-        if (!confirmed) {
-          setMessage('已取消恢复，原有数据没有改动。');
-          return;
-        }
-        result = await send(true);
-      }
-      setMessage(result.message);
-      setPendingRestore(null);
-      setBackupOpen(false);
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '恢复失败，现有数据没有改动');
+      const msg = err instanceof Error ? err.message : '导入失败';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setBusy(false);
     }
@@ -434,6 +351,45 @@ export function MasterPage() {
     }
     return [...keys];
   }, [visible]);
+
+  if (!loaded) {
+    return <MasterSkeleton />;
+  }
+
+  const allThreeStepsReady = visible.some((f) => f.confirmed) && profileConfigured && hasCareerJobs;
+  const showImportSection = importPanelOpen || visible.length === 0 || queue.length > 0;
+  const activeSections = SECTIONS.filter(
+    (s) => visible.some((f) => f.section === s) || addingSection === s,
+  );
+  const emptySections = SECTIONS.filter(
+    (s) => !visible.some((f) => f.section === s) && addingSection !== s,
+  );
+
+  const hideFactWithUndo = async (fact: Fact) => {
+    if (!master) return;
+    await save(
+      master.facts.map((item) => (item.id === fact.id ? { ...item, archived: true } : item)),
+      `隐藏段落：${fact.text.slice(0, 30)}`,
+      true,
+    );
+    toast('已从母简历隐藏该段落', {
+      action: {
+        label: '撤销',
+        onClick: async () => {
+          const latest = await request<MasterRow | null>('/api/career/master').catch(() => null);
+          if (!latest) return;
+          await put('/api/career/master', {
+            baseRevision: latest.revision,
+            facts: latest.facts.map((item) => (item.id === fact.id ? { ...item, archived: false } : item)),
+            note: `撤销隐藏：${fact.text.slice(0, 24)}`,
+          });
+          await load();
+          emitSummaryRefresh();
+          toast.success('已恢复显示该段落');
+        },
+      },
+    });
+  };
 
   const anyCollapsed = structuredGroupKeys.some((key) => collapsedGroups[key]);
   const toggleAllGroups = (collapse: boolean) => {
@@ -507,22 +463,18 @@ export function MasterPage() {
               {anyCollapsed ? '展开全部经历' : '收起全部经历'}
             </Button>
           )}
+          <Button
+            variant={importPanelOpen ? 'secondary' : 'outline'}
+            size="sm"
+            onClick={() => setImportPanelOpen((v) => !v)}
+            disabled={busy}
+          >
+            <Upload className="mr-1.5 h-3.5 w-3.5" />
+            {importPanelOpen ? '收起导入材料' : '导入简历 / 补充材料'}
+          </Button>
           <Button size="sm" onClick={() => setExportOpen(true)} disabled={busy || !master}>
             导出简历
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setBackupOpen(true)} disabled={busy}>
-            数据备份与恢复
-          </Button>
-          <input
-            ref={restoreInput}
-            type="file"
-            accept="application/json,.json"
-            className="hidden"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (file) void inspectBackupFile(file);
-            }}
-          />
         </div>
       </div>
 
@@ -538,7 +490,7 @@ export function MasterPage() {
       )}
       {message && <Notice tone="ok">{message}</Notice>}
 
-      {loaded && !onboardingDismissed && (
+      {loaded && !onboardingDismissed && !allThreeStepsReady && (
         <section className="rounded-xl border border-border bg-card p-4 text-card-foreground shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -594,12 +546,13 @@ export function MasterPage() {
                   </div>
                 </div>
               </div>
-              <Link
-                href="/career/discover?openProfile=1"
+              <button
+                type="button"
+                onClick={() => emitOpenProfileDrawer('profile')}
                 className="shrink-0 rounded border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-accent"
               >
                 {profileConfigured ? '调整' : '立即配置'}
-              </Link>
+              </button>
             </div>
             <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs">
               <div className="flex items-center gap-2 min-w-0">
@@ -641,6 +594,7 @@ export function MasterPage() {
         </div>
       )}
 
+      {showImportSection && (
       <section className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
         <h2 className="mb-3 text-sm font-semibold text-zinc-800 dark:text-zinc-200">导入材料或补充内容</h2>
         <div className="flex flex-wrap items-center gap-2">
@@ -760,6 +714,7 @@ export function MasterPage() {
           </div>
         )}
       </section>
+      )}
 
       {loaded && (
         <>
@@ -785,8 +740,27 @@ export function MasterPage() {
             </section>
           )}
 
+          {activeSections.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-border/80 bg-card/60 px-3 py-2">
+              <span className="text-[11px] font-medium text-muted-foreground">板块直达：</span>
+              {activeSections.map((sec) => {
+                const count = visible.filter((f) => f.section === sec).length;
+                return (
+                  <a
+                    key={sec}
+                    href={`#master-sec-${encodeURIComponent(sec)}`}
+                    className="rounded-full border border-border bg-background px-2.5 py-0.5 text-xs text-foreground transition-colors hover:bg-accent"
+                  >
+                    {sec}
+                    <span className="ml-1 text-[10px] text-muted-foreground">{count}</span>
+                  </a>
+                );
+              })}
+            </div>
+          )}
+
           <section className="space-y-6">
-            {SECTIONS.map((section) => {
+            {activeSections.map((section) => {
               const sectionFacts = visible.filter((fact) => fact.section === section);
               const isBasic = section === '基本信息';
               const isFlat = FLAT.has(section);
@@ -795,7 +769,11 @@ export function MasterPage() {
                 new Set(sectionFacts.map((fact) => fact.group).filter(Boolean)),
               );
               return (
-                <div key={section} className="space-y-2.5">
+                <div
+                  key={section}
+                  id={`master-sec-${encodeURIComponent(section)}`}
+                  className="scroll-mt-20 space-y-2.5"
+                >
                   <div className="flex items-center justify-between border-b border-zinc-200 pb-1.5 dark:border-zinc-800">
                     <div className="flex items-center gap-2">
                       <h2 className="text-sm font-semibold tracking-wide text-zinc-700 dark:text-zinc-300">{section}</h2>
@@ -841,7 +819,7 @@ export function MasterPage() {
                         setEdit(null);
                       }}
                       onToggleConfirm={(fact) => void change(fact.id, { confirmed: !fact.confirmed, provisional: false }, fact.confirmed ? `标为待核实：${fact.text.slice(0, 30)}` : `确认段落：${fact.text.slice(0, 30)}`)}
-                      onHide={(fact) => void change(fact.id, { archived: true }, `隐藏段落：${fact.text.slice(0, 30)}`)}
+                      onHide={(fact) => void hideFactWithUndo(fact)}
                     />
                   ) : isFlat ? (
                     <FlatFactList
@@ -856,7 +834,7 @@ export function MasterPage() {
                         setEdit(null);
                       }}
                       onToggleConfirm={(fact) => void change(fact.id, { confirmed: !fact.confirmed, provisional: false }, fact.confirmed ? `标为待核实：${fact.text.slice(0, 30)}` : `确认段落：${fact.text.slice(0, 30)}`)}
-                      onHide={(fact) => void change(fact.id, { archived: true }, `隐藏段落：${fact.text.slice(0, 30)}`)}
+                      onHide={(fact) => void hideFactWithUndo(fact)}
                     />
                   ) : (
                     <ExperienceCardList
@@ -886,14 +864,40 @@ export function MasterPage() {
                         await save(nextFacts, `整段优化「${groupName.slice(0, 24)}」${updates.length} 条`);
                       }}
                       onMergePrevious={mergeBulletIntoPrevious}
-                      onAdded={load}
+                      onAdded={async () => {
+                        await load();
+                        emitSummaryRefresh();
+                      }}
                       onToggleConfirm={(fact) => void change(fact.id, { confirmed: !fact.confirmed, provisional: false }, fact.confirmed ? `标为待核实：${fact.text.slice(0, 30)}` : `确认段落：${fact.text.slice(0, 30)}`)}
-                      onHide={(fact) => void change(fact.id, { archived: true }, `隐藏段落：${fact.text.slice(0, 30)}`)}
+                      onHide={(fact) => void hideFactWithUndo(fact)}
                     />
                   )}
                 </div>
               );
             })}
+
+            {emptySections.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-dashed border-border bg-muted/25 px-3.5 py-2.5">
+                <span className="text-xs font-medium text-muted-foreground">+ 启用其他简历板块：</span>
+                {emptySections.map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setAddingSection(sec);
+                      setTimeout(() => {
+                        const target = document.getElementById(`master-sec-${encodeURIComponent(sec)}`);
+                        target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      }, 60);
+                    }}
+                    className="rounded-full border border-border bg-background px-2.5 py-0.5 text-xs text-foreground hover:bg-accent"
+                  >
+                    + {sec}
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
 
           {hidden.length > 0 && (
@@ -923,110 +927,11 @@ export function MasterPage() {
         open={exportOpen}
         facts={master?.facts ?? []}
         onClose={() => setExportOpen(false)}
-        onDone={(msg) => setMessage(msg)}
+        onDone={(msg) => {
+          setMessage(msg);
+          toast.success(msg);
+        }}
       />
-
-      {backupOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <div className="w-full max-w-2xl space-y-4 rounded-2xl bg-white p-5 shadow-xl dark:border dark:border-zinc-800 dark:bg-zinc-950">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">工作台全量备份与恢复</h2>
-                <p className="mt-1 text-xs text-zinc-500">
-                  全量备份覆盖母简历、目标岗位、草稿、定稿、投递台账、发现岗位与收藏、投递队列、参考素材、求职方向与技能成长，不含模型密钥。
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setBackupOpen(false);
-                  setPendingRestore(null);
-                }}
-                className="text-sm text-zinc-500 hover:text-zinc-900"
-              >
-                关闭
-              </button>
-            </div>
-
-            {backupCounts && (
-              <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-900">
-                <div className="text-xs font-medium text-zinc-700 dark:text-zinc-300">当前本机各类数据统计</div>
-                <div className="grid grid-cols-2 gap-1.5 text-xs text-zinc-600 sm:grid-cols-3 dark:text-zinc-400">
-                  <div>母简历修订：{backupCounts.revisions}（{backupCounts.facts} 段）</div>
-                  <div>目标岗位：{backupCounts.jobs}</div>
-                  <div>岗位草稿：{backupCounts.drafts}</div>
-                  <div>已定稿件：{backupCounts.finals}</div>
-                  <div>投递台账：{backupCounts.applications}</div>
-                  <div>发现岗位：{backupCounts.discoveredJobs}（收藏 {backupCounts.shortlistedJobs}）</div>
-                  <div>投递队列：{backupCounts.deliveryQueue}</div>
-                  <div>参考素材：{backupCounts.referenceMaterials}</div>
-                  <div>求职方向：{backupCounts.targetDirections}（自定义 {backupCounts.customDirections}）</div>
-                  <div>技能成长：{backupCounts.skillsGrowth}</div>
-                  <div>搜岗规则：{backupCounts.hasDiscoverySettings ? '已配置' : '默认'}</div>
-                </div>
-                <div className="flex flex-wrap gap-2 pt-2">
-                  <Button size="sm" disabled={busy} onClick={() => void exportBackup('bundle')}>
-                    导出全量备份（含全部求职数据）
-                  </Button>
-                  <Button variant="outline" size="sm" disabled={busy || !master} onClick={() => void exportBackup('master')}>
-                    仅备份母简历
-                  </Button>
-                  <Button variant="outline" size="sm" disabled={busy} onClick={() => restoreInput.current?.click()}>
-                    选择备份文件恢复…
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {pendingRestore && (
-              <div className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/50 p-3 dark:border-sky-900 dark:bg-sky-950/30">
-                <div className="text-xs font-semibold text-sky-900 dark:text-sky-200">
-                  待恢复备份文件：{pendingRestore.fileName}（{pendingRestore.isBundle ? '全量备份' : '母简历备份'}）
-                </div>
-                <div className="grid grid-cols-2 gap-1.5 text-xs text-zinc-700 sm:grid-cols-3 dark:text-zinc-300">
-                  <div>母简历修订：{pendingRestore.counts.revisions ?? 0}（{pendingRestore.counts.facts ?? 0} 段）</div>
-                  {pendingRestore.isBundle && (
-                    <>
-                      <div>目标岗位：{pendingRestore.counts.jobs ?? 0}</div>
-                      <div>岗位草稿：{pendingRestore.counts.drafts ?? 0}</div>
-                      <div>已定稿件：{pendingRestore.counts.finals ?? 0}</div>
-                      <div>投递台账：{pendingRestore.counts.applications ?? 0}</div>
-                      <div>
-                        发现岗位：{pendingRestore.counts.discoveredJobs ?? 0}（收藏 {pendingRestore.counts.shortlistedJobs ?? 0}）
-                      </div>
-                      <div>投递队列：{pendingRestore.counts.deliveryQueue ?? 0}</div>
-                      <div>参考素材：{pendingRestore.counts.referenceMaterials ?? 0}</div>
-                      <div>
-                        求职方向：{pendingRestore.counts.targetDirections ?? 0}（自定义 {pendingRestore.counts.customDirections ?? 0}）
-                      </div>
-                      <div>技能成长：{pendingRestore.counts.skillsGrowth ?? 0}</div>
-                      <div>搜岗规则：{pendingRestore.counts.hasDiscoverySettings ? '含配置' : '无'}</div>
-                    </>
-                  )}
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {pendingRestore.isBundle && (
-                    <Button size="sm" disabled={busy} onClick={() => void executeRestore('all')}>
-                      确认恢复全部工作台数据
-                    </Button>
-                  )}
-                  <Button
-                    variant={pendingRestore.isBundle ? 'outline' : 'default'}
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => void executeRestore('master')}
-                  >
-                    仅恢复母简历历史
-                  </Button>
-                  <Button variant="ghost" size="sm" disabled={busy} onClick={() => setPendingRestore(null)}>
-                    取消选择
-                  </Button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
     </div>
   );
 }
@@ -1485,6 +1390,7 @@ function FactRow({
   const open = expanded === fact.id;
   const editing = edit?.id === fact.id;
   const isHighlighted = Boolean(highlightedFactId && highlightedFactId === fact.id);
+  useDirtyForm(`master-fact-${fact.id}`, editing);
 
   return (
     <div
@@ -1578,9 +1484,6 @@ function FactRow({
                   AI 优化
                 </Button>
               )}
-              <Button variant="ghost" size="icon-xs" title={open ? '收起来源' : '查看来源'} onClick={() => onExpand(open ? null : fact.id)}>
-                {open ? '▲' : '▼'}
-              </Button>
               <Button variant="ghost" size="icon-xs" title="修改这段文字" onClick={() => onEdit({ id: fact.id, text: fact.text })}>
                 ✎
               </Button>
@@ -1589,9 +1492,24 @@ function FactRow({
                   {fact.confirmed ? '✓' : '○'}
                 </Button>
               )}
-              <Button variant="ghost" size="icon-xs" title="从母简历隐藏（可恢复）" onClick={() => onHide(fact)}>
-                ×
-              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="icon-xs" title="更多操作">
+                    <MoreHorizontal className="h-3.5 w-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => onExpand(open ? null : fact.id)}>
+                    {open ? '收起来源与交付标注' : '查看来源与交付标注'}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    className="text-rose-600 focus:text-rose-600 dark:text-rose-400"
+                    onSelect={() => onHide(fact)}
+                  >
+                    从母简历隐藏（可恢复）
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
           </div>
           {optimizing && (

@@ -1,6 +1,12 @@
 import { and, desc, eq } from 'drizzle-orm';
 import { db, dbReady } from '@/lib/db';
-import { careerApplications, careerDrafts, careerFinals, careerJobs } from '@/lib/db/schema-career';
+import {
+  careerApplications,
+  careerDiscoveredJobs,
+  careerDrafts,
+  careerFinals,
+  careerJobs,
+} from '@/lib/db/schema-career';
 
 export type ApplicationStatus =
   | 'pending'
@@ -44,6 +50,8 @@ export interface ApplicationDebrief {
   weakPoints: string[];
   missingSkills: string[];
   reflections: string;
+  nextActionAt?: string | null;
+  nextActionNote?: string;
 }
 
 export interface ApplicationView {
@@ -91,11 +99,57 @@ function cleanStringList(raw: unknown): string[] {
 
 export function normalizeDebrief(raw: unknown): ApplicationDebrief {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const nextActionAt =
+    typeof obj.nextActionAt === 'string' && obj.nextActionAt.trim()
+      ? obj.nextActionAt.trim()
+      : null;
+  const nextActionNote =
+    typeof obj.nextActionNote === 'string' ? obj.nextActionNote.trim() : '';
   return {
     weakPoints: cleanStringList(obj.weakPoints),
     missingSkills: cleanStringList(obj.missingSkills),
     reflections: typeof obj.reflections === 'string' ? obj.reflections : '',
+    ...(nextActionAt ? { nextActionAt } : {}),
+    ...(nextActionNote ? { nextActionNote } : {}),
   };
+}
+
+async function syncLinkedDiscoveryStatus(
+  userId: string,
+  jobId: string,
+  status: ApplicationStatus | null,
+): Promise<void> {
+  try {
+    const linked = await db
+      .select({ id: careerDiscoveredJobs.id, status: careerDiscoveredJobs.status })
+      .from(careerDiscoveredJobs)
+      .where(and(eq(careerDiscoveredJobs.userId, userId), eq(careerDiscoveredJobs.linkedJobId, jobId)));
+    if (linked.length === 0) return;
+
+    const now = new Date();
+    for (const row of linked as Array<{ id: string; status: string }>) {
+      let nextDiscStatus: string | null = null;
+      if (status === null) {
+        if (row.status === 'applied' || row.status === 'greeted') {
+          nextDiscStatus = 'imported';
+        }
+      } else if (status === 'pending') {
+        nextDiscStatus = 'imported';
+      } else if (status === 'greeted') {
+        nextDiscStatus = 'greeted';
+      } else if (RESUME_SUBMITTED_STATUSES.has(status) || status === 'closed') {
+        nextDiscStatus = 'applied';
+      }
+      if (nextDiscStatus && nextDiscStatus !== row.status) {
+        await db
+          .update(careerDiscoveredJobs)
+          .set({ status: nextDiscStatus as typeof careerDiscoveredJobs.$inferInsert['status'], updatedAt: now })
+          .where(eq(careerDiscoveredJobs.id, row.id));
+      }
+    }
+  } catch {
+    // Non-fatal: keep application mutation resilient
+  }
 }
 
 export function computeFunnel(items: Array<{ status: ApplicationStatus }>): ApplicationFunnel {
@@ -253,6 +307,8 @@ export async function createApplication(
     })
     .returning();
 
+  await syncLinkedDiscoveryStatus(userId, job.id, status);
+
   const listing = await listApplications(userId);
   const found = listing.items.find((item) => item.id === inserted.id);
   if (!found) {
@@ -318,6 +374,10 @@ export async function updateApplication(
         weakPoints: patch.debrief.weakPoints ?? prevDebrief.weakPoints,
         missingSkills: patch.debrief.missingSkills ?? prevDebrief.missingSkills,
         reflections: patch.debrief.reflections ?? prevDebrief.reflections,
+        nextActionAt:
+          patch.debrief.nextActionAt !== undefined ? patch.debrief.nextActionAt : prevDebrief.nextActionAt,
+        nextActionNote:
+          patch.debrief.nextActionNote !== undefined ? patch.debrief.nextActionNote : prevDebrief.nextActionNote,
       })
     : prevDebrief;
 
@@ -333,6 +393,10 @@ export async function updateApplication(
     })
     .where(and(eq(careerApplications.id, id), eq(careerApplications.userId, userId)));
 
+  if (patch.status !== undefined) {
+    await syncLinkedDiscoveryStatus(userId, String(existing.jobId), nextStatus);
+  }
+
   const listing = await listApplications(userId);
   const found = listing.items.find((item) => item.id === id);
   if (!found) {
@@ -343,7 +407,22 @@ export async function updateApplication(
 
 export async function deleteApplication(userId: string, id: string): Promise<void> {
   await dbReady;
+  const [existing] = await db
+    .select({ jobId: careerApplications.jobId })
+    .from(careerApplications)
+    .where(and(eq(careerApplications.id, id), eq(careerApplications.userId, userId)))
+    .limit(1);
   await db
     .delete(careerApplications)
     .where(and(eq(careerApplications.id, id), eq(careerApplications.userId, userId)));
+  if (existing?.jobId) {
+    const remaining = await db
+      .select({ id: careerApplications.id })
+      .from(careerApplications)
+      .where(and(eq(careerApplications.jobId, existing.jobId), eq(careerApplications.userId, userId)))
+      .limit(1);
+    if (remaining.length === 0) {
+      await syncLinkedDiscoveryStatus(userId, String(existing.jobId), null);
+    }
+  }
 }

@@ -36,6 +36,122 @@ interface DomExtractPayload {
   jobs?: LiveJobRecord[];
 }
 
+export function isWindowAlive(win: BrowserWindow | null | undefined): win is BrowserWindow {
+  if (!win) return false;
+  try {
+    return !win.isDestroyed() && Boolean(win.webContents) && !win.webContents.isDestroyed();
+  } catch {
+    return false;
+  }
+}
+
+export function isDestroyedWindowError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /Object has been destroyed|Render frame was disposed|WebContents.*destroyed|Target closed/i.test(
+    msg,
+  );
+}
+
+function safeFocusWindow(win: BrowserWindow | null | undefined): void {
+  if (!isWindowAlive(win)) return;
+  try {
+    win.focus();
+  } catch {
+    // Ignore focus error if window closed concurrently
+  }
+}
+
+async function safeExecuteJs<T>(win: BrowserWindow, script: string): Promise<T> {
+  if (!isWindowAlive(win)) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  try {
+    return (await win.webContents.executeJavaScript(script, true)) as T;
+  } catch (err) {
+    if (isDestroyedWindowError(err) || !isWindowAlive(win)) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    throw err;
+  }
+}
+
+async function renderWindowStatusCard(
+  win: BrowserWindow,
+  opts: {
+    title: string;
+    detail: string;
+    targetUrl?: string;
+    isError?: boolean;
+  },
+): Promise<void> {
+  if (!win) return;
+  try {
+    if (win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) return;
+  } catch {
+    return;
+  }
+
+  const retryUrl = opts.targetUrl && /^https?:\/\//i.test(opts.targetUrl) ? opts.targetUrl : '';
+  try {
+    const currentUrl = win.webContents.getURL();
+    if (currentUrl !== 'about:blank') {
+      await win.webContents.loadURL('about:blank').catch(() => {});
+    }
+    if (!isWindowAlive(win)) return;
+    await win.webContents.executeJavaScript(
+      `(() => {
+        const title = ${JSON.stringify(opts.title)};
+        const detail = ${JSON.stringify(opts.detail)};
+        const retryUrl = ${JSON.stringify(retryUrl)};
+        const isError = ${JSON.stringify(Boolean(opts.isError))};
+        document.title = title;
+        document.body.style.margin = '0';
+        document.body.style.fontFamily = '"Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
+        document.body.style.background = '#f8fafc';
+        document.body.style.color = '#0f172a';
+        document.body.innerHTML = '';
+
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;';
+
+        const card = document.createElement('div');
+        card.style.cssText = 'max-width:520px;width:100%;background:#ffffff;border:1px solid ' + (isError ? '#fecaca' : '#e2e8f0') + ';border-radius:16px;padding:24px;box-shadow:0 4px 20px rgba(15,23,42,0.06);';
+
+        const h1 = document.createElement('h1');
+        h1.textContent = title;
+        h1.style.cssText = 'margin:0 0 12px;font-size:18px;font-weight:600;color:' + (isError ? '#b91c1c' : '#0f172a') + ';';
+
+        const p = document.createElement('pre');
+        p.textContent = detail;
+        p.style.cssText = 'margin:0;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:13px;line-height:1.6;color:#475569;';
+
+        card.appendChild(h1);
+        card.appendChild(p);
+
+        if (retryUrl) {
+          const actions = document.createElement('div');
+          actions.style.cssText = 'margin-top:18px;display:flex;gap:10px;align-items:center;';
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = '重新加载页面';
+          btn.style.cssText = 'background:#0f172a;color:#ffffff;border:none;border-radius:8px;padding:8px 16px;font-size:13px;font-weight:500;cursor:pointer;';
+          btn.addEventListener('click', () => {
+            location.href = retryUrl;
+          });
+          actions.appendChild(btn);
+          card.appendChild(actions);
+        }
+
+        wrap.appendChild(card);
+        document.body.appendChild(wrap);
+      })()`,
+      true,
+    );
+  } catch {
+    // Best-effort status card; never throw if window closed concurrently
+  }
+}
+
 function randomDelayMs(minMs: number, maxMs: number): number {
   return minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs));
 }
@@ -55,14 +171,6 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
-}
-
-interface PassiveApiCaptureController {
-  getCapturedJobs: () => LiveJobRecord[];
-  getDetailPatch: (externalId?: string) => Partial<LiveJobRecord> | undefined;
-  getAuthStatus: () => 'login_required' | 'challenge' | null;
-  flush: () => Promise<void>;
-  stop: () => Promise<void>;
 }
 
 function applyJobPatch(job: LiveJobRecord, patch: Partial<LiveJobRecord>): boolean {
@@ -108,166 +216,12 @@ function applyJobPatch(job: LiveJobRecord, patch: Partial<LiveJobRecord>): boole
   return enrichedJd;
 }
 
-async function attachPassiveApiCapture(
-  win: BrowserWindow,
-  adapter: LiveDiscoveryAdapter,
-): Promise<PassiveApiCaptureController> {
-  const capturedMap = new Map<string, LiveJobRecord>();
-  const detailPatches = new Map<string, Partial<LiveJobRecord>>();
-  let authStatus: 'login_required' | 'challenge' | null = null;
-  const inflight = new Set<Promise<void>>();
-
-  const patterns = adapter.apiUrlPatterns ?? [];
-  if (patterns.length === 0 || (!adapter.parseApiResponse && !adapter.parseDetailApiResponse)) {
-    return {
-      getCapturedJobs: () => [],
-      getDetailPatch: () => undefined,
-      getAuthStatus: () => null,
-      flush: async () => {},
-      stop: async () => {},
-    };
-  }
-
-  const wc = win.webContents;
-  const pendingRequests = new Map<string, string>();
-  let attachedByUs = false;
-  let active = false;
-
-  const processResponseBody = async (requestId: string, url: string) => {
-    try {
-      if (win.isDestroyed()) return;
-      const res = (await wc.debugger.sendCommand('Network.getResponseBody', {
-        requestId,
-      })) as { body?: string; base64Encoded?: boolean };
-      const raw = res?.base64Encoded
-        ? Buffer.from(res.body ?? '', 'base64').toString('utf8')
-        : (res?.body ?? '');
-      if (!raw) return;
-      const body = JSON.parse(raw) as unknown;
-
-      if (adapter.parseApiResponse) {
-        const parsed = adapter.parseApiResponse(url, body);
-        if (parsed) {
-          if (parsed.status === 'login_required' || parsed.status === 'challenge') {
-            authStatus = parsed.status;
-          }
-          for (const item of parsed.jobs) {
-            const key = item.externalId || item.url || `${item.company}::${item.title}`;
-            const prev = capturedMap.get(key);
-            capturedMap.set(key, prev ? mergeLiveJob(prev, item) : item);
-          }
-        }
-      }
-
-      if (adapter.parseDetailApiResponse) {
-        const detail = adapter.parseDetailApiResponse(url, body);
-        if (detail) {
-          if (detail.status === 'login_required' || detail.status === 'challenge') {
-            authStatus = detail.status;
-          }
-          const key = detail.externalId || detail.patch.externalId;
-          if (key) {
-            const prev = detailPatches.get(key) ?? {};
-            const prevJd = (prev.jd ?? '').trim();
-            const nextJd = (detail.patch.jd ?? '').trim();
-            detailPatches.set(key, {
-              ...prev,
-              ...detail.patch,
-              ...(prevJd.length > nextJd.length ? { jd: prevJd } : {}),
-            });
-          }
-        }
-      }
-    } catch {
-      // Passive capture is best-effort; fallback DOM/card fetch remains active
-    }
-  };
-
-  const onMessage = (_event: unknown, method: string, params: Record<string, unknown>) => {
-    if (!active) return;
-    if (method === 'Network.responseReceived') {
-      const requestId = typeof params.requestId === 'string' ? params.requestId : '';
-      const response = (params.response && typeof params.response === 'object'
-        ? params.response
-        : {}) as Record<string, unknown>;
-      const url = typeof response.url === 'string' ? response.url : '';
-      const status = typeof response.status === 'number' ? response.status : 0;
-      if (requestId && url && status >= 200 && status < 400 && patterns.some((p) => url.includes(p))) {
-        if (pendingRequests.size > 200) {
-          const oldest = pendingRequests.keys().next().value;
-          if (oldest) pendingRequests.delete(oldest);
-        }
-        pendingRequests.set(requestId, url);
-      }
-    } else if (method === 'Network.loadingFinished') {
-      const requestId = typeof params.requestId === 'string' ? params.requestId : '';
-      const url = pendingRequests.get(requestId);
-      if (url) {
-        pendingRequests.delete(requestId);
-        const task = processResponseBody(requestId, url).finally(() => {
-          inflight.delete(task);
-        });
-        inflight.add(task);
-      }
-    } else if (method === 'Network.loadingFailed') {
-      const requestId = typeof params.requestId === 'string' ? params.requestId : '';
-      if (requestId) pendingRequests.delete(requestId);
-    }
-  };
-
-  try {
-    if (!wc.debugger.isAttached()) {
-      wc.debugger.attach('1.3');
-      attachedByUs = true;
-    }
-    wc.debugger.on('message', onMessage);
-    await wc.debugger.sendCommand('Network.enable', {});
-    active = true;
-  } catch {
-    wc.debugger.removeListener('message', onMessage);
-    if (attachedByUs && wc.debugger.isAttached()) {
-      try {
-        wc.debugger.detach();
-      } catch {}
-    }
-    attachedByUs = false;
-    active = false;
-  }
-
-  return {
-    getCapturedJobs: () => Array.from(capturedMap.values()),
-    getDetailPatch: (externalId?: string) => (externalId ? detailPatches.get(externalId) : undefined),
-    getAuthStatus: () => authStatus,
-    flush: async () => {
-      if (inflight.size > 0) {
-        await Promise.allSettled(Array.from(inflight));
-      }
-    },
-    stop: async () => {
-      active = false;
-      pendingRequests.clear();
-      try {
-        wc.debugger.removeListener('message', onMessage);
-      } catch {}
-      if (inflight.size > 0) {
-        await Promise.allSettled(Array.from(inflight));
-      }
-      if (!win.isDestroyed() && attachedByUs) {
-        try {
-          await wc.debugger.sendCommand('Network.disable', {}).catch(() => {});
-        } catch {}
-        try {
-          if (wc.debugger.isAttached()) wc.debugger.detach();
-        } catch {}
-      }
-    },
-  };
-}
-
 export class DiscoveryManager {
   private win: BrowserWindow | null = null;
   private activePlatform = 'boss';
   private abortController: AbortController | null = null;
+  private activeLoadUrlDepth = 0;
+  private suppressPopupNavigation = false;
   private emitProgress: (event: DiscoveryProgressEvent) => void;
 
   constructor(options: { onProgress?: (event: DiscoveryProgressEvent) => void } = {}) {
@@ -283,10 +237,13 @@ export class DiscoveryManager {
   }
 
   private ensureWindow(adapter: LiveDiscoveryAdapter): BrowserWindow {
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.setTitle(`岗位采集浏览窗 · ${adapter.name}`);
+    if (isWindowAlive(this.win)) {
+      try {
+        this.win.setTitle(`岗位采集浏览窗 · ${adapter.name}`);
+      } catch {}
       return this.win;
     }
+    this.win = null;
 
     const ses = this.getSession();
     const created = new BrowserWindow({
@@ -295,6 +252,7 @@ export class DiscoveryManager {
       minWidth: 760,
       minHeight: 540,
       show: true,
+      backgroundColor: '#f8fafc',
       autoHideMenuBar: true,
       title: `岗位采集浏览窗 · ${adapter.name}`,
       webPreferences: {
@@ -312,9 +270,13 @@ export class DiscoveryManager {
     const wc = created.webContents;
     wc.setUserAgent(websiteUserAgent(wc.getUserAgent()));
 
-    // Keep target=_blank job detail links inside the same controlled discovery window
+    // Keep target=_blank job detail links inside the same controlled discovery window,
+    // except during automated list-card enrichment where clicking a card must not navigate away.
     wc.setWindowOpenHandler(({ url }) => {
-      if (/^https?:\/\//i.test(url)) {
+      if (this.suppressPopupNavigation) {
+        return { action: 'deny' };
+      }
+      if (/^https?:\/\//i.test(url) && isWindowAlive(created)) {
         void wc.loadURL(url).catch(() => {});
       }
       return { action: 'deny' };
@@ -323,16 +285,65 @@ export class DiscoveryManager {
     wc.on('will-navigate', (event, url) => {
       if (!/^https?:\/\//i.test(url) && url !== 'about:blank') {
         event.preventDefault();
+        return;
+      }
+      if (this.suppressPopupNavigation) {
+        let cur = '';
+        try {
+          cur = wc.getURL() || '';
+        } catch {
+          cur = '';
+        }
+        const onDetail = /\/job_detail\/|\/job\/\d+\.shtml/i.test(cur);
+        const targetDetail = /\/job_detail\/|\/job\/\d+\.shtml/i.test(url);
+        if (!onDetail && targetDetail) {
+          event.preventDefault();
+        }
       }
     });
     wc.on('will-attach-webview', (event) => {
       event.preventDefault();
     });
 
+    // Surface idle navigation errors / renderer crashes cleanly instead of leaving a white window
+    wc.on('did-fail-load', (_e, code, desc, failedUrl, isMainFrame) => {
+      if (!isMainFrame || code === -3 || this.activeLoadUrlDepth > 0) return;
+      if (!failedUrl || failedUrl === 'about:blank') return;
+      console.error(`[discovery] idle main-frame load failed (${code}): ${desc} url=${failedUrl}`);
+      void renderWindowStatusCard(created, {
+        title: '招聘页面加载失败',
+        detail: `页面加载失败（${code}: ${desc || '网络或连接异常'}）\n目标地址：${failedUrl}`,
+        targetUrl: failedUrl,
+        isError: true,
+      });
+    });
+
+    wc.on('render-process-gone', (_e, details) => {
+      if (this.activeLoadUrlDepth > 0) return;
+      console.error('[discovery] renderer process gone:', details?.reason);
+      const failedUrl = (() => {
+        try {
+          return isWindowAlive(created) ? created.webContents.getURL() : '';
+        } catch {
+          return '';
+        }
+      })();
+      void renderWindowStatusCard(created, {
+        title: '浏览窗页面渲染中断',
+        detail: `采集浏览窗渲染进程异常退出（${details?.reason || 'unknown'}），请点击下方按钮重试。`,
+        targetUrl: /^https?:\/\//i.test(failedUrl) ? failedUrl : undefined,
+        isError: true,
+      });
+    });
+
     created.on('closed', () => {
       if (this.win === created) {
         this.win = null;
+      }
+      try {
         this.abortSearch();
+      } catch {
+        // Never allow abort cleanup to throw inside BrowserWindow 'closed'
       }
     });
 
@@ -348,43 +359,175 @@ export class DiscoveryManager {
     signal: AbortSignal,
     timeoutMs = 20000,
   ): Promise<void> {
-    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (signal.aborted || !isWindowAlive(win)) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const wc = win.webContents;
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const done = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-        wc.removeListener('did-finish-load', onLoad);
-        wc.removeListener('did-fail-load', onFail);
-        fn();
-      };
-      const onLoad = () => done(resolve);
-      const onFail = (_e: unknown, code: number, desc: string, _url: string, isMainFrame: boolean) => {
-        // -3 = ERR_ABORTED (normal on redirect/cancel)
-        if (!isMainFrame || code === -3) return;
-        done(() => reject(new Error(`页面加载失败（${code}: ${desc}）`)));
-      };
-      const onAbort = () => done(() => reject(new DOMException('Aborted', 'AbortError')));
-      const timer = setTimeout(() => done(resolve), timeoutMs);
+    this.activeLoadUrlDepth += 1;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let domSettleTimer: ReturnType<typeof setTimeout> | null = null;
 
-      signal.addEventListener('abort', onAbort, { once: true });
-      wc.on('did-finish-load', onLoad);
-      wc.on('did-fail-load', onFail);
-      void wc.loadURL(url).catch((err) => {
-        // Ignore ERR_ABORTED from redirect chains
-        if (String(err).includes('ERR_ABORTED')) return;
-        done(() => reject(err));
+        const cleanup = () => {
+          clearTimeout(timer);
+          if (domSettleTimer) {
+            clearTimeout(domSettleTimer);
+            domSettleTimer = null;
+          }
+          signal.removeEventListener('abort', onAbort);
+          try {
+            if (!win.isDestroyed()) {
+              win.removeListener('closed', onClosed);
+            }
+          } catch {}
+          if (isWindowAlive(win)) {
+            try {
+              wc.removeListener('did-finish-load', onLoad);
+              wc.removeListener('dom-ready', onDomReady);
+              wc.removeListener('did-fail-load', onFail);
+              wc.removeListener('render-process-gone', onGone);
+            } catch {}
+          }
+        };
+
+        const done = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          fn();
+        };
+
+        const isTargetLoaded = () => {
+          if (!isWindowAlive(win)) return false;
+          let current = '';
+          try {
+            current = wc.getURL() || '';
+          } catch {
+            return false;
+          }
+          if (url === 'about:blank') return current === 'about:blank';
+          return Boolean(current && current !== 'about:blank');
+        };
+
+        const onLoad = () => {
+          if (!isTargetLoaded()) return;
+          done(resolve);
+        };
+
+        const onDomReady = () => {
+          if (settled || domSettleTimer || !isTargetLoaded()) return;
+          // Allow slow third-party beacons to finish without holding loadUrl for the full timeout
+          domSettleTimer = setTimeout(() => {
+            if (isWindowAlive(win)) {
+              done(resolve);
+            } else {
+              done(() => reject(new DOMException('Aborted', 'AbortError')));
+            }
+          }, 3500);
+        };
+
+        const onFail = (
+          _e: unknown,
+          code: number,
+          desc: string,
+          failedUrl: string,
+          isMainFrame: boolean,
+        ) => {
+          // -3 = ERR_ABORTED (normal on redirect/cancel)
+          if (!isMainFrame || code === -3) return;
+          const msg = `页面加载失败（${code}: ${desc || '网络或连接异常'}）`;
+          done(() => reject(new Error(msg)));
+          void renderWindowStatusCard(win, {
+            title: '招聘页面加载失败',
+            detail: `${msg}\n目标地址：${failedUrl || url}`,
+            targetUrl: url,
+            isError: true,
+          });
+        };
+
+        const onGone = (_e: unknown, details?: { reason?: string }) => {
+          const msg = `采集浏览窗渲染进程异常退出（${details?.reason || 'unknown'}）`;
+          done(() => reject(new Error(msg)));
+          void renderWindowStatusCard(win, {
+            title: '浏览窗页面渲染中断',
+            detail: msg,
+            targetUrl: url,
+            isError: true,
+          });
+        };
+
+        const onClosed = () => {
+          done(() => reject(new DOMException('Aborted', 'AbortError')));
+        };
+
+        const onAbort = () => {
+          done(() => reject(new DOMException('Aborted', 'AbortError')));
+        };
+
+        const timer = setTimeout(() => {
+          if (isTargetLoaded()) {
+            done(resolve);
+          } else {
+            const sec = Math.max(1, Math.round(timeoutMs / 1000));
+            done(() => reject(new Error(`页面加载超时（>${sec}s），目标网址未响应`)));
+            void renderWindowStatusCard(win, {
+              title: '招聘页面加载超时',
+              detail: `在 ${sec} 秒内未收到页面响应，请检查网络连接、代理设置或登录状态后重试。\n目标地址：${url}`,
+              targetUrl: url,
+              isError: true,
+            });
+          }
+        }, timeoutMs);
+
+        signal.addEventListener('abort', onAbort, { once: true });
+        win.once('closed', onClosed);
+        wc.on('did-finish-load', onLoad);
+        wc.on('dom-ready', onDomReady);
+        wc.on('did-fail-load', onFail);
+        wc.once('render-process-gone', onGone);
+
+        try {
+          void wc.loadURL(url).catch((err) => {
+            // Ignore ERR_ABORTED from redirect chains
+            if (String(err).includes('ERR_ABORTED')) return;
+            if (isDestroyedWindowError(err) || !isWindowAlive(win)) {
+              done(() => reject(new DOMException('Aborted', 'AbortError')));
+              return;
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            done(() => reject(new Error(`页面加载失败（${msg}）`)));
+            void renderWindowStatusCard(win, {
+              title: '招聘页面加载失败',
+              detail: `${msg}\n目标地址：${url}`,
+              targetUrl: url,
+              isError: true,
+            });
+          });
+        } catch (err) {
+          if (isDestroyedWindowError(err) || !isWindowAlive(win)) {
+            done(() => reject(new DOMException('Aborted', 'AbortError')));
+          } else {
+            done(() => reject(err));
+          }
+        }
       });
-    });
+    } finally {
+      this.activeLoadUrlDepth = Math.max(0, this.activeLoadUrlDepth - 1);
+    }
   }
 
   async getSessionStatus(platforms: string[]): Promise<PlatformSessionInfo[]> {
     const ses = this.getSession();
-    const windowOpen = Boolean(this.win && !this.win.isDestroyed());
-    const currentUrl = windowOpen ? this.win?.webContents.getURL() : undefined;
+    const windowOpen = isWindowAlive(this.win);
+    let currentUrl: string | undefined;
+    if (windowOpen && this.win) {
+      try {
+        currentUrl = this.win.webContents.getURL();
+      } catch {
+        currentUrl = undefined;
+      }
+    }
 
     const results: PlatformSessionInfo[] = [];
     for (const platform of platforms) {
@@ -417,19 +560,39 @@ export class DiscoveryManager {
   }
 
   async openLoginWindow(input: { platform: string; url?: string }): Promise<PlatformSessionInfo> {
+    this.abortSearch();
+    const controller = new AbortController();
+    this.abortController = controller;
+
     const adapter = resolveAdapter(input.platform, { baseUrl: input.url });
     this.activePlatform = adapter.id;
     const win = this.ensureWindow(adapter);
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
+    if (isWindowAlive(win)) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      safeFocusWindow(win);
+    }
 
     const target = input.url || adapter.loginUrl;
+    let loadError: string | undefined;
     if (target) {
-      await win.webContents.loadURL(target).catch(() => {});
+      try {
+        await this.loadUrl(win, target, controller.signal, 18000);
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError') && !isDestroyedWindowError(err)) {
+          loadError = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        if (this.abortController === controller) {
+          this.abortController = null;
+        }
+      }
+    } else if (this.abortController === controller) {
+      this.abortController = null;
     }
+
     const [status] = await this.getSessionStatus([adapter.id]);
-    return status;
+    return loadError ? { ...status, loadError } : status;
   }
 
   async clearSession(platform: string): Promise<void> {
@@ -448,8 +611,14 @@ export class DiscoveryManager {
   }
 
   abortSearch(): void {
-    this.abortController?.abort();
+    const prev = this.abortController;
     this.abortController = null;
+    if (!prev) return;
+    try {
+      prev.abort();
+    } catch {
+      // Never throw during abort cleanup
+    }
   }
 
   private async extractListWithWait(
@@ -462,11 +631,10 @@ export class DiscoveryManager {
     let last: DomExtractPayload = { jobs: [] };
 
     while (Date.now() < deadline) {
-      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      const snapshot = (await win.webContents.executeJavaScript(
-        adapter.listExtractionScript(),
-        true,
-      )) as DomExtractPayload;
+      if (signal.aborted || !isWindowAlive(win)) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const snapshot = await safeExecuteJs<DomExtractPayload>(win, adapter.listExtractionScript());
       last = snapshot ?? { jobs: [] };
       if (detectChallengeText(last.title ?? '', last.url ?? '', last.bodySample ?? '')) {
         return last;
@@ -487,7 +655,6 @@ export class DiscoveryManager {
     adapter: LiveDiscoveryAdapter,
     jobs: LiveJobRecord[],
     signal: AbortSignal,
-    capture?: PassiveApiCaptureController,
   ): Promise<{
     enrichedCount: number;
     haltedBy: 'challenge' | 'circuit_broken' | null;
@@ -507,16 +674,15 @@ export class DiscoveryManager {
     let lastInlineJd = '';
     const warnings: string[] = [];
 
+    this.suppressPopupNavigation = true;
+    try {
     for (let i = 0; i < jobs.length; i++) {
-      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (signal.aborted || !isWindowAlive(win)) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       const job = jobs[i];
 
-      // Step A: Apply passive detail API capture (e.g., job/detail.json) if already received
-      const passivePatch = capture?.getDetailPatch(job.externalId);
-      if (passivePatch) {
-        applyJobPatch(job, passivePatch);
-      }
-      if (job.jd && job.jd.trim().length > 40) {
+      if (job.jd && job.jd.trim().length > 40 && Boolean(job.salary?.trim())) {
         enrichedCount += 1;
         consecutiveFailures = 0;
         lastInlineJd = job.jd.trim();
@@ -536,8 +702,13 @@ export class DiscoveryManager {
 
       let enrichedThisJob = false;
 
-      // Step B: For split-pane search pages (e.g., BOSS), gently click visible card and read rendered detail / passive JSON
-      const currentUrl = win.isDestroyed() ? '' : win.webContents.getURL();
+      // Step A: For split-pane search pages (e.g., BOSS), gently click visible card and read rendered detail
+      let currentUrl = '';
+      try {
+        currentUrl = isWindowAlive(win) ? win.webContents.getURL() : '';
+      } catch {
+        currentUrl = '';
+      }
       const onListPage = !(adapter.isDetailPageUrl?.(currentUrl) ?? false);
       if (
         onListPage &&
@@ -546,48 +717,37 @@ export class DiscoveryManager {
       ) {
         await sleepAbortable(randomDelayMs(900, 1500), signal);
         try {
-          const selectRes = (await win.webContents.executeJavaScript(
+          const selectRes = await safeExecuteJs<{ clicked?: boolean } | null>(
+            win,
             adapter.selectCardForInlineDetailScript(job),
-            true,
-          )) as { clicked?: boolean } | null;
+          );
 
           if (selectRes?.clicked) {
             const pollDeadline = Date.now() + 2800;
             while (Date.now() < pollDeadline) {
-              if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+              if (signal.aborted || !isWindowAlive(win)) {
+                throw new DOMException('Aborted', 'AbortError');
+              }
               await sleepAbortable(350, signal);
-              await capture?.flush();
 
-              const authState = capture?.getAuthStatus();
-              if (authState === 'challenge' || authState === 'login_required') {
-                warnings.push('平台返回安全验证或登录校验提示，已立即暂停详情补齐并保留已抓到的岗位卡片。');
-                return { enrichedCount, haltedBy: 'challenge', warnings };
-              }
-
-              const freshPatch = capture?.getDetailPatch(job.externalId);
-              if (freshPatch && applyJobPatch(job, freshPatch)) {
-                lastInlineJd = (job.jd ?? '').trim();
-                enrichedCount += 1;
-                consecutiveFailures = 0;
-                enrichedThisJob = true;
-                break;
-              }
-
-              const inlineRes = (await win.webContents.executeJavaScript(
+              const inlineRes = await safeExecuteJs<{
+                matched?: boolean;
+                jd?: string;
+                salary?: string;
+                city?: string;
+                company?: string;
+                experience?: string;
+                education?: string;
+                hrName?: string;
+                hrActive?: string;
+              } | null>(
+                win,
                 adapter.readInlineDetailScript({
                   previousJd: lastInlineJd,
                   expectedTitle: job.title,
                   expectedId: job.externalId,
                 }),
-                true,
-              )) as {
-                matched?: boolean;
-                jd?: string;
-                salary?: string;
-                city?: string;
-                hrName?: string;
-                hrActive?: string;
-              } | null;
+              );
 
               if (inlineRes?.matched && inlineRes.jd && inlineRes.jd.trim().length > 20) {
                 applyJobPatch(job, inlineRes);
@@ -601,26 +761,53 @@ export class DiscoveryManager {
           }
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          if (isDestroyedWindowError(err) || !isWindowAlive(win)) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
           lastFailureReason = err instanceof Error ? err.message : '页面分栏详情读取异常';
+        }
+      }
+
+      // If split-pane gave JD but DOM salary was PUA-obfuscated, try best-effort card API backfill
+      if (
+        enrichedThisJob &&
+        (!job.salary || job.sourceMeta?.salaryObfuscated) &&
+        adapter.enrichDetailScript &&
+        job.url
+      ) {
+        try {
+          const cardScript = adapter.enrichDetailScript(job.url, job);
+          if (cardScript !== 'null') {
+            const res = await safeExecuteJs<Record<string, unknown> | null>(win, cardScript);
+            if (res && (res.errorCode === 35 || res.errorCode === 36 || res.errorCode === 37)) {
+              warnings.push('平台返回安全验证或登录校验提示，已立即暂停详情补齐并保留已抓到的岗位卡片。');
+              return { enrichedCount, haltedBy: 'challenge', warnings };
+            }
+            if (res && typeof res.errorCode !== 'number' && !res.html) {
+              applyJobPatch(job, res as Partial<LiveJobRecord>);
+            }
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
         }
       }
 
       if (enrichedThisJob) continue;
 
-      // Step C: Fallback to direct detail API/HTML request (with securityId/lid tokens when present)
-      if (!adapter.enrichDetailScript || !job.url) {
+      // Step B: Fallback to direct detail API/HTML request (with securityId/lid tokens when present)
+      if (!adapter.enrichDetailScript || (!job.url && !job.externalId)) {
         consecutiveFailures += 1;
         lastFailureReason = lastFailureReason || '右侧分栏未返回岗位详情';
       } else {
         await sleepAbortable(randomDelayMs(1100, 2000), signal);
 
         try {
-          const script = adapter.enrichDetailScript(job.url, job);
+          const script = adapter.enrichDetailScript(job.url || '', job);
           if (script === 'null') {
             consecutiveFailures += 1;
             lastFailureReason = '缺少详情请求标识';
           } else {
-            const res = (await win.webContents.executeJavaScript(script, true)) as Record<string, unknown> | null;
+            const res = await safeExecuteJs<Record<string, unknown> | null>(win, script);
             if (!res) {
               consecutiveFailures += 1;
               lastFailureReason = '详情接口返回空响应';
@@ -631,7 +818,7 @@ export class DiscoveryManager {
               consecutiveFailures += 1;
               lastFailureReason = `详情接口错误码 ${res.errorCode}${res.errorMessage ? `（${String(res.errorMessage)}）` : ''}`;
             } else if (typeof res.html === 'string' && adapter.parseDetailHtml) {
-              if (detectChallengeText('', job.url, res.html.slice(0, 4000))) {
+              if (detectChallengeText('', job.url ?? '', res.html.slice(0, 4000))) {
                 warnings.push('详情请求触发人机验证，已立即暂停并保留已抓到的岗位卡片。');
                 return { enrichedCount, haltedBy: 'challenge', warnings };
               }
@@ -658,6 +845,9 @@ export class DiscoveryManager {
           }
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          if (isDestroyedWindowError(err) || !isWindowAlive(win)) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
           consecutiveFailures += 1;
           lastFailureReason = err instanceof Error ? err.message : '详情请求执行异常';
         }
@@ -671,6 +861,9 @@ export class DiscoveryManager {
     }
 
     return { enrichedCount, haltedBy: null, warnings };
+    } finally {
+      this.suppressPopupNavigation = false;
+    }
   }
 
   async runSearch(input: LiveSearchInput): Promise<LiveSearchResult> {
@@ -685,8 +878,10 @@ export class DiscoveryManager {
     const enrichDetails = input.enrichDetails !== false;
 
     const win = this.ensureWindow(adapter);
-    if (win.isMinimized()) win.restore();
-    win.show();
+    if (isWindowAlive(win)) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+    }
 
     if (!adapter.supportsKeywordSearch) {
       const target = input.customBaseUrl || adapter.loginUrl;
@@ -697,21 +892,52 @@ export class DiscoveryManager {
         collected: 0,
         enriched: 0,
       });
-      await this.loadUrl(win, target, signal).catch(() => {});
-      win.focus();
-      return {
-        status: 'ok',
-        platform: adapter.id,
-        jobs: [],
-        enrichedCount: 0,
-        message: `已打开 ${adapter.name} 浏览窗；该平台请手动搜岗后点击「抓取当前浏览页」导入岗位。`,
-        warnings: [],
-      };
+      try {
+        await this.loadUrl(win, target, signal);
+        safeFocusWindow(win);
+        return {
+          status: 'ok',
+          platform: adapter.id,
+          jobs: [],
+          enrichedCount: 0,
+          message: `已打开 ${adapter.name} 浏览窗；该平台请手动搜岗后点击「抓取当前浏览页」导入岗位。`,
+          warnings: [],
+        };
+      } catch (err) {
+        if ((err instanceof DOMException && err.name === 'AbortError') || isDestroyedWindowError(err) || !isWindowAlive(win)) {
+          return {
+            status: 'aborted',
+            platform: adapter.id,
+            jobs: [],
+            enrichedCount: 0,
+            message: '采集浏览窗已关闭或已手动停止实时采集。',
+            warnings: [],
+          };
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        this.emitProgress({
+          phase: 'error',
+          platform: adapter.id,
+          message: `打开页面失败：${msg}`,
+          collected: 0,
+          enriched: 0,
+        });
+        return {
+          status: 'error',
+          platform: adapter.id,
+          jobs: [],
+          enrichedCount: 0,
+          message: msg,
+          warnings: [],
+        };
+      } finally {
+        if (this.abortController === controller) {
+          this.abortController = null;
+        }
+      }
     }
 
-    let capture: PassiveApiCaptureController | null = null;
     try {
-      capture = await attachPassiveApiCapture(win, adapter);
       const searchUrl = adapter.buildSearchUrl({ keyword: input.keyword, city: input.city });
       this.emitProgress({
         phase: 'loading',
@@ -722,7 +948,6 @@ export class DiscoveryManager {
       });
       await this.loadUrl(win, searchUrl, signal);
       await sleepAbortable(1600, signal);
-      await capture.flush();
 
       this.emitProgress({
         phase: 'extracting',
@@ -733,11 +958,9 @@ export class DiscoveryManager {
       });
 
       let snap = await this.extractListWithWait(win, adapter, signal);
-      await capture.flush();
 
-      const apiAuth = capture.getAuthStatus();
-      if (apiAuth === 'challenge' || detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
-        win.focus();
+      if (detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
+        safeFocusWindow(win);
         this.emitProgress({
           phase: 'paused',
           platform: adapter.id,
@@ -763,15 +986,13 @@ export class DiscoveryManager {
           collectedMap.set(key, prev ? mergeLiveJob(prev, item) : item);
         }
       };
-      // Prefer clean passive JSON list data, merged with DOM fallback
-      pushJobs(capture.getCapturedJobs());
       pushJobs(snap.jobs ?? []);
 
       if (
         collectedMap.size === 0 &&
-        (apiAuth === 'login_required' || snap.hasLoginPrompt || /login|passport/i.test(snap.url ?? ''))
+        (snap.hasLoginPrompt || /login|passport/i.test(snap.url ?? ''))
       ) {
-        win.focus();
+        safeFocusWindow(win);
         this.emitProgress({
           phase: 'paused',
           platform: adapter.id,
@@ -789,26 +1010,43 @@ export class DiscoveryManager {
         };
       }
 
-      // Gently scroll at most 2 times if we still need more cards
-      for (let round = 0; round < 2 && collectedMap.size < maxCount && collectedMap.size > 0; round++) {
-        await win.webContents.executeJavaScript('window.scrollBy(0, Math.floor(window.innerHeight * 0.85))', true);
-        await sleepAbortable(randomDelayMs(1100, 1700), signal);
-        snap = await this.extractListWithWait(win, adapter, signal, 2500);
-        await capture.flush();
-        if (
-          capture.getAuthStatus() === 'challenge' ||
-          detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')
-        ) {
-          win.focus();
-          break;
+      // Gently scroll multiple rounds as needed to load virtualized list items up to maxCount
+      const maxScrollRounds = Math.min(6, Math.max(2, Math.ceil(maxCount / 8)));
+      let stagnantRounds = 0;
+      this.suppressPopupNavigation = true;
+      try {
+        for (let round = 0; round < maxScrollRounds && collectedMap.size < maxCount && collectedMap.size > 0; round++) {
+          const beforeSize = collectedMap.size;
+          await safeExecuteJs(
+            win,
+            `(() => {
+              const step = Math.floor(window.innerHeight * 0.85);
+              window.scrollBy(0, step);
+              const box = document.querySelector('.job-list-box, [class*="job-list"], [class*="left-list-box"]');
+              if (box && box.scrollHeight > box.clientHeight) box.scrollTop += step;
+            })()`,
+          );
+          await sleepAbortable(randomDelayMs(1100, 1700), signal);
+          snap = await this.extractListWithWait(win, adapter, signal, 2500);
+          if (detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
+            safeFocusWindow(win);
+            break;
+          }
+          pushJobs(snap.jobs ?? []);
+          if (collectedMap.size <= beforeSize) {
+            stagnantRounds += 1;
+            if (stagnantRounds >= 2) break;
+          } else {
+            stagnantRounds = 0;
+          }
         }
-        pushJobs(capture.getCapturedJobs());
-        pushJobs(snap.jobs ?? []);
+      } finally {
+        this.suppressPopupNavigation = false;
       }
 
       const jobs = Array.from(collectedMap.values()).slice(0, maxCount);
       if (jobs.length === 0) {
-        win.focus();
+        safeFocusWindow(win);
         return {
           status: 'login_required',
           platform: adapter.id,
@@ -819,22 +1057,16 @@ export class DiscoveryManager {
         };
       }
 
-      // Apply any detail patches already captured from initial page load (e.g. default first item)
-      for (const job of jobs) {
-        const patch = capture.getDetailPatch(job.externalId);
-        if (patch) applyJobPatch(job, patch);
-      }
-
       let enrichedCount = jobs.filter((j) => Boolean(j.jd && j.jd.trim().length > 20)).length;
       let warnings: string[] = [];
       let status: LiveSearchResult['status'] = 'ok';
       if (enrichDetails) {
-        const enrichRes = await this.enrichCollectedJobs(win, adapter, jobs, signal, capture);
+        const enrichRes = await this.enrichCollectedJobs(win, adapter, jobs, signal);
         enrichedCount = enrichRes.enrichedCount;
         warnings = enrichRes.warnings;
         if (enrichRes.haltedBy === 'challenge') {
           status = 'challenge';
-          win.focus();
+          safeFocusWindow(win);
         } else if (enrichRes.haltedBy === 'circuit_broken') {
           status = 'circuit_broken';
         }
@@ -858,13 +1090,24 @@ export class DiscoveryManager {
         warnings,
       };
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        isDestroyedWindowError(err) ||
+        !isWindowAlive(win)
+      ) {
+        this.emitProgress({
+          phase: 'paused',
+          platform: adapter.id,
+          message: '采集浏览窗已关闭或已手动停止实时采集。',
+          collected: 0,
+          enriched: 0,
+        });
         return {
           status: 'aborted',
           platform: adapter.id,
           jobs: [],
           enrichedCount: 0,
-          message: '已手动停止实时采集。',
+          message: '采集浏览窗已关闭或已手动停止实时采集。',
           warnings: [],
         };
       }
@@ -885,9 +1128,6 @@ export class DiscoveryManager {
         warnings: [],
       };
     } finally {
-      if (capture) {
-        await capture.stop().catch(() => {});
-      }
       if (this.abortController === controller) {
         this.abortController = null;
       }
@@ -895,7 +1135,8 @@ export class DiscoveryManager {
   }
 
   async captureCurrentPage(input: LiveCaptureInput = {}): Promise<LiveSearchResult> {
-    if (!this.win || this.win.isDestroyed()) {
+    const win = this.win;
+    if (!isWindowAlive(win)) {
       return {
         status: 'error',
         platform: input.platform || this.activePlatform,
@@ -911,28 +1152,28 @@ export class DiscoveryManager {
     this.abortController = controller;
     const { signal } = controller;
 
-    const currentUrl = this.win.webContents.getURL();
+    let currentUrl = '';
+    try {
+      currentUrl = win.webContents.getURL();
+    } catch {
+      currentUrl = '';
+    }
     const detected = detectPlatformFromUrl(currentUrl) ?? input.platform ?? this.activePlatform;
     const adapter = resolveAdapter(detected, { baseUrl: input.customBaseUrl });
     const enrichDetails = input.enrichDetails !== false;
 
-    let capture: PassiveApiCaptureController | null = null;
     try {
       const preferDetail = adapter.isDetailPageUrl?.(currentUrl) ?? false;
-      if (enrichDetails && !preferDetail) {
-        capture = await attachPassiveApiCapture(this.win, adapter);
-      }
-
       let jobs: LiveJobRecord[] = [];
       let snap: DomExtractPayload = { jobs: [] };
 
       if (preferDetail) {
-        const detailSnap = (await this.win.webContents.executeJavaScript(
+        const detailSnap = await safeExecuteJs<DomExtractPayload>(
+          win,
           adapter.detailPageExtractionScript(),
-          true,
-        )) as DomExtractPayload;
+        );
         if (detectChallengeText(detailSnap?.title ?? '', detailSnap?.url ?? currentUrl, detailSnap?.bodySample ?? '')) {
-          this.win.focus();
+          safeFocusWindow(win);
           return {
             status: 'challenge',
             platform: adapter.id,
@@ -946,12 +1187,9 @@ export class DiscoveryManager {
       }
 
       if (jobs.length === 0) {
-        snap = (await this.win.webContents.executeJavaScript(
-          adapter.listExtractionScript(),
-          true,
-        )) as DomExtractPayload;
+        snap = await safeExecuteJs<DomExtractPayload>(win, adapter.listExtractionScript());
         if (detectChallengeText(snap?.title ?? '', snap?.url ?? currentUrl, snap?.bodySample ?? '')) {
-          this.win.focus();
+          safeFocusWindow(win);
           return {
             status: 'challenge',
             platform: adapter.id,
@@ -965,10 +1203,10 @@ export class DiscoveryManager {
       }
 
       if (jobs.length === 0 && !preferDetail) {
-        const detailSnap = (await this.win.webContents.executeJavaScript(
+        const detailSnap = await safeExecuteJs<DomExtractPayload>(
+          win,
           adapter.detailPageExtractionScript(),
-          true,
-        )) as DomExtractPayload;
+        );
         jobs = detailSnap?.jobs ?? [];
       }
 
@@ -986,13 +1224,12 @@ export class DiscoveryManager {
       let enrichedCount = jobs.filter((j) => Boolean(j.jd && j.jd.trim().length > 20)).length;
       let warnings: string[] = [];
       let status: LiveSearchResult['status'] = 'ok';
-      if (enrichDetails && jobs.some((j) => !j.jd || j.jd.length < 40)) {
+      if (enrichDetails && jobs.some((j) => !j.jd || j.jd.length < 40 || !j.salary)) {
         const res = await this.enrichCollectedJobs(
-          this.win,
+          win,
           adapter,
           jobs.slice(0, 30),
           signal,
-          capture ?? undefined,
         );
         enrichedCount = res.enrichedCount;
         warnings = res.warnings;
@@ -1018,13 +1255,17 @@ export class DiscoveryManager {
         warnings,
       };
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        isDestroyedWindowError(err) ||
+        !isWindowAlive(win)
+      ) {
         return {
           status: 'aborted',
           platform: adapter.id,
           jobs: [],
           enrichedCount: 0,
-          message: '已停止抓取。',
+          message: '采集浏览窗已关闭或已停止抓取。',
           warnings: [],
         };
       }
@@ -1037,9 +1278,6 @@ export class DiscoveryManager {
         warnings: [],
       };
     } finally {
-      if (capture) {
-        await capture.stop().catch(() => {});
-      }
       if (this.abortController === controller) {
         this.abortController = null;
       }
@@ -1056,11 +1294,14 @@ export class DiscoveryManager {
       };
     }
 
+    this.abortSearch();
     const adapter = resolveAdapter(req.platform);
     this.activePlatform = adapter.id;
     const win = this.ensureWindow(adapter);
-    if (win.isMinimized()) win.restore();
-    win.show();
+    if (isWindowAlive(win)) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+    }
 
     const controller = new AbortController();
     this.abortController = controller;
@@ -1068,13 +1309,13 @@ export class DiscoveryManager {
       await this.loadUrl(win, req.url, controller.signal, 20000);
       await sleepAbortable(1800, controller.signal);
 
-      const pageCheck = (await win.webContents.executeJavaScript(
+      const pageCheck = await safeExecuteJs<{ title?: string; url?: string; bodySample?: string }>(
+        win,
         `({ title: document.title, url: location.href, bodySample: (document.body?.innerText || '').slice(0, 6000) })`,
-        true,
-      )) as { title?: string; url?: string; bodySample?: string };
+      );
 
       if (detectChallengeText(pageCheck?.title ?? '', pageCheck?.url ?? req.url, pageCheck?.bodySample ?? '')) {
-        win.focus();
+        safeFocusWindow(win);
         return {
           outcome: 'paused_challenge',
           faultCode: 'challenge',
@@ -1083,12 +1324,12 @@ export class DiscoveryManager {
         };
       }
 
-      const raw = (await win.webContents.executeJavaScript(buildDeliveryScript(req), true)) as {
+      const raw = await safeExecuteJs<{
         outcome?: ElectronDeliveryResult['outcome'];
         deliveryAction?: ElectronDeliveryResult['deliveryAction'];
         faultCode?: string;
         message?: string;
-      } | null;
+      } | null>(win, buildDeliveryScript(req));
 
       const outcome = raw?.outcome ?? 'failed';
       const faultCode = raw?.faultCode;
@@ -1098,7 +1339,7 @@ export class DiscoveryManager {
         outcome === 'paused_challenge' ||
         faultCode === 'login_required'
       ) {
-        win.focus();
+        safeFocusWindow(win);
       }
 
       return {
@@ -1109,12 +1350,16 @@ export class DiscoveryManager {
         message: raw?.message ?? '执行完成',
       };
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        isDestroyedWindowError(err) ||
+        !isWindowAlive(win)
+      ) {
         return {
           outcome: 'skipped',
           faultCode: 'aborted',
           faultScope: 'queue',
-          message: '已手动停止队列执行',
+          message: '采集浏览窗已关闭或已手动停止队列执行',
         };
       }
       return {
@@ -1132,9 +1377,14 @@ export class DiscoveryManager {
 
   dispose(): void {
     this.abortSearch();
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.destroy();
-    }
+    const current = this.win;
     this.win = null;
+    try {
+      if (current && !current.isDestroyed()) {
+        current.destroy();
+      }
+    } catch {
+      // Ignore already-destroyed window during app shutdown
+    }
   }
 }

@@ -18,8 +18,13 @@ export function registerDiscoveryIpc(
 ): void {
   manager.setProgressListener((event: DiscoveryProgressEvent) => {
     const win = getMainWindow();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send('jade:discovery:progress', event);
+    if (!win) return;
+    try {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('jade:discovery:progress', event);
+      }
+    } catch {
+      // Ignore transient IPC errors if main window is closing or disposed
     }
   });
 

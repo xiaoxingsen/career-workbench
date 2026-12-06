@@ -107,26 +107,6 @@ export function DiscoveryVisualBoard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-border bg-muted/50 p-0.5 text-xs">
-            <button
-              type="button"
-              onClick={() => onViewModeChange('list')}
-              className={`rounded-md px-2.5 py-1 ${
-                viewMode === 'list' ? 'bg-background font-medium text-foreground shadow-xs' : 'text-muted-foreground'
-              }`}
-            >
-              紧凑列表
-            </button>
-            <button
-              type="button"
-              onClick={() => onViewModeChange('cards')}
-              className={`rounded-md px-2.5 py-1 ${
-                viewMode === 'cards' ? 'bg-background font-medium text-foreground shadow-xs' : 'text-muted-foreground'
-              }`}
-            >
-              4维卡片视图
-            </button>
-          </div>
           {onClose && (
             <button
               type="button"
@@ -138,74 +118,6 @@ export function DiscoveryVisualBoard({
           )}
         </div>
       </div>
-
-      {/* Lens Switcher Pills */}
-      <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2.5">
-        <span className="text-xs font-medium text-muted-foreground">评分视角：</span>
-        {lenses.map((lens) => {
-          const active = lens.id === activeLens?.id;
-          return (
-            <button
-              key={lens.id}
-              type="button"
-              onClick={() => onSelectLens(lens.id)}
-              title={lens.description}
-              className={`rounded-full border px-3 py-1 text-xs transition ${
-                active
-                  ? 'border-brand bg-brand font-medium text-brand-foreground'
-                  : 'border-border bg-background text-foreground hover:bg-accent'
-              }`}
-            >
-              {lens.name}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Direction Quick Filter Pills + Direct Search Bridge */}
-      {summary && summary.byDirection.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-muted-foreground">方向下钻：</span>
-          <button
-            type="button"
-            onClick={() => onSelectDirection('all')}
-            className={`rounded-full border px-2.5 py-0.5 text-xs ${
-              selectedDirection === 'all'
-                ? 'border-sky-600 bg-sky-600 text-white'
-                : 'border-border bg-muted/50 text-foreground hover:bg-accent'
-            }`}
-          >
-            全部方向 ({summary.total})
-          </button>
-          {summary.byDirection.map((dir) => {
-            const active = selectedDirection === dir.directionKey;
-            return (
-              <button
-                key={dir.directionKey}
-                type="button"
-                onClick={() => onSelectDirection(active ? 'all' : dir.directionKey)}
-                className={`rounded-full border px-2.5 py-0.5 text-xs ${
-                  active
-                    ? 'border-sky-600 bg-sky-600 text-white'
-                    : 'border-border bg-background text-foreground hover:bg-accent'
-                }`}
-              >
-                {dir.directionName} · {dir.count} 岗
-                {dir.count > 0 ? ` (均分 ${dir.avgCompositeScore})` : ''}
-              </button>
-            );
-          })}
-          {activeDirectionMeta && onSearchByDirection && (
-            <button
-              type="button"
-              onClick={() => onSearchByDirection(activeDirectionMeta.directionName)}
-              className="ml-auto rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300"
-            >
-              用「{activeDirectionMeta.directionName}」填入搜岗词 ↗
-            </button>
-          )}
-        </div>
-      )}
 
       {/* Active Drill Filters Banner */}
       {hasDrillFilter && (
@@ -291,9 +203,20 @@ export function DiscoveryVisualBoard({
 
             {/* Direction Horizontal Bars */}
             <div className="space-y-2 rounded-xl border border-border bg-background p-3">
-              <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
                 <span>各求职方向匹配分布（点击可下钻）</span>
-                <span>浅条=总数 / 深条=高适配(≥70)</span>
+                <div className="flex items-center gap-2">
+                  <span>浅条=总数 / 深条=高适配(≥70)</span>
+                  {activeDirectionMeta && onSearchByDirection && (
+                    <button
+                      type="button"
+                      onClick={() => onSearchByDirection(activeDirectionMeta.directionName)}
+                      className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300"
+                    >
+                      用「{activeDirectionMeta.directionName}」填入搜岗词 ↗
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="space-y-1.5">
                 {summary.byDirection.map((dir) => {

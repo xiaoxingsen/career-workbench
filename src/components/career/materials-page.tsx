@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, ExternalLink, FolderOpen, Pencil, Plus, Sparkles, Upload } from 'lucide-react';
+import { toast } from 'sonner';
 import { Link } from '@/i18n/routing';
 import { del, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
 import type { DiscoveredJobView, DiscoveryListResponse } from '@/lib/career/discovery-types';
@@ -11,9 +12,7 @@ import type {
   MatchLensView,
 } from '@/lib/career/matching/types';
 import {
-  MATERIAL_POSITIONING_META,
   MATERIAL_STATUS_META,
-  type MaterialPositioning,
   type MaterialRecommendation,
   type MaterialsListResponse,
   type MaterialStatus,
@@ -21,7 +20,11 @@ import {
   type TargetDirectionView,
 } from '@/lib/career/materials-types';
 import { CareerProfileDrawer } from './career-profile-drawer';
+import { ConfirmActionDialog } from './confirm-action-dialog';
+import { InternalizeToMasterModal } from './internalize-modal';
 import { MaterialDetailDrawer } from './material-detail-drawer';
+import { emitSummaryRefresh } from './use-dirty-guard';
+import { CardListSkeleton } from './workbench-skeletons';
 
 interface GrowthJobOption {
   jobId: string;
@@ -112,13 +115,9 @@ export function MaterialsPage() {
   const [detailMaterialId, setDetailMaterialId] = useState<string | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
 
+  const [directionsExpanded, setDirectionsExpanded] = useState(false);
+  const [deleteDirConfirm, setDeleteDirConfirm] = useState<TargetDirectionView | null>(null);
   const [internalizeTarget, setInternalizeTarget] = useState<ReferenceMaterialView | null>(null);
-  const [intPositioning, setIntPositioning] = useState<Exclude<MaterialPositioning, 'unassigned'>>('domain_study');
-  const [intSection, setIntSection] = useState<'项目经历' | '工作经历' | '专业技能'>('项目经历');
-  const [intGroup, setIntGroup] = useState('');
-  const [intText, setIntText] = useState('');
-  const [intDelivery, setIntDelivery] = useState<'prototype' | 'pilot' | 'live'>('prototype');
-  const [intDraftIds, setIntDraftIds] = useState<string[]>([]);
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -287,6 +286,15 @@ export function MaterialsPage() {
   }, [loadPool, offset]);
 
   useEffect(() => {
+    const onRefresh = () => {
+      void loadContextData();
+      void loadPool(offset);
+    };
+    window.addEventListener('cw:summary-refresh', onRefresh);
+    return () => window.removeEventListener('cw:summary-refresh', onRefresh);
+  }, [loadContextData, loadPool, offset]);
+
+  useEffect(() => {
     if (activeDirectionId || selectedBinding) {
       void loadRecommendations(activeDirectionId, selectedBinding);
     }
@@ -431,7 +439,10 @@ export function MaterialsPage() {
       await del(`/api/career/directions/${dir.id}`);
       if (editingDirection?.id === dir.id) setEditingDirection(null);
       await loadContextData();
-      setNotice(`已删除自定义方向「${dir.name}」`);
+      const msg = `已删除自定义方向「${dir.name}」`;
+      setNotice(msg);
+      toast.success(msg);
+      emitSummaryRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : '删除方向失败');
     } finally {
@@ -576,18 +587,7 @@ export function MaterialsPage() {
     );
   }
 
-  function openInternalizeDialog(material: ReferenceMaterialView) {
-    setInternalizeTarget(material);
-    const defaultPos =
-      material.positioning && material.positioning !== 'unassigned'
-        ? material.positioning
-        : 'domain_study';
-    setIntPositioning(defaultPos);
-    const meta = MATERIAL_POSITIONING_META[defaultPos];
-    setIntSection(meta.defaultSection);
-    setIntDelivery(meta.defaultDelivery);
-    setIntGroup(`${material.title.slice(0, 28)}（${meta.label}）`);
-    setIntText(material.learningNotes || material.summary || '');
+  const defaultInternalizeDraftIds = useMemo(() => {
     const parsed = parseJobBinding(selectedBinding);
     const jobIdForDraft =
       parsed.jobId ??
@@ -596,43 +596,11 @@ export function MaterialsPage() {
     const matchingDraft = jobIdForDraft
       ? drafts.find((d) => d.jobId === jobIdForDraft)?.id
       : undefined;
-    setIntDraftIds(matchingDraft ? [matchingDraft] : []);
-  }
+    return matchingDraft ? [matchingDraft] : [];
+  }, [selectedBinding, discoveredShortlisted, drafts]);
 
-  async function submitInternalize() {
-    if (!internalizeTarget || !intText.trim()) return;
-    setBusyKey('internalize');
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await post<{
-        masterRevision: number;
-        applyResults: Array<{ draftId: string; proposalCount: number }>;
-      }>(
-        `/api/career/materials/${internalizeTarget.id}/internalize`,
-        {
-          text: intText.trim(),
-          positioning: intPositioning,
-          section: intSection,
-          group: intGroup.trim() || undefined,
-          delivery: intDelivery,
-          applyDraftIds: intDraftIds,
-        },
-        intDraftIds.length > 0 && hasModel() ? modelHeaders() : undefined,
-      );
-      const proposalTotal = res.applyResults.reduce((acc, r) => acc + r.proposalCount, 0);
-      setNotice(
-        res.applyResults.length > 0
-          ? `已写入母简历第 v${res.masterRevision} 版并标记为「已掌握」，同时向 ${res.applyResults.length} 份岗位草稿生成 ${proposalTotal} 条二次优化建议卡片！`
-          : `已写入母简历第 v${res.masterRevision} 版并标记为「已掌握」。`,
-      );
-      setInternalizeTarget(null);
-      await Promise.all([loadPool(offset), loadRecommendations(activeDirectionId, selectedBinding)]);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '转化入稿失败');
-    } finally {
-      setBusyKey(null);
-    }
+  function openInternalizeDialog(material: ReferenceMaterialView) {
+    setInternalizeTarget(material);
   }
 
   async function updateStatus(material: ReferenceMaterialView, status: MaterialStatus) {
@@ -797,6 +765,10 @@ export function MaterialsPage() {
     </section>
   );
 
+  if (!poolLoaded) {
+    return <CardListSkeleton count={4} />;
+  }
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -948,6 +920,43 @@ export function MaterialsPage() {
           </div>
         )}
 
+        {primaryKey && !directionsExpanded && !editingDirection && !showNewDirection ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded bg-brand px-2 py-0.5 font-medium text-brand-foreground">
+                主攻：{directions.find((d) => d.key === primaryKey)?.name ?? primaryKey}
+              </span>
+              {secondaryKeys.size > 0 && (
+                <span className="text-muted-foreground">
+                  次选：
+                  {directions
+                    .filter((d) => secondaryKeys.has(d.key))
+                    .map((d) => d.name)
+                    .join('、')}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setDirectionsExpanded(true)}
+              className="rounded border border-border bg-background px-2.5 py-1 font-medium text-foreground hover:bg-accent"
+            >
+              展开全部 {directions.length} 个方向管理 ▾
+            </button>
+          </div>
+        ) : (
+        <>
+          {primaryKey && !editingDirection && !showNewDirection && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setDirectionsExpanded(false)}
+                className="text-xs text-muted-foreground hover:text-foreground"
+              >
+                收起方向网格 ▴
+              </button>
+            </div>
+          )}
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3 lg:grid-cols-5">
           {directions.map((dir) => {
             const isSelected = activeDirection?.id === dir.id;
@@ -1042,7 +1051,7 @@ export function MaterialsPage() {
                         disabled={busyKey === `del-dir-${dir.id}`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          void handleDeleteDirection(dir);
+                          setDeleteDirConfirm(dir);
                         }}
                         className="text-[11px] text-rose-600 hover:underline dark:text-rose-400"
                       >
@@ -1055,6 +1064,8 @@ export function MaterialsPage() {
             );
           })}
         </div>
+        </>
+        )}
 
         {/* Inline Edit Direction Keywords / Priority Skills */}
         {editingDirection && (
@@ -1257,15 +1268,23 @@ export function MaterialsPage() {
                         type="button"
                         disabled={busyKey === `learn-${m.id}`}
                         onClick={() => void handleSendToLearn(m)}
-                        className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-900 dark:bg-sky-950/60 dark:text-sky-200"
+                        className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium disabled:opacity-50 ${
+                          m.status === 'pool' && !m.learningNotes?.trim()
+                            ? 'bg-brand text-brand-foreground hover:bg-brand-hover'
+                            : 'border border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/60 dark:text-sky-200'
+                        }`}
                       >
-                        {hasModel() && <Sparkles className="h-3 w-3" />}
+                        <Sparkles className="h-3 w-3" />
                         {busyKey === `learn-${m.id}` ? '生成中...' : '去学习'}
                       </button>
                       <button
                         type="button"
                         onClick={() => openInternalizeDialog(m)}
-                        className="rounded bg-brand px-2.5 py-1 text-xs font-medium text-brand-foreground hover:bg-brand-hover"
+                        className={`rounded px-2.5 py-1 text-xs font-medium ${
+                          m.status === 'learning' || Boolean(m.learningNotes?.trim())
+                            ? 'bg-brand text-brand-foreground hover:bg-brand-hover'
+                            : 'border border-border bg-background text-foreground hover:bg-accent'
+                        }`}
                       >
                         转化入稿
                       </button>
@@ -1469,14 +1488,22 @@ export function MaterialsPage() {
                       type="button"
                       disabled={busyKey === `learn-${m.id}`}
                       onClick={() => void handleSendToLearn(m)}
-                      className="rounded border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-900 dark:bg-sky-950/60 dark:text-sky-200"
+                      className={`rounded px-2.5 py-1 text-xs font-medium disabled:opacity-50 ${
+                        m.status === 'pool' && !m.learningNotes?.trim()
+                          ? 'bg-brand text-brand-foreground hover:bg-brand-hover'
+                          : 'border border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/60 dark:text-sky-200'
+                      }`}
                     >
                       {busyKey === `learn-${m.id}` ? '生成中...' : '去学习'}
                     </button>
                     <button
                       type="button"
                       onClick={() => openInternalizeDialog(m)}
-                      className="rounded border border-border bg-background px-2.5 py-1 text-xs text-foreground hover:bg-accent"
+                      className={`rounded px-2.5 py-1 text-xs font-medium ${
+                        m.status === 'learning' || Boolean(m.learningNotes?.trim())
+                          ? 'bg-brand text-brand-foreground hover:bg-brand-hover'
+                          : 'border border-border bg-background text-foreground hover:bg-accent'
+                      }`}
                     >
                       转化入稿
                     </button>
@@ -1550,155 +1577,39 @@ export function MaterialsPage() {
         }}
       />
 
-      {/* Internalize to Master + Linked Drafts Modal */}
-      {internalizeTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]">
-          <div className="max-h-[90vh] w-full max-w-2xl space-y-4 overflow-y-auto rounded-xl border border-border bg-card p-5 text-card-foreground shadow-xl">
-            <div>
-              <h3 className="text-base font-semibold text-foreground">内化转化并同步优化简历</h3>
-              <p className="mt-1 text-xs text-muted-foreground">
-                素材：{internalizeTarget.title}
-              </p>
-            </div>
+      <InternalizeToMasterModal
+        open={Boolean(internalizeTarget)}
+        mode="material"
+        material={internalizeTarget}
+        drafts={drafts}
+        defaultDraftIds={defaultInternalizeDraftIds}
+        onClose={() => setInternalizeTarget(null)}
+        onCompleted={async (info) => {
+          const proposalTotal = info.applyResults.reduce((acc, r) => acc + r.proposalCount, 0);
+          setNotice(
+            info.applyResults.length > 0
+              ? `已写入母简历第 v${info.masterRevision ?? '?'} 版并标记为「已掌握」，同时向 ${info.applyResults.length} 份岗位草稿生成 ${proposalTotal} 条二次优化建议卡片！`
+              : `已写入母简历第 v${info.masterRevision ?? '?'} 版并标记为「已掌握」。`,
+          );
+          await Promise.all([loadPool(offset), loadRecommendations(activeDirectionId, selectedBinding)]);
+        }}
+      />
 
-            <div className="space-y-2">
-              <div className="text-xs font-medium text-foreground">
-                1. 选择该经历在简历中的真实定位（防止越界虚构）
-              </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                {(
-                  Object.keys(MATERIAL_POSITIONING_META) as Array<
-                    Exclude<MaterialPositioning, 'unassigned'>
-                  >
-                ).map((key) => {
-                  const meta = MATERIAL_POSITIONING_META[key];
-                  const active = intPositioning === key;
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => {
-                        setIntPositioning(key);
-                        setIntSection(meta.defaultSection);
-                        setIntDelivery(meta.defaultDelivery);
-                      }}
-                      className={`rounded-lg border p-2.5 text-left ${
-                        active
-                          ? 'border-brand bg-accent/60'
-                          : 'border-border bg-background hover:bg-accent/30'
-                      }`}
-                    >
-                      <div className="text-xs font-medium text-foreground">{meta.label}</div>
-                      <div className="mt-1 text-[11px] leading-snug text-muted-foreground">
-                        {meta.hint}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <label className="space-y-1 text-xs">
-                <span className="text-muted-foreground">写入板块</span>
-                <select
-                  value={intSection}
-                  onChange={(e) =>
-                    setIntSection(e.target.value as '项目经历' | '工作经历' | '专业技能')
-                  }
-                  className="w-full rounded border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
-                >
-                  <option value="项目经历">项目经历</option>
-                  <option value="工作经历">工作经历</option>
-                  <option value="专业技能">专业技能</option>
-                </select>
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="text-muted-foreground">交付阶段</span>
-                <select
-                  value={intDelivery}
-                  onChange={(e) =>
-                    setIntDelivery(e.target.value as 'prototype' | 'pilot' | 'live')
-                  }
-                  className="w-full rounded border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
-                >
-                  <option value="prototype">方案/原型/研究</option>
-                  <option value="pilot">试点运行</option>
-                  <option value="live">已正式上线</option>
-                </select>
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="text-muted-foreground">经历分组标题</span>
-                <input
-                  type="text"
-                  value={intGroup}
-                  onChange={(e) => setIntGroup(e.target.value)}
-                  className="w-full rounded border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
-                />
-              </label>
-            </div>
-
-            <div className="space-y-1">
-              <div className="text-xs font-medium text-foreground">
-                2. 写出你消化并脱敏后的真实简历要点（将直接写入母简历并记为「已掌握」）
-              </div>
-              <textarea
-                rows={4}
-                value={intText}
-                onChange={(e) => setIntText(e.target.value)}
-                placeholder="请用事实语言写出问题拆解、你的方案/规则设计以及边界指标；非本人直接主导的上线项目请保留“专题拆解/方案规划”定位。"
-                className="w-full rounded-lg border border-border bg-background p-2.5 text-xs text-foreground"
-              />
-            </div>
-
-            {drafts.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-xs font-medium text-foreground">
-                  3. 叠加优化现有岗位草稿（可选：勾选后立即生成二次改写提案待审）
-                </div>
-                <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-border p-2">
-                  {drafts.map((d) => (
-                    <label key={d.id} className="flex items-center gap-2 text-xs text-foreground">
-                      <input
-                        type="checkbox"
-                        checked={intDraftIds.includes(d.id)}
-                        onChange={(e) =>
-                          setIntDraftIds((prev) =>
-                            e.target.checked
-                              ? [...prev, d.id]
-                              : prev.filter((id) => id !== d.id),
-                          )
-                        }
-                      />
-                      <span>
-                        {d.company} · {d.jobTitle}（v{d.version}）
-                      </span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2 border-t border-border pt-2">
-              <button
-                type="button"
-                onClick={() => setInternalizeTarget(null)}
-                className="rounded-lg border border-border bg-background px-3.5 py-1.5 text-xs text-foreground hover:bg-accent"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={busyKey === 'internalize' || !intText.trim()}
-                onClick={() => void submitInternalize()}
-                className="rounded-lg bg-brand px-4 py-1.5 text-xs font-medium text-brand-foreground hover:bg-brand-hover disabled:opacity-50"
-              >
-                {busyKey === 'internalize' ? '保存与优化中...' : '确认写入母简历并保存'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmActionDialog
+        open={Boolean(deleteDirConfirm)}
+        onOpenChange={(v) => {
+          if (!v) setDeleteDirConfirm(null);
+        }}
+        title="删除自定义求职方向"
+        description={`确定删除自定义方向「${deleteDirConfirm?.name ?? ''}」吗？相关素材仍保留在素材池中。`}
+        confirmText="确认删除"
+        variant="destructive"
+        onConfirm={async () => {
+          const dir = deleteDirConfirm;
+          setDeleteDirConfirm(null);
+          if (dir) await handleDeleteDirection(dir);
+        }}
+      />
     </div>
   );
 }

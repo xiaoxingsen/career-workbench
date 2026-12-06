@@ -153,9 +153,15 @@ describe('M2 BOSS Adapter', () => {
       'https://www.zhipin.com/job_detail/enc999.html',
       listWithTokens?.jobs[0],
     );
+    expect(enrichScript).toContain('/wapi/zpgeek/job/detail.json');
+    expect(enrichScript).toContain('/wapi/zpgeek/job/card.json');
     expect(enrichScript).toContain('encryptJobId=enc999');
     expect(enrichScript).toContain('securityId=sec_abc');
     expect(enrichScript).toContain('lid=lid_xyz');
+
+    const selectScript = bossAdapter.selectCardForInlineDetailScript?.(listWithTokens!.jobs[0]);
+    expect(selectScript).toContain('blockAnchorNav');
+    expect(selectScript).toContain('preventDefault');
 
     const detailJson = parseBossDetailApiResponse(
       'https://www.zhipin.com/wapi/zpgeek/job/detail.json?securityId=sec_abc',
@@ -268,6 +274,11 @@ describe('M2 Liepin & Registry Adapters', () => {
             <span class="job-title">智能体产品经理</span>
             <span class="salary">28-40k·15薪</span>
           </div>
+          <div class="job-properties">
+            <span>深圳-南山区</span>
+            <span>3-5年</span>
+            <span>本科</span>
+          </div>
         </div>
         <div class="recruiter-container">
           <div class="name-box"><span class="name">王经理</span></div>
@@ -284,10 +295,35 @@ describe('M2 Liepin & Registry Adapters', () => {
     const detail = parseLiepinJobDetailHtml(html);
     expect(detail?.title).toBe('智能体产品经理');
     expect(detail?.salary).toBe('28-40k·15薪');
+    expect(detail?.city).toBe('深圳-南山区');
+    expect(detail?.experience).toBe('3-5年');
+    expect(detail?.education).toBe('本科');
     expect(detail?.company).toBe('星海智能');
     expect(detail?.hrName).toBe('王经理');
     expect(detail?.jd).toContain('负责多智能体工作流编排');
     expect(detail?.jd).not.toContain('alert(1)');
+
+    // Div job-intro-content + JSON jobDesc fallback + headhunter /a/ enrichScript candidate priority
+    const divAndJsonHtml = `
+      <html><body>
+        <div class="name-box"><span class="job-title">大模型解决方案PM</span></div>
+        <script>window.__INITIAL__ = {"jobDesc":"1. 负责企业知识库落地；\\n2. 输出行业方案。"}</script>
+      </body></html>
+    `.padEnd(360, ' ');
+    const jsonParsed = parseLiepinJobDetailHtml(divAndJsonHtml);
+    expect(jsonParsed?.jd).toContain('企业知识库落地');
+
+    const headhunterEnrich = liepinAdapter.enrichDetailScript?.('https://www.liepin.com/a/80379415.shtml?imscid=abc', {
+      platform: 'liepin',
+      externalId: '80379415',
+      company: '猎聘示例企业',
+      title: 'AI PM',
+      headhunter: true,
+    });
+    expect(headhunterEnrich).toContain('https://www.liepin.com/a/80379415.shtml');
+    expect(headhunterEnrich).toContain('https://www.liepin.com/job/80379415.shtml');
+    expect(liepinAdapter.isDetailPageUrl?.('https://www.liepin.com/a/80379415.shtml')).toBe(true);
+    expect(liepinAdapter.isDetailPageUrl?.('https://www.liepin.com/lptjob/999')).toBe(true);
   });
 
   it('resolves builtin adapters and falls back to generic adapter for other/custom platforms', () => {

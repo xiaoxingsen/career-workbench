@@ -1,7 +1,11 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
 import { Link } from '@/i18n/routing';
+import { ConfirmActionDialog } from './confirm-action-dialog';
+import { emitSummaryRefresh, useDirtyForm } from './use-dirty-guard';
+import { CardListSkeleton } from './workbench-skeletons';
 import { del, downloadFinal, patch, post, request } from '@/lib/career/client';
 import type {
   ApplicationDebrief,
@@ -75,7 +79,16 @@ export function ApplicationsPage() {
   const [data, setData] = useState<ApplicationsResponse | null>(null);
   const [stageGroup, setStageGroup] = useState<FunnelStageGroup>('all');
   const [subStatusFilter, setSubStatusFilter] = useState<ApplicationStatus | 'all'>('all');
+  const [followupFilter, setFollowupFilter] = useState<'all' | 'scheduled' | 'stale'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [addFormOpen, setAddFormOpen] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    description: string;
+    confirmText: string;
+    variant?: 'default' | 'destructive';
+    onConfirm: () => Promise<void>;
+  } | null>(null);
   const [selectedJobId, setSelectedJobId] = useState('');
   const [selectedFinalId, setSelectedFinalId] = useState('');
   const [confirmFinalAttachment, setConfirmFinalAttachment] = useState(false);
@@ -103,6 +116,14 @@ export function ApplicationsPage() {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    const onRefresh = () => {
+      void load();
+    };
+    window.addEventListener('cw:summary-refresh', onRefresh);
+    return () => window.removeEventListener('cw:summary-refresh', onRefresh);
+  }, [load]);
+
   const currentJobOption = useMemo(
     () => data?.jobs.find((j) => j.jobId === selectedJobId) ?? null,
     [data?.jobs, selectedJobId],
@@ -128,9 +149,25 @@ export function ApplicationsPage() {
   const visibleItems = useMemo(() => {
     const items = data?.items ?? [];
     const needle = searchQuery.trim().toLowerCase();
+    const nowMs = Date.now();
+    const staleThresholdMs = 5 * 24 * 60 * 60 * 1000;
     return items.filter((item) => {
-      if (needle && !`${item.company} ${item.title} ${item.notes}`.toLowerCase().includes(needle)) {
+      if (
+        needle &&
+        !`${item.company} ${item.title} ${item.notes} ${item.debrief.nextActionNote ?? ''}`
+          .toLowerCase()
+          .includes(needle)
+      ) {
         return false;
+      }
+      if (followupFilter === 'scheduled' && !item.debrief.nextActionAt) {
+        return false;
+      }
+      if (followupFilter === 'stale') {
+        const activeFollow =
+          item.status !== 'offer' && item.status !== 'closed' && item.status !== 'pending';
+        const age = nowMs - new Date(item.updatedAt).getTime();
+        if (!activeFollow || age < staleThresholdMs) return false;
       }
       if (subStatusFilter !== 'all') {
         if (subStatusFilter === 'platform_resume') {
@@ -143,7 +180,7 @@ export function ApplicationsPage() {
       }
       return true;
     });
-  }, [data?.items, searchQuery, subStatusFilter, stageGroup, activeGroupDef]);
+  }, [data?.items, searchQuery, followupFilter, subStatusFilter, stageGroup, activeGroupDef]);
 
   async function addApplication() {
     if (!selectedJobId) return;
@@ -163,6 +200,9 @@ export function ApplicationsPage() {
         status: newStatus,
       });
       setNotice('已加入投递台账');
+      toast.success('已加入投递台账');
+      emitSummaryRefresh();
+      setAddFormOpen(false);
       setSelectedFinalId('');
       setConfirmFinalAttachment(false);
       await load();
@@ -177,25 +217,36 @@ export function ApplicationsPage() {
     setError(null);
     try {
       await patch(`/api/career/applications/${id}`, body);
-      if (message) setNotice(message);
+      if (message) {
+        setNotice(message);
+        toast.success(message);
+      }
+      emitSummaryRefresh();
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : '更新投递状态失败');
     }
   }
 
-  async function removeRow(item: ApplicationView) {
-    if (!window.confirm(`确定移除「${item.company} · ${item.title}」的投递记录吗？`)) {
-      return;
-    }
-    setError(null);
-    try {
-      await del(`/api/career/applications/${item.id}`);
-      setNotice('已删除该条投递记录');
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '删除失败');
-    }
+  function removeRow(item: ApplicationView) {
+    setConfirmDialog({
+      title: '移除投递记录',
+      description: `确定移除「${item.company} · ${item.title}」的投递记录吗？`,
+      confirmText: '确认移除',
+      variant: 'destructive',
+      onConfirm: async () => {
+        setError(null);
+        try {
+          await del(`/api/career/applications/${item.id}`);
+          setNotice('已删除该条投递记录');
+          toast.success('已删除该条投递记录');
+          emitSummaryRefresh();
+          await load();
+        } catch (err) {
+          setError(err instanceof Error ? err.message : '删除失败');
+        }
+      },
+    });
   }
 
   async function sendSkillToGrowth(skillName: string, jobId: string) {
@@ -206,23 +257,37 @@ export function ApplicationsPage() {
         sourceType: 'interview',
         targetJobIds: [jobId],
       });
-      setNotice(`已将「${skillName}」加入「技能成长」学习清单`);
+      const okMsg = `已将「${skillName}」加入「技能成长」学习清单`;
+      setNotice(okMsg);
+      toast.success(okMsg);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加入学习清单失败');
     }
   }
 
-  async function blacklistCompany(company: string) {
-    if (!window.confirm(`确定将「${company}」加入公司黑名单吗？后续岗位发现将自动拦截该公司。`)) {
-      return;
-    }
-    setError(null);
-    try {
-      await post('/api/career/discovery/blacklist', { company });
-      setNotice(`已将「${company}」加入公司黑名单，后续岗位发现会自动拦截`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '加入黑名单失败');
-    }
+  function blacklistCompany(company: string) {
+    setConfirmDialog({
+      title: `拉黑公司「${company}」`,
+      description: `确定将「${company}」加入公司黑名单吗？后续岗位发现将自动拦截该公司。`,
+      confirmText: '确认拉黑',
+      variant: 'destructive',
+      onConfirm: async () => {
+        setError(null);
+        try {
+          await post('/api/career/discovery/blacklist', { company });
+          const msg = `已将「${company}」加入公司黑名单，后续岗位发现会自动拦截`;
+          setNotice(msg);
+          toast.success(msg);
+          emitSummaryRefresh();
+        } catch (err) {
+          setError(err instanceof Error ? err.message : '加入黑名单失败');
+        }
+      },
+    });
+  }
+
+  if (data === null) {
+    return <CardListSkeleton count={4} />;
   }
 
   return (
@@ -242,6 +307,15 @@ export function ApplicationsPage() {
             placeholder="搜索公司、岗位或备注…"
             className="w-56 rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground"
           />
+          {(data?.items.length ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => setAddFormOpen((v) => !v)}
+              className="rounded-lg bg-brand px-3 py-1.5 text-sm font-medium text-brand-foreground hover:bg-brand-hover"
+            >
+              {addFormOpen ? '收起登记表单' : '+ 登记求职进展'}
+            </button>
+          )}
           <Link
             href="/career/growth"
             className="rounded-lg border border-border bg-card px-3 py-1.5 text-sm text-foreground hover:bg-accent"
@@ -290,6 +364,31 @@ export function ApplicationsPage() {
           })}
         </div>
 
+        {/* Follow-up Quick Filter Pills */}
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="text-muted-foreground">跟进视图：</span>
+          {(
+            [
+              ['all', '全部进度'],
+              ['scheduled', '已约日程 / 下一步动作'],
+              ['stale', '超 5 天未推进待跟进'],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setFollowupFilter(key)}
+              className={`rounded-full border px-2.5 py-0.5 ${
+                followupFilter === key
+                  ? 'border-brand bg-brand-muted font-medium text-foreground'
+                  : 'border-border bg-background text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         {/* Sub-status Pills when a multi-status stage group is selected */}
         {activeGroupDef.statuses.length > 1 && (
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -333,6 +432,7 @@ export function ApplicationsPage() {
       </div>
 
       {/* Add new application record */}
+      {((data?.items.length ?? 0) === 0 || addFormOpen) && (
       <div className="rounded-xl border border-border bg-card p-4 text-card-foreground">
         <div className="mb-3 text-sm font-medium text-foreground">登记一条求职进展</div>
         <div className="flex flex-wrap items-center gap-3">
@@ -409,6 +509,7 @@ export function ApplicationsPage() {
           </button>
         </div>
       </div>
+      )}
 
       {/* Application cards */}
       {visibleItems.length === 0 ? (
@@ -421,6 +522,7 @@ export function ApplicationsPage() {
                 onClick={() => {
                   setStageGroup('all');
                   setSubStatusFilter('all');
+                  setFollowupFilter('all');
                   setSearchQuery('');
                 }}
                 className="ml-2 font-medium text-foreground underline"
@@ -439,13 +541,29 @@ export function ApplicationsPage() {
               key={item.id}
               item={item}
               onUpdate={updateRow}
-              onRemove={removeRow}
+              onRemove={async (target) => removeRow(target)}
               onSendSkill={sendSkillToGrowth}
-              onBlacklist={blacklistCompany}
+              onBlacklist={async (companyName) => blacklistCompany(companyName)}
             />
           ))}
         </div>
       )}
+
+      <ConfirmActionDialog
+        open={Boolean(confirmDialog)}
+        onOpenChange={(v) => {
+          if (!v) setConfirmDialog(null);
+        }}
+        title={confirmDialog?.title ?? ''}
+        description={confirmDialog?.description ?? ''}
+        confirmText={confirmDialog?.confirmText ?? '确认'}
+        variant={confirmDialog?.variant ?? 'destructive'}
+        onConfirm={async () => {
+          const action = confirmDialog?.onConfirm;
+          setConfirmDialog(null);
+          if (action) await action();
+        }}
+      />
     </div>
   );
 }
@@ -467,26 +585,46 @@ function ApplicationCard({
   const [weakPointsText, setWeakPointsText] = useState(item.debrief.weakPoints.join('、'));
   const [missingSkillsText, setMissingSkillsText] = useState(item.debrief.missingSkills.join('、'));
   const [reflections, setReflections] = useState(item.debrief.reflections);
+  const [nextActionAt, setNextActionAt] = useState(item.debrief.nextActionAt ?? '');
+  const [nextActionNote, setNextActionNote] = useState(item.debrief.nextActionNote ?? '');
   const [saving, setSaving] = useState(false);
 
   const hasExistingDebrief = Boolean(
     item.notes.trim() ||
       item.debrief.weakPoints.length > 0 ||
       item.debrief.missingSkills.length > 0 ||
-      item.debrief.reflections.trim(),
+      item.debrief.reflections.trim() ||
+      item.debrief.nextActionAt ||
+      item.debrief.nextActionNote?.trim(),
   );
   const shouldAutoExpand = INTERVIEW_STAGE_SET.has(item.status) || hasExistingDebrief;
   const [debriefOpen, setDebriefOpen] = useState(shouldAutoExpand);
 
+  const isDirty =
+    notes !== item.notes ||
+    weakPointsText !== item.debrief.weakPoints.join('、') ||
+    missingSkillsText !== item.debrief.missingSkills.join('、') ||
+    reflections !== item.debrief.reflections ||
+    nextActionAt !== (item.debrief.nextActionAt ?? '') ||
+    nextActionNote !== (item.debrief.nextActionNote ?? '');
+
+  useDirtyForm(`app-card-${item.id}`, isDirty);
+
+  const lastItemIdRef = useRef(item.id);
   useEffect(() => {
-    setNotes(item.notes);
-    setWeakPointsText(item.debrief.weakPoints.join('、'));
-    setMissingSkillsText(item.debrief.missingSkills.join('、'));
-    setReflections(item.debrief.reflections);
+    if (lastItemIdRef.current !== item.id || !isDirty) {
+      lastItemIdRef.current = item.id;
+      setNotes(item.notes);
+      setWeakPointsText(item.debrief.weakPoints.join('、'));
+      setMissingSkillsText(item.debrief.missingSkills.join('、'));
+      setReflections(item.debrief.reflections);
+      setNextActionAt(item.debrief.nextActionAt ?? '');
+      setNextActionNote(item.debrief.nextActionNote ?? '');
+    }
     if (INTERVIEW_STAGE_SET.has(item.status)) {
       setDebriefOpen(true);
     }
-  }, [item]);
+  }, [item, isDirty]);
 
   const statusMeta = STATUS_META.find((s) => s.value === item.status) ?? STATUS_META[0];
   const parsedMissingSkills = missingSkillsText
@@ -494,22 +632,41 @@ function ApplicationCard({
     .map((s) => s.trim())
     .filter(Boolean);
 
+  function buildDebriefPayload(): ApplicationDebrief {
+    return {
+      weakPoints: weakPointsText
+        .split(/[,，、;\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      missingSkills: parsedMissingSkills,
+      reflections: reflections.trim(),
+      nextActionAt: nextActionAt.trim() || null,
+      nextActionNote: nextActionNote.trim(),
+    };
+  }
+
   async function saveDebrief() {
     setSaving(true);
     try {
-      const debrief: ApplicationDebrief = {
-        weakPoints: weakPointsText
-          .split(/[,，、;\n]+/)
-          .map((s) => s.trim())
-          .filter(Boolean),
-        missingSkills: parsedMissingSkills,
-        reflections: reflections.trim(),
-      };
-      await onUpdate(item.id, { notes, debrief }, `已保存「${item.company}」的跟进备注与复盘`);
+      await onUpdate(
+        item.id,
+        { notes, debrief: buildDebriefPayload() },
+        `已保存「${item.company}」的跟进备注、日程与复盘`,
+      );
     } finally {
       setSaving(false);
     }
   }
+
+  async function updateWithLocalMerge(patchBody: Record<string, unknown>, msg: string) {
+    const body = isDirty
+      ? { ...patchBody, notes, debrief: buildDebriefPayload() }
+      : patchBody;
+    await onUpdate(item.id, body, msg);
+  }
+
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const scheduleOverdue = Boolean(nextActionAt && nextActionAt <= todayStr);
 
   return (
     <div className="rounded-xl border border-border bg-card p-5 text-card-foreground">
@@ -527,6 +684,24 @@ function ApplicationCard({
                 绑定定稿 v{item.finalVersion}
               </span>
             )}
+            {nextActionAt && (
+              <span
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                  scheduleOverdue
+                    ? 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300'
+                    : 'bg-sky-50 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                }`}
+              >
+                {scheduleOverdue ? '待跟进：' : '日程：'}
+                {nextActionAt}
+                {nextActionNote ? ` · ${nextActionNote}` : ''}
+              </span>
+            )}
+            {isDirty && (
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                未保存修改
+              </span>
+            )}
           </div>
           <div className="mt-1 text-xs text-muted-foreground">
             {item.appliedAt
@@ -540,7 +715,7 @@ function ApplicationCard({
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={item.status}
-            onChange={(e) => void onUpdate(item.id, { status: e.target.value }, '已更新投递阶段')}
+            onChange={(e) => void updateWithLocalMerge({ status: e.target.value }, '已更新投递阶段')}
             className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
           >
             {STATUS_META.filter((s) => s.value !== 'applied' || item.status === 'applied').map((s) => (
@@ -558,8 +733,7 @@ function ApplicationCard({
                 if (!chosen) return;
                 const nextStatus =
                   item.status === 'greeted' || item.status === 'platform_resume' ? 'attachment_sent' : item.status;
-                void onUpdate(
-                  item.id,
+                void updateWithLocalMerge(
                   { finalId: chosen, confirmAttachmentSent: true, status: nextStatus },
                   '已确认关联实际发送的附件版本',
                 );
@@ -661,6 +835,27 @@ function ApplicationCard({
                   placeholder="例如：BOSS 直聘内推投递，周三约了一面…"
                   className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground"
                 />
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-foreground">下次跟进 / 面试日期</label>
+                  <input
+                    type="date"
+                    value={nextActionAt}
+                    onChange={(e) => setNextActionAt(e.target.value)}
+                    className="w-full rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-foreground">日程事项</label>
+                  <input
+                    type="text"
+                    value={nextActionNote}
+                    onChange={(e) => setNextActionNote(e.target.value)}
+                    placeholder="例如：约二面 / 催 HR 反馈"
+                    className="w-full rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground"
+                  />
+                </div>
               </div>
               <div>
                 <label className="mb-1 block text-xs font-medium text-foreground">

@@ -28,6 +28,12 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         greetingDraft: typeof body.greetingDraft === 'string' ? body.greetingDraft : undefined,
         jd: typeof body.jd === 'string' ? body.jd : undefined,
         url: typeof body.url === 'string' ? body.url : undefined,
+        salary: typeof body.salary === 'string' ? body.salary : undefined,
+        city: typeof body.city === 'string' ? body.city : undefined,
+        experience: typeof body.experience === 'string' ? body.experience : undefined,
+        education: typeof body.education === 'string' ? body.education : undefined,
+        company: typeof body.company === 'string' ? body.company : undefined,
+        title: typeof body.title === 'string' ? body.title : undefined,
         requirements: rawReqs,
       }),
     );

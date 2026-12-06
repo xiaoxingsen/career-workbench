@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Notice } from './notice';
 import { InterviewStarter } from './draft-editor';
+import { QuickApplyModal } from './quick-apply-modal';
+import { CardListSkeleton } from './workbench-skeletons';
 import { downloadFinal, formatTime, request } from '@/lib/career/client';
 import type { Draft, FinalRecord, Job } from '@/lib/career/types';
 
@@ -22,6 +24,13 @@ export function JobsPage() {
   const [query, setQuery] = useState('');
   const [stageFilter, setStageFilter] = useState<JobStageFilter>('all');
   const [openedFinalId, setOpenedFinalId] = useState<string | null>(null);
+  const [applyTarget, setApplyTarget] = useState<{
+    jobId: string;
+    company: string;
+    title: string;
+    finals: Array<{ id: string; version: number }>;
+    defaultFinalId: string;
+  } | null>(null);
 
   useEffect(() => {
     Promise.all([
@@ -168,6 +177,8 @@ export function JobsPage() {
       </div>
 
       {error && <Notice tone="error">{error}</Notice>}
+
+      {!loaded && <CardListSkeleton count={3} />}
 
       {loaded && groupedJobs.length === 0 && (
         <div className="rounded-xl border-2 border-dashed border-border bg-card px-6 py-10 text-center text-muted-foreground">
@@ -333,6 +344,31 @@ export function JobsPage() {
                             >
                               图片简历
                             </Button>
+                            {typeof window !== 'undefined' && window.jade?.revealExport && (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                onClick={() => void window.jade?.revealExport?.(item.pdfFileName)}
+                              >
+                                定位文件
+                              </Button>
+                            )}
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              className="border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-200"
+                              onClick={() =>
+                                setApplyTarget({
+                                  jobId: job.id,
+                                  company: job.company,
+                                  title: job.title,
+                                  finals: jobFinals.map((f) => ({ id: f.id, version: f.version })),
+                                  defaultFinalId: item.id,
+                                })
+                              }
+                            >
+                              记入投递台账
+                            </Button>
                             <InterviewStarter finalId={item.id} />
                             <Button
                               variant="ghost"
@@ -363,6 +399,18 @@ export function JobsPage() {
             );
           })}
         </section>
+      )}
+
+      {applyTarget && (
+        <QuickApplyModal
+          open={Boolean(applyTarget)}
+          onClose={() => setApplyTarget(null)}
+          jobId={applyTarget.jobId}
+          company={applyTarget.company}
+          title={applyTarget.title}
+          finals={applyTarget.finals}
+          defaultFinalId={applyTarget.defaultFinalId}
+        />
       )}
     </div>
   );

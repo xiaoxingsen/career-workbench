@@ -35,7 +35,7 @@ const serverMode: ServerMode = isDevelopment ? 'development' : 'production';
 const serverHost = new NextServerHost();
 let settings: SettingsStore;
 let updates: UpdateCoordinator;
-let discovery: DiscoveryManager;
+let discovery: DiscoveryManager | null = null;
 let mainWindow: BrowserWindow | null = null;
 
 // Guards against two loadFile('startup-error.html') calls racing the same
@@ -93,7 +93,10 @@ function createWindow(): BrowserWindow {
   });
 
   created.on('closed', () => {
-    mainWindow = null;
+    if (mainWindow === created) {
+      mainWindow = null;
+    }
+    discovery?.dispose();
   });
 
   return created;
@@ -314,7 +317,9 @@ app.whenReady().then(async () => {
 // for a window that is no longer there. There is deliberately no `activate`
 // handler to re-open one: closing the window is the way to quit.
 app.on('window-all-closed', () => {
-  app.quit();
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    app.quit();
+  }
 });
 
 app.on('will-quit', () => {
@@ -352,3 +357,11 @@ for (const signal of TERMINATION_SIGNALS) {
     app.quit();
   });
 }
+
+process.on('uncaughtException', (error) => {
+  console.error('[main] uncaughtException:', error);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[main] unhandledRejection:', reason);
+});

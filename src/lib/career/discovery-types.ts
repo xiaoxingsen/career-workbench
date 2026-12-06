@@ -169,6 +169,8 @@ export interface DiscoveredJobView {
   status: DiscoveryJobStatus;
   filterReasons: string[];
   linkedJobId: string | null;
+  applicationId?: string | null;
+  applicationStatus?: string | null;
   latestDraftId: string | null;
   latestDraftVersion?: number | null;
   latestFinalId: string | null;

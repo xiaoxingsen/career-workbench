@@ -24,6 +24,10 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     // The revision, not a timestamp: it is an integer the server owns, so two
     // saves inside the same second still compare unequal.
     const expectedRevision = typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined;
+    if (body.syncLatestMaster === true) {
+      const updated = await service.syncDraftWithLatestMaster(userId, id, expectedRevision);
+      return NextResponse.json(updated);
+    }
     if (typeof body.template === 'string' && body.template.trim()) {
       const updated = await service.updateDraftTemplate(userId, id, body.template.trim(), expectedRevision);
       return NextResponse.json(updated);

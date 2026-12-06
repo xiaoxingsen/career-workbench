@@ -587,6 +587,13 @@ export async function importLearnedSkill(
     })
     .where(and(eq(careerSkillsGrowth.id, skillRow.id), eq(careerSkillsGrowth.userId, userId)));
 
+  try {
+    const { triggerDiscoveryRescore } = await import('./service');
+    await triggerDiscoveryRescore(userId);
+  } catch {
+    // Non-fatal: discovery rescore is best-effort
+  }
+
   return {
     skillId: skillRow.id as string,
     skillName,

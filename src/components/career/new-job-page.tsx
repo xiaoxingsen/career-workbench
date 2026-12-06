@@ -2,18 +2,21 @@
 
 import { useEffect, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
+import { toast } from 'sonner';
+import { useRouter } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { ConfirmActionDialog } from './confirm-action-dialog';
 import { Notice } from './notice';
-import { DraftEditor } from './draft-editor';
+import { emitSummaryRefresh, useDirtyForm } from './use-dirty-guard';
 import { hasModel, modelHeaders, patch, post, request } from '@/lib/career/client';
 import type { CompanyResearch, CompanySource, Job, Requirement } from '@/lib/career/types';
 
 /**
  * 新建 / 编辑岗位: paste what the recruiter wrote, update in place (never duplicating),
- * refine requirement classification manually, and generate/edit drafts right here.
+ * refine requirement classification manually, and jump straight to the draft workbench.
  */
 
 interface GenerateResult {
@@ -33,13 +36,17 @@ const RESEARCH_STATUS: Record<CompanyResearch['status'], { label: string; tone: 
 const REQ_KINDS: Requirement['kind'][] = ['硬性要求', '职责', '加分项'];
 
 export function NewJobPage() {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const initialJobId = searchParams.get('jobId');
 
   const [company, setCompany] = useState('');
   const [title, setTitle] = useState('');
+  const [city, setCity] = useState('');
+  const [salary, setSalary] = useState('');
   const [link, setLink] = useState('');
   const [jd, setJd] = useState('');
+  const [syncToDiscovery, setSyncToDiscovery] = useState(true);
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -50,7 +57,16 @@ export function NewJobPage() {
   const [allowProvisional, setAllowProvisional] = useState(false);
   const [provisionalCount, setProvisionalCount] = useState(0);
   const [modelReady, setModelReady] = useState(false);
-  const [result, setResult] = useState<GenerateResult | null>(null);
+  const [modelConfirmOpen, setModelConfirmOpen] = useState(false);
+  const [skipModelPromptSession, setSkipModelPromptSession] = useState(false);
+
+  const isDirty = job
+    ? company !== job.company ||
+      title !== job.title ||
+      link !== (job.link ?? '') ||
+      jd !== job.jd
+    : Boolean(company.trim() || title.trim() || jd.trim());
+  useDirtyForm('new-job-form', isDirty);
 
   useEffect(() => {
     setModelReady(hasModel());
@@ -96,9 +112,10 @@ export function NewJobPage() {
     setJob(null);
     setCompany('');
     setTitle('');
+    setCity('');
+    setSalary('');
     setLink('');
     setJd('');
-    setResult(null);
     setNotice('');
     setError('');
     if (typeof window !== 'undefined') {
@@ -116,20 +133,34 @@ export function NewJobPage() {
         const updated = await patch<Job>(`/api/career/jobs/${job.id}`, { company, title, jd, link });
         setJob(updated);
         const revCount = updated.jdRevisions?.length ?? 1;
-        setNotice(
-          `已更新岗位「${updated.company} · ${updated.title}」（未新建重复岗位，当前 JD 修订第 ${revCount} 版；已投定稿仍对应原 JD）。`,
-        );
+        const msg =
+          `已更新岗位「${updated.company} · ${updated.title}」（未新建重复岗位，当前 JD 修订第 ${revCount} 版；已投定稿仍对应原 JD）。`;
+        setNotice(msg);
+        toast.success('岗位已原地更新并同步关联数据');
+        emitSummaryRefresh();
         if (companyOrLinkChanged) {
           await research(updated);
         }
       } else {
-        const created = await post<Job>('/api/career/jobs', { company, title, jd, link });
+        const created = await post<Job & { syncedDiscoveredId?: string | null }>('/api/career/jobs', {
+          company,
+          title,
+          jd,
+          link,
+          city,
+          salary,
+          syncToDiscovery,
+        });
         setJob(created);
-        setResult(null);
         if (typeof window !== 'undefined') {
           window.history.replaceState(null, '', `${window.location.pathname}?jobId=${created.id}`);
         }
-        setNotice('已保存岗位，可在上方继续修改 JD 或在下方生成简历草稿。');
+        const okMsg = created.syncedDiscoveredId
+          ? '已保存岗位并同步加入「岗位发现」对比排序，可在下方继续生成首版简历草稿。'
+          : '已保存岗位，可在上方继续修改 JD 或在下方生成简历草稿。';
+        setNotice(okMsg);
+        toast.success('目标岗位已创建');
+        emitSummaryRefresh();
         await research(created);
       }
     } catch (err) {
@@ -154,34 +185,40 @@ export function NewJobPage() {
     }
   };
 
-  const generate = async () => {
+  const runGenerate = async () => {
     if (!job) return;
     if (busy === 'generate') return;
-    if (
-      useModel &&
-      !window.confirm(
-        '将把这批段落和招聘要求发送给你配置的模型，请它提出改写建议；每句建议都会与原文核对，数字、时间、否定词或交付状态不同的一律不采用。公司名称、岗位名称也会一并发送。继续吗？',
-      )
-    ) {
-      return;
-    }
     setBusy('generate');
     setError('');
     setNotice('');
-    setResult(null);
     try {
       const made = await post<GenerateResult>(
         `/api/career/jobs/${job.id}/drafts`,
         { pages, allowModel: useModel, allowProvisional },
         useModel ? modelHeaders() : undefined,
       );
-      setResult(made);
-      setNotice(made.note);
+      emitSummaryRefresh();
+      toast.success('已生成简历草稿，正在进入岗位精修工作台');
+      router.push(`/career/jobs/${made.draft.id}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : '生成失败');
     } finally {
       setBusy('');
     }
+  };
+
+  const generate = () => {
+    if (!job || busy === 'generate') return;
+    if (useModel) {
+      const skipSession =
+        typeof window !== 'undefined' && sessionStorage.getItem('cw_skip_nomodel_confirm') === '1';
+      if (!skipSession) {
+        setSkipModelPromptSession(false);
+        setModelConfirmOpen(true);
+        return;
+      }
+    }
+    void runGenerate();
   };
 
   const status = job ? RESEARCH_STATUS[job.research.status] : null;
@@ -210,7 +247,29 @@ export function NewJobPage() {
             <Label>岗位</Label>
             <Input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="如：产品经理" />
           </div>
+          {!job && (
+            <>
+              <div>
+                <Label>城市（可选）</Label>
+                <Input value={city} onChange={(event) => setCity(event.target.value)} placeholder="如：深圳 / 上海" />
+              </div>
+              <div>
+                <Label>薪资范围（可选）</Label>
+                <Input value={salary} onChange={(event) => setSalary(event.target.value)} placeholder="如：25-35K" />
+              </div>
+            </>
+          )}
         </div>
+        {!job && (
+          <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300">
+            <input
+              type="checkbox"
+              checked={syncToDiscovery}
+              onChange={(event) => setSyncToDiscovery(event.target.checked)}
+            />
+            <span>同步加入「岗位发现」池按 4 维模型统一评分对比（推荐）</span>
+          </label>
+        )}
         <div>
           <Label>招聘页链接（可选，用来查公司背景）</Label>
           <Input value={link} onChange={(event) => setLink(event.target.value)} placeholder="https://" />
@@ -378,15 +437,37 @@ export function NewJobPage() {
               {provisionalCount > 0 ? `（母稿里有 ${provisionalCount} 处待你核准）` : '（母稿里没有待核准的表述）'}
             </span>
           </label>
-          <Button disabled={busy !== ''} onClick={() => void generate()}>
+          <Button disabled={busy !== ''} onClick={() => generate()}>
             {busy === 'generate' ? '正在生成…' : '生成简历'}
           </Button>
         </section>
       )}
 
-      {notice && <Notice tone={result ? 'ok' : 'info'}>{notice}</Notice>}
+      {notice && <Notice tone="info">{notice}</Notice>}
 
-      {result && <DraftEditor draftId={result.draft.id} onRegenerate={() => void generate()} />}
+      <ConfirmActionDialog
+        open={modelConfirmOpen}
+        onOpenChange={setModelConfirmOpen}
+        title="使用外部 AI 模型提出改写建议"
+        description={'将把已确认的母简历段落和招聘要求（含公司名与岗位名）发送给你配置的模型，每条建议均会做数字、时间、否定词与交付状态核对。继续吗？'}
+        confirmText="确认发送并生成"
+        onConfirm={() => {
+          if (skipModelPromptSession && typeof window !== 'undefined') {
+            sessionStorage.setItem('cw_skip_nomodel_confirm', '1');
+          }
+          setModelConfirmOpen(false);
+          void runGenerate();
+        }}
+      >
+        <label className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={skipModelPromptSession}
+            onChange={(e) => setSkipModelPromptSession(e.target.checked)}
+          />
+          <span>本次会话不再提醒（直到关闭应用）</span>
+        </label>
+      </ConfirmActionDialog>
     </div>
   );
 }
