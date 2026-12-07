@@ -843,13 +843,13 @@ function ApplicationCard({
               {defenseOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
               <BookOpen className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
               <span>
-                本版圆场底牌（共 {stretchLedger.length} 处：
-                {enrichCount > 0 ? ` 2档扩写 ${enrichCount} 处` : ''}
-                {elevateCount > 0 ? ` 3档升维 ${elevateCount} 处` : ''}）
+                面试追问备忘（圆场底牌 · 共 {stretchLedger.length} 处：
+                {enrichCount > 0 ? ` 2档补充 ${enrichCount} 处` : ''}
+                {elevateCount > 0 ? ` 3档拔高 ${elevateCount} 处` : ''}）
               </span>
             </span>
             <span className="text-[11px] font-normal text-amber-800 dark:text-amber-300">
-              {defenseOpen ? '收起面试前 3 分钟速览' : '展开面试前 3 分钟圆场速览'}
+              {defenseOpen ? '收起面试前 3 分钟速览' : '展开面试前 3 分钟应答速览'}
             </span>
           </button>
 

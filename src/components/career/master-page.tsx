@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronRight, Layers, Merge, MoreHorizontal, Paperclip, Plus, Sparkles, Upload } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, Layers, Link2, Merge, MoreHorizontal, Paperclip, Plus, Sparkles, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { Link } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
@@ -15,6 +15,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Notice } from './notice';
 import { CONFLICT_TYPE, Sources, StatusBadge } from './sources';
 import { ExperienceGroupOptimizer, ExperienceOptimizer } from './experience-optimizer';
+import { AutoBindMaterialsModal } from './auto-bind-materials-modal';
 import { MasterExportModal } from './master-export-modal';
 import { MaterialExperienceModal } from './material-experience-modal';
 import { SectionAdder } from './section-adder';
@@ -135,6 +136,8 @@ export function MasterPage() {
   const [addingSection, setAddingSection] = useState<string | null>(null);
   const [expModalSection, setExpModalSection] = useState<'工作经历' | '项目经历' | null>(null);
   const [batchMaterialOpen, setBatchMaterialOpen] = useState(false);
+  const [autoBindGroup, setAutoBindGroup] = useState<string | null | undefined>(undefined);
+  const [derivingDir, setDerivingDir] = useState(false);
   const [profileConfigured, setProfileConfigured] = useState(false);
   const [hasCareerJobs, setHasCareerJobs] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
@@ -607,11 +610,28 @@ export function MasterPage() {
     await save(nextFacts, `合并要点：${mergedText.slice(0, 30)}`);
   };
 
+  const deriveDirectionsFromMaster = async () => {
+    setDerivingDir(true);
+    try {
+      const res = await post<{ summary: string }>('/api/career/directions', {
+        action: 'auto_derive',
+      });
+      setProfileConfigured(true);
+      setMessage(res.summary);
+      toast.success(res.summary);
+      emitSummaryRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '自动识别求职方向失败');
+    } finally {
+      setDerivingDir(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-xl font-semibold tracking-tight text-foreground">母简历</h1>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">简历底稿</h1>
           {master && (
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <span className="rounded-full bg-zinc-100 px-2.5 py-0.5 font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
@@ -639,6 +659,18 @@ export function MasterPage() {
           {structuredGroupKeys.length > 0 && (
             <Button variant="ghost" size="sm" onClick={() => toggleAllGroups(!anyCollapsed)}>
               {anyCollapsed ? '展开全部经历' : '收起全部经历'}
+            </Button>
+          )}
+          {master && materials.length > 0 && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setAutoBindGroup(null)}
+              disabled={busy}
+              title="按经历内容自动匹配并批量关联项目素材"
+            >
+              <Link2 className="mr-1.5 h-3.5 w-3.5 text-brand" />
+              智能推荐绑定素材
             </Button>
           )}
           <Button
@@ -701,11 +733,11 @@ export function MasterPage() {
                   }`}
                 />
                 <div className="min-w-0">
-                  <div className="font-medium text-foreground">1. 导入并核准母简历</div>
+                  <div className="font-medium text-foreground">1. 上传旧简历生成底稿</div>
                   <div className="truncate text-[11px] text-muted-foreground">
                     {visible.some((f) => f.confirmed)
                       ? `已确认 ${visible.filter((f) => f.confirmed).length} 条真实经历`
-                      : '在下方导入旧简历或粘贴文本'}
+                      : '在下方上传旧简历或粘贴文本'}
                   </div>
                 </div>
               </div>
@@ -718,19 +750,31 @@ export function MasterPage() {
                   }`}
                 />
                 <div className="min-w-0">
-                  <div className="font-medium text-foreground">2. 确认职业画像与方向</div>
+                  <div className="font-medium text-foreground">2. 自动识别方向 & 绑素材</div>
                   <div className="truncate text-[11px] text-muted-foreground">
-                    {profileConfigured ? '已配置期望城市/方向' : '设置城市、薪资与主攻方向'}
+                    {profileConfigured ? '已设定主攻方向（可选关联项目文档）' : '一键识别简历方向，或调整城市/薪资'}
                   </div>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => emitOpenProfileDrawer('profile')}
-                className="shrink-0 rounded border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-accent"
-              >
-                {profileConfigured ? '调整' : '立即配置'}
-              </button>
+              <div className="flex shrink-0 gap-1">
+                {master && (
+                  <button
+                    type="button"
+                    disabled={derivingDir}
+                    onClick={() => void deriveDirectionsFromMaster()}
+                    className="rounded border border-brand/40 bg-brand-muted/30 px-2 py-1 text-[11px] font-medium text-brand hover:bg-brand-muted/50 disabled:opacity-50"
+                  >
+                    {derivingDir ? '识别中…' : '✨ 识别方向'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => emitOpenProfileDrawer('profile')}
+                  className="rounded border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-accent"
+                >
+                  {profileConfigured ? '调整' : '画像'}
+                </button>
+              </div>
             </div>
             <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs">
               <div className="flex items-center gap-2 min-w-0">
@@ -740,24 +784,24 @@ export function MasterPage() {
                   }`}
                 />
                 <div className="min-w-0">
-                  <div className="font-medium text-foreground">3. 搜岗或新建目标岗位</div>
+                  <div className="font-medium text-foreground">3. 极速粘贴 JD 改简历</div>
                   <div className="truncate text-[11px] text-muted-foreground">
-                    {hasCareerJobs ? '已有岗位池数据' : '按画像采集岗位或手动录 JD'}
+                    {hasCareerJobs ? '已有目标岗位，可直接精修导出' : '粘贴 1 个心仪岗位 JD，或在线搜岗'}
                   </div>
                 </div>
               </div>
               <div className="flex shrink-0 gap-1">
                 <Link
-                  href="/career/discover"
+                  href="/career/new"
                   className="rounded bg-brand px-2 py-1 text-[11px] font-medium text-brand-foreground hover:bg-brand-hover"
                 >
-                  去发现岗
+                  粘贴 JD 定制
                 </Link>
                 <Link
-                  href="/career/new"
+                  href="/career/discover"
                   className="rounded border border-border bg-background px-2 py-1 text-[11px] text-foreground hover:bg-accent"
                 >
-                  录JD
+                  搜岗
                 </Link>
               </div>
             </div>
@@ -1163,6 +1207,7 @@ export function MasterPage() {
                       onToggleGroupMaterial={toggleGroupMaterial}
                       onToggleFactMaterial={toggleFactMaterial}
                       onUpdateMaterialPositioning={updateMaterialPositioning}
+                      onOpenAutoBind={(groupName) => setAutoBindGroup(groupName)}
                       onSaveProvisional={saveProvisionalBullet}
                       onSaveProvisionalBatch={saveProvisionalBatch}
                       selectedFactIds={dragSelect.selectedSet}
@@ -1245,6 +1290,18 @@ export function MasterPage() {
         masterRevision={master?.revision}
         defaultSection={expModalSection ?? '项目经历'}
         onCompleted={async (msg) => {
+          setMessage(msg);
+          toast.success(msg);
+          await load();
+          emitSummaryRefresh();
+        }}
+      />
+
+      <AutoBindMaterialsModal
+        open={autoBindGroup !== undefined}
+        onClose={() => setAutoBindGroup(undefined)}
+        targetGroup={autoBindGroup ?? undefined}
+        onBound={async (msg) => {
           setMessage(msg);
           toast.success(msg);
           await load();
@@ -1484,6 +1541,7 @@ function ExperienceCardList(
     onToggleSelectGroup?: (ids: string[]) => void;
     onToggleGroupMaterial: (material: ReferenceMaterialView, groupName: string) => Promise<void>;
     onUpdateMaterialPositioning: (material: ReferenceMaterialView, positioning: MaterialPositioning) => Promise<void>;
+    onOpenAutoBind?: (groupName: string) => void;
     onMergePrevious: (previous: Fact, current: Fact) => Promise<void>;
     onAdded: () => Promise<void>;
   } & RowCommonProps,
@@ -1531,6 +1589,7 @@ function ExperienceCardList(
           getDragRowProps={props.getDragRowProps}
           onToggleGroupMaterial={props.onToggleGroupMaterial}
           onUpdateMaterialPositioning={props.onUpdateMaterialPositioning}
+          onOpenAutoBind={props.onOpenAutoBind}
           onApplyBatch={(updates) => props.onApplyBatch(updates, bucket.group)}
           onMergePrevious={props.onMergePrevious}
           onAdded={props.onAdded}
@@ -1556,6 +1615,7 @@ function ExperienceCard(
     onToggleSelectGroup?: (ids: string[]) => void;
     onToggleGroupMaterial: (material: ReferenceMaterialView, groupName: string) => Promise<void>;
     onUpdateMaterialPositioning: (material: ReferenceMaterialView, positioning: MaterialPositioning) => Promise<void>;
+    onOpenAutoBind?: (groupName: string) => void;
     onMergePrevious: (previous: Fact, current: Fact) => Promise<void>;
     onAdded: () => Promise<void>;
   } & RowCommonProps,
@@ -1723,13 +1783,25 @@ function ExperienceCard(
             <span className="font-medium text-zinc-800 dark:text-zinc-200">
               为「{bucket.group}」绑定关联素材（AI 优化与岗位精修时自动预挂载并按需切片）：
             </span>
-            <input
-              type="text"
-              value={matFilter}
-              onChange={(e) => setMatFilter(e.target.value)}
-              placeholder="搜索素材标题或来源…"
-              className="h-6 w-48 rounded border border-zinc-200 bg-white px-2 text-[11px] dark:border-zinc-700 dark:bg-zinc-950"
-            />
+            <div className="flex flex-wrap items-center gap-1.5">
+              {props.onOpenAutoBind && materials.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => props.onOpenAutoBind?.(bucket.group)}
+                  className="inline-flex h-6 items-center gap-1 rounded border border-brand/40 bg-brand-muted/30 px-2 text-[11px] font-medium text-brand hover:bg-brand-muted/50"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  智能推荐本段
+                </button>
+              )}
+              <input
+                type="text"
+                value={matFilter}
+                onChange={(e) => setMatFilter(e.target.value)}
+                placeholder="搜索素材标题或来源…"
+                className="h-6 w-44 rounded border border-zinc-200 bg-white px-2 text-[11px] dark:border-zinc-700 dark:bg-zinc-950"
+              />
+            </div>
           </div>
           {filteredMaterials.length === 0 ? (
             <p className="mt-2 text-[11px] text-zinc-400">

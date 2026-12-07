@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { failure, requireUser, unauthorized } from '@/lib/career/http';
-import { listTargetDirections, upsertTargetDirection } from '@/lib/career/materials';
+import {
+  applyRolePackDirections,
+  autoDeriveDirectionsFromMaster,
+  listTargetDirections,
+  upsertTargetDirection,
+} from '@/lib/career/materials';
+import type { RolePackKey } from '@/lib/career/materials-types';
 
 export async function GET(request: NextRequest) {
   try {
@@ -17,6 +23,20 @@ export async function POST(request: NextRequest) {
     const userId = await requireUser(request);
     if (!userId) return unauthorized();
     const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+
+    if (body.action === 'apply_role_pack') {
+      const rolePackKey = (typeof body.rolePackKey === 'string' ? body.rolePackKey : 'pm') as RolePackKey;
+      const result = await applyRolePackDirections(userId, rolePackKey, {
+        disableOthers: typeof body.disableOthers === 'boolean' ? body.disableOthers : true,
+      });
+      return NextResponse.json(result);
+    }
+
+    if (body.action === 'auto_derive') {
+      const result = await autoDeriveDirectionsFromMaster(userId);
+      return NextResponse.json(result);
+    }
+
     const saved = await upsertTargetDirection(userId, {
       id: typeof body.id === 'string' ? body.id : undefined,
       name: typeof body.name === 'string' ? body.name : undefined,

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, ExternalLink, FolderOpen, Pencil, Plus, Sparkles, Upload } from 'lucide-react';
+import { BookOpen, ExternalLink, FolderOpen, Link2, Pencil, Plus, Sparkles, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { Link } from '@/i18n/routing';
 import { del, patch, post, put, request } from '@/lib/career/client';
@@ -14,13 +14,16 @@ import type {
 import {
   MATERIAL_ROLE_BADGE,
   MATERIAL_STATUS_META,
+  ROLE_PACK_PRESETS,
   type MaterialRecommendation,
   type MaterialsListResponse,
   type MaterialStatus,
   type ReferenceMaterialView,
+  type RolePackKey,
   type TargetDirectionView,
 } from '@/lib/career/materials-types';
 import type { Fact } from '@/lib/career/types';
+import { AutoBindMaterialsModal } from './auto-bind-materials-modal';
 import { CareerProfileDrawer } from './career-profile-drawer';
 import { ConfirmActionDialog } from './confirm-action-dialog';
 import { InternalizeToMasterModal } from './internalize-modal';
@@ -106,7 +109,15 @@ export function MaterialsPage() {
   const [editDirSkills, setEditDirSkills] = useState('');
   const [editDirPitch, setEditDirPitch] = useState('');
 
-  // Manual material creation
+  // Manual material creation & direct document upload
+  const [uploadPositioning, setUploadPositioning] = useState<'verified_work' | 'domain_study'>('verified_work');
+  const [dragOverUpload, setDragOverUpload] = useState(false);
+  const [pasteMode, setPasteMode] = useState(false);
+  const [pasteTitle, setPasteTitle] = useState('');
+  const [pasteBody, setPasteBody] = useState('');
+  const [recentlyUploadedIds, setRecentlyUploadedIds] = useState<string[] | undefined>(undefined);
+  const [autoBindOpen, setAutoBindOpen] = useState(false);
+
   const [showManualMaterial, setShowManualMaterial] = useState(false);
   const [manualTitle, setManualTitle] = useState('');
   const [manualSummary, setManualSummary] = useState('');
@@ -469,6 +480,118 @@ export function MaterialsPage() {
     }
   }
 
+  async function handleUploadDocuments(files: FileList | File[] | null) {
+    const list = files ? Array.from(files).filter((f) => f.size > 0) : [];
+    if (list.length === 0) return;
+    setBusyKey('upload-docs');
+    setError(null);
+    setNotice(null);
+    try {
+      const form = new FormData();
+      form.append('positioning', uploadPositioning);
+      for (const f of list) {
+        form.append('files', f);
+      }
+      const response = await fetch('/api/career/materials/upload', {
+        method: 'POST',
+        body: form,
+      });
+      const json = (await response.json().catch(() => ({}))) as {
+        error?: string;
+        imported?: number;
+        updated?: number;
+        warnings?: string[];
+        items?: ReferenceMaterialView[];
+      };
+      if (!response.ok) {
+        throw new Error(json.error || '上传解析素材文件失败');
+      }
+      const ids = (json.items ?? []).map((item) => item.id);
+      setRecentlyUploadedIds(ids.length > 0 ? ids : undefined);
+      setOffset(0);
+      await Promise.all([loadPool(0), loadRecommendations(activeDirectionId, selectedBinding)]);
+      const warnSuffix = json.warnings?.length ? `（提示：${json.warnings[0]}）` : '';
+      const msg = `已上传解析 ${json.items?.length ?? list.length} 份素材（新增 ${json.imported ?? 0}、更新 ${json.updated ?? 0}）${warnSuffix}`;
+      setNotice(msg);
+      toast.success(msg);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '上传项目文档失败');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handlePasteMaterialUpload() {
+    if (!pasteBody.trim()) return;
+    setBusyKey('paste-doc');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await post<{ imported: number; updated: number; items: ReferenceMaterialView[] }>(
+        '/api/career/materials/upload',
+        {
+          title: pasteTitle.trim() || undefined,
+          text: pasteBody.trim(),
+          positioning: uploadPositioning,
+          sourceGroup: '手工粘贴素材',
+        },
+      );
+      const ids = (res.items ?? []).map((item) => item.id);
+      setRecentlyUploadedIds(ids.length > 0 ? ids : undefined);
+      setPasteTitle('');
+      setPasteBody('');
+      setPasteMode(false);
+      setOffset(0);
+      await Promise.all([loadPool(0), loadRecommendations(activeDirectionId, selectedBinding)]);
+      setNotice(`已保存并切片「${res.items[0]?.title ?? '项目笔记'}」，点击下方按钮即可智能推荐绑定到简历经历。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存粘贴素材失败');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleApplyRolePack(rolePackKey: RolePackKey) {
+    setBusyKey(`pack-${rolePackKey}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await post<{ packLabel: string }>('/api/career/directions', {
+        action: 'apply_role_pack',
+        rolePackKey,
+        disableOthers: true,
+      });
+      await Promise.all([loadContextData(), loadRecommendations('', selectedBinding)]);
+      const msg = `已切换至「${res.packLabel}」求职方向模板`;
+      setNotice(msg);
+      toast.success(msg);
+      emitSummaryRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换岗位大类模板失败');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleAutoDeriveDirections() {
+    setBusyKey('derive-dir');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await post<{ summary: string }>('/api/career/directions', {
+        action: 'auto_derive',
+      });
+      await Promise.all([loadContextData(), loadRecommendations('', selectedBinding)]);
+      setNotice(res.summary);
+      toast.success(res.summary);
+      emitSummaryRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '从简历识别方向失败');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
   async function handleImportFromPath() {
     if (!importPath.trim()) return;
     setBusyKey('import-path');
@@ -672,46 +795,45 @@ export function MaterialsPage() {
         <div>
           <h2 className="text-sm font-semibold text-foreground">
             {asHeroOnboarding
-              ? '第一步：先导入你的公司/行业参考素材库（推荐）'
-              : '导入或补充参考素材（物理隔离 · 不自动修改母简历）'}
+              ? '上传你的项目文档 / 参考案例（推荐，无须配置 JSON）'
+              : '上传项目文档或粘贴项目笔记（安全隔离 · 不直接改动简历底稿）'}
           </h2>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            导入本地 JSON 索引（如 company_materials_index.json）或手工录入典型案例；所有资料严格隔离存放在独立素材池，只有你主动「转化入稿」才会进入母简历。
+            直接拖入或选择 .docx、文字版 .pdf、.md、.txt（如周报、项目复盘、PRD、竞品拆解），系统会自动提取全文并智能推荐绑定到对应简历经历。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent">
-            <Upload className="h-3.5 w-3.5" />
-            上传 JSON 索引
-            <input
-              type="file"
-              accept=".json,application/json"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0] ?? null;
-                e.target.value = '';
-                void handleUploadJson(file);
-              }}
-            />
-          </label>
-          <button
-            type="button"
-            onClick={() => setShowManualMaterial((v) => !v)}
-            className="rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent"
-          >
-            {showManualMaterial ? '收起手工录入' : '+ 手工录入单条'}
-          </button>
-          {hasDesktopFileApi && (
+          <div className="flex items-center rounded-lg border border-border bg-background p-0.5 text-xs">
             <button
               type="button"
-              onClick={() => void pickBaseDirectory()}
-              className="inline-flex items-center gap-1 rounded-lg border border-border bg-background px-3 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
-              title={baseDir || '设置本机打开原文件的根目录'}
+              onClick={() => setUploadPositioning('verified_work')}
+              className={`rounded-md px-2.5 py-1 transition ${
+                uploadPositioning === 'verified_work'
+                  ? 'bg-sky-600 font-medium text-white'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
             >
-              <FolderOpen className="h-3.5 w-3.5" />
-              {baseDir ? '已设根目录（可更换）' : '设置素材根目录'}
+              📘 我的项目底稿
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() => setUploadPositioning('domain_study')}
+              className={`rounded-md px-2.5 py-1 transition ${
+                uploadPositioning === 'domain_study'
+                  ? 'bg-amber-500 font-medium text-white'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              📙 行业参考案例
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPasteMode((v) => !v)}
+            className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent"
+          >
+            {pasteMode ? '收起粘贴框' : '+ 直接粘贴笔记'}
+          </button>
           {!asHeroOnboarding && (
             <button
               type="button"
@@ -724,82 +846,205 @@ export function MaterialsPage() {
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 rounded-lg bg-background/80 p-2.5 border border-border/60">
-        <input
-          type="text"
-          value={importPath}
-          onChange={(e) => setImportPath(e.target.value)}
-          placeholder="粘贴本地 JSON 索引完整路径（例如：...\company_materials_index.json）"
-          className="min-w-[260px] flex-1 rounded border border-border bg-background px-3 py-1.5 text-xs text-foreground"
-        />
-        <button
-          type="button"
-          disabled={busyKey === 'import-path' || !importPath.trim()}
-          onClick={() => void handleImportFromPath()}
-          className="rounded-lg bg-brand px-3.5 py-1.5 text-xs font-medium text-brand-foreground hover:bg-brand-hover disabled:opacity-50"
-        >
-          {busyKey === 'import-path' ? '导入中...' : '一键导入本地索引'}
-        </button>
-      </div>
-
-      {baseDir && (
-        <div className="text-[11px] text-muted-foreground">
-          当前原文件根目录：<span className="font-mono text-foreground">{baseDir}</span>
+      {/* Primary Drag-and-Drop / Multi-File Upload Zone */}
+      <label
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOverUpload(true);
+        }}
+        onDragLeave={() => setDragOverUpload(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOverUpload(false);
+          void handleUploadDocuments(e.dataTransfer.files);
+        }}
+        className={`flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed px-4 py-6 text-center transition ${
+          dragOverUpload
+            ? 'border-brand bg-brand-muted/30'
+            : 'border-border bg-background/80 hover:border-brand/60 hover:bg-muted/30'
+        }`}
+      >
+        <Upload className="h-5 w-5 text-brand" />
+        <div className="text-sm font-medium text-foreground">
+          {busyKey === 'upload-docs'
+            ? '正在解析文档并提取关键业务段落…'
+            : '点击选择或把项目文档拖到这里（支持 .docx / .pdf / .md / .txt，可多选）'}
         </div>
-      )}
+        <div className="text-[11px] text-muted-foreground">
+          上传后将标为「{uploadPositioning === 'verified_work' ? '📘 我的项目底稿' : '📙 行业参考案例'}」，支持随时切换定位并自动切片检索
+        </div>
+        <input
+          type="file"
+          multiple
+          accept=".docx,.pdf,.md,.markdown,.txt"
+          disabled={busyKey === 'upload-docs'}
+          className="hidden"
+          onChange={(e) => {
+            const files = e.target.files;
+            void handleUploadDocuments(files);
+            e.target.value = '';
+          }}
+        />
+      </label>
 
-      {showManualMaterial && (
+      {pasteMode && (
         <div className="space-y-2 rounded-lg border border-dashed border-border bg-muted/40 p-3">
           <input
             type="text"
-            value={manualTitle}
-            onChange={(e) => setManualTitle(e.target.value)}
-            placeholder="素材标题（例如：某跨系统对账与异常闭环方案 / 某自动化设备选型评估）"
+            value={pasteTitle}
+            onChange={(e) => setPasteTitle(e.target.value)}
+            placeholder="素材标题（例如：结算规则重构复盘 / RAG 评测实践拆解）"
             className="w-full rounded border border-border bg-background px-3 py-1.5 text-sm text-foreground"
           />
           <textarea
-            value={manualSummary}
-            onChange={(e) => setManualSummary(e.target.value)}
-            rows={3}
-            placeholder="核心业务背景、规则要点与可借鉴结论（建议做脱敏表述）"
+            value={pasteBody}
+            onChange={(e) => setPasteBody(e.target.value)}
+            rows={5}
+            placeholder="直接粘贴周报、项目复盘、方案笔记或行业拆解长文，系统会自动保存全文并按段落相关度供 AI 切片参考…"
             className="w-full rounded border border-border bg-background px-3 py-1.5 text-xs text-foreground"
           />
-          <input
-            type="text"
-            value={manualRelPath}
-            onChange={(e) => setManualRelPath(e.target.value)}
-            placeholder="本地文件相对/绝对路径（可选，便于桌面端一键打开原文）"
-            className="w-full rounded border border-border bg-background px-3 py-1.5 text-xs text-foreground"
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="text-muted-foreground">适用方向：</span>
-              {['AI产品', '具身智能', 'B端软件', 'C端软件', '硬件产品'].map((track) => (
-                <label key={track} className="inline-flex items-center gap-1 text-foreground">
-                  <input
-                    type="checkbox"
-                    checked={manualTracks.includes(track)}
-                    onChange={(e) =>
-                      setManualTracks((prev) =>
-                        e.target.checked ? [...prev, track] : prev.filter((t) => t !== track),
-                      )
-                    }
-                  />
-                  <span>{track}</span>
-                </label>
-              ))}
-            </div>
+          <div className="flex justify-end gap-2">
             <button
               type="button"
-              disabled={busyKey === 'add-mat' || !manualTitle.trim()}
-              onClick={() => void handleCreateManualMaterial()}
-              className="rounded-lg bg-brand px-3.5 py-1.5 text-xs font-medium text-brand-foreground hover:bg-brand-hover disabled:opacity-50"
+              disabled={busyKey === 'paste-doc' || !pasteBody.trim()}
+              onClick={() => void handlePasteMaterialUpload()}
+              className="rounded-lg bg-brand px-4 py-1.5 text-xs font-medium text-brand-foreground hover:bg-brand-hover disabled:opacity-50"
             >
-              保存到素材池
+              {busyKey === 'paste-doc' ? '保存中…' : '保存并进入素材库'}
             </button>
           </div>
         </div>
       )}
+
+      {recentlyUploadedIds && recentlyUploadedIds.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
+          <span>已导入 {recentlyUploadedIds.length} 份新素材！现在可立即匹配到简历经历，优化时自动引用。</span>
+          <button
+            type="button"
+            onClick={() => setAutoBindOpen(true)}
+            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1 font-medium text-white hover:bg-emerald-700"
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            一键推荐绑定到简历经历 →
+          </button>
+        </div>
+      )}
+
+      <details className="rounded-lg border border-border/70 bg-background/60 px-3 py-2 text-xs">
+        <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+          高级导入：从本地 JSON 索引或桌面目录批量导入
+        </summary>
+        <div className="mt-2.5 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent">
+              <Upload className="h-3.5 w-3.5" />
+              上传 JSON 索引
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0] ?? null;
+                  e.target.value = '';
+                  void handleUploadJson(file);
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => setShowManualMaterial((v) => !v)}
+              className="rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent"
+            >
+              {showManualMaterial ? '收起精简条目录入' : '+ 手工录入单条索引'}
+            </button>
+            {hasDesktopFileApi && (
+              <button
+                type="button"
+                onClick={() => void pickBaseDirectory()}
+                className="inline-flex items-center gap-1 rounded-lg border border-border bg-background px-3 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                title={baseDir || '设置本机打开原文件的根目录'}
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                {baseDir ? '已设根目录（可更换）' : '设置素材根目录'}
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={importPath}
+              onChange={(e) => setImportPath(e.target.value)}
+              placeholder="粘贴本地 JSON 索引完整路径（例如：...\\company_materials_index.json）"
+              className="min-w-[240px] flex-1 rounded border border-border bg-background px-3 py-1.5 text-xs text-foreground"
+            />
+            <button
+              type="button"
+              disabled={busyKey === 'import-path' || !importPath.trim()}
+              onClick={() => void handleImportFromPath()}
+              className="rounded-lg bg-brand px-3.5 py-1.5 text-xs font-medium text-brand-foreground hover:bg-brand-hover disabled:opacity-50"
+            >
+              {busyKey === 'import-path' ? '导入中...' : '导入本地索引'}
+            </button>
+          </div>
+          {baseDir && (
+            <div className="text-[11px] text-muted-foreground">
+              当前原文件根目录：<span className="font-mono text-foreground">{baseDir}</span>
+            </div>
+          )}
+          {showManualMaterial && (
+            <div className="space-y-2 rounded-lg border border-dashed border-border bg-muted/40 p-3">
+              <input
+                type="text"
+                value={manualTitle}
+                onChange={(e) => setManualTitle(e.target.value)}
+                placeholder="素材标题（例如：某跨系统对账与异常闭环方案 / 某自动化设备选型评估）"
+                className="w-full rounded border border-border bg-background px-3 py-1.5 text-sm text-foreground"
+              />
+              <textarea
+                value={manualSummary}
+                onChange={(e) => setManualSummary(e.target.value)}
+                rows={3}
+                placeholder="核心业务背景、规则要点与可借鉴结论（建议做脱敏表述）"
+                className="w-full rounded border border-border bg-background px-3 py-1.5 text-xs text-foreground"
+              />
+              <input
+                type="text"
+                value={manualRelPath}
+                onChange={(e) => setManualRelPath(e.target.value)}
+                placeholder="本地文件相对/绝对路径（可选，便于桌面端一键打开原文）"
+                className="w-full rounded border border-border bg-background px-3 py-1.5 text-xs text-foreground"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-muted-foreground">适用方向：</span>
+                  {['AI产品', '具身智能', 'B端软件', 'C端软件', '硬件产品'].map((track) => (
+                    <label key={track} className="inline-flex items-center gap-1 text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={manualTracks.includes(track)}
+                        onChange={(e) =>
+                          setManualTracks((prev) =>
+                            e.target.checked ? [...prev, track] : prev.filter((t) => t !== track),
+                          )
+                        }
+                      />
+                      <span>{track}</span>
+                    </label>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  disabled={busyKey === 'add-mat' || !manualTitle.trim()}
+                  onClick={() => void handleCreateManualMaterial()}
+                  className="rounded-lg bg-brand px-3.5 py-1.5 text-xs font-medium text-brand-foreground hover:bg-brand-hover disabled:opacity-50"
+                >
+                  保存到素材池
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </details>
     </section>
   );
 
@@ -812,21 +1057,34 @@ export function MaterialsPage() {
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-foreground">求职方向与公司素材池</h1>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">项目素材库与求职方向</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            个人真实经历（母简历）与公司/行业资料严格隔离：先统一确认主攻/次选方向或绑定目标/已收藏岗位，再拆解推荐素材并查看原文，学透后再转化入稿。
+            把个人经历底稿与项目文档、行业参考案例分开管理：可直接上传文档并一键智能绑定到简历经历，或学透后按需转化写入简历。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {!isEmptyPool && (
-            <button
-              type="button"
-              onClick={() => setShowImportPanel((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg bg-brand px-3 py-1.5 text-xs font-medium text-brand-foreground hover:bg-brand-hover"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {showImportPanel ? '收起导入面板' : '导入素材'}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setRecentlyUploadedIds(undefined);
+                  setAutoBindOpen(true);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-brand/40 bg-brand-muted/30 px-3 py-1.5 text-xs font-medium text-brand hover:bg-brand-muted/50"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                智能绑定到简历经历
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowImportPanel((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg bg-brand px-3 py-1.5 text-xs font-medium text-brand-foreground hover:bg-brand-hover"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {showImportPanel ? '收起上传面板' : '上传项目素材'}
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -839,13 +1097,13 @@ export function MaterialsPage() {
             href="/career/growth"
             className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs text-foreground hover:bg-accent"
           >
-            技能成长 →
+            短板补学 →
           </Link>
           <Link
             href="/career/master"
             className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs text-foreground hover:bg-accent"
           >
-            母简历库 →
+            简历底稿 →
           </Link>
         </div>
       </div>
@@ -876,16 +1134,46 @@ export function MaterialsPage() {
               这里的「主攻」「次选」直接与全工作台职业画像同步，决定「岗位发现」打分排序与下方公司素材推荐焦点；每个方向都支持自定义关键词。
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setEditingDirection(null);
-              setShowNewDirection((v) => !v);
-            }}
-            className="rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent"
-          >
-            {showNewDirection ? '收起新增' : '+ 新增自定义方向'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="切换岗位大类模板"
+              value=""
+              disabled={busyKey?.startsWith('pack-') || busyKey === 'derive-dir'}
+              onChange={(e) => {
+                const val = e.target.value as RolePackKey | '';
+                if (val) void handleApplyRolePack(val);
+              }}
+              className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground"
+            >
+              <option value="" disabled>
+                切换岗位大类模板…
+              </option>
+              {ROLE_PACK_PRESETS.map((pack) => (
+                <option key={pack.key} value={pack.key}>
+                  {pack.label}（{pack.directions.length}个方向）
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={busyKey === 'derive-dir'}
+              onClick={() => void handleAutoDeriveDirections()}
+              className="inline-flex items-center gap-1 rounded-lg border border-brand/40 bg-brand-muted/30 px-3 py-1.5 text-xs font-medium text-brand hover:bg-brand-muted/50 disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {busyKey === 'derive-dir' ? '识别中…' : '从简历底稿自动识别'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingDirection(null);
+                setShowNewDirection((v) => !v);
+              }}
+              className="rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent"
+            >
+              {showNewDirection ? '收起新增' : '+ 新增自定义方向'}
+            </button>
+          </div>
         </div>
 
         {/* Career profile live context strip */}
@@ -1678,6 +1966,18 @@ export function MaterialsPage() {
           const dir = deleteDirConfirm;
           setDeleteDirConfirm(null);
           if (dir) await handleDeleteDirection(dir);
+        }}
+      />
+
+      <AutoBindMaterialsModal
+        open={autoBindOpen}
+        onClose={() => setAutoBindOpen(false)}
+        onlyMaterialIds={recentlyUploadedIds}
+        onBound={async (msg) => {
+          setRecentlyUploadedIds(undefined);
+          setNotice(msg);
+          toast.success(msg);
+          await Promise.all([loadPool(offset), loadRecommendations(activeDirectionId, selectedBinding)]);
         }}
       />
     </div>

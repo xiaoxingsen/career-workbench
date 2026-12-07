@@ -14,6 +14,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Wand2,
 } from 'lucide-react';
@@ -45,7 +46,7 @@ import { useDragMultiSelect } from './use-drag-select';
 import { ALL_TEMPLATES, TEMPLATE_GROUPS, templateLabel } from '@/lib/career/templates';
 import { detectCrossSectionDuplicates } from '@/lib/career/duplicate-check';
 import { downloadDraftResume, downloadFinal, formatTime, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
-import { MATERIAL_ROLE_BADGE, type MaterialPositioning, type MaterialsListResponse, type ReferenceMaterialView } from '@/lib/career/materials-types';
+import { MATERIAL_ROLE_BADGE, type MaterialPositioning, type MaterialRecommendation, type MaterialsListResponse, type ReferenceMaterialView } from '@/lib/career/materials-types';
 import { REWRITE_DEPTH_PRESETS } from '@/lib/career/optimizer/pm-rubric';
 import type { InvestigatePrepareResult, InvestigateRunResult, PromptPackView } from '@/lib/career/optimizer/types';
 import type { Draft, Evidence, Fact, Overrides, Pick, ProposalStyle, Requirement, RewriteDepth, RewriteProposal } from '@/lib/career/types';
@@ -143,8 +144,10 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   const [contextFactIds, setContextFactIds] = useState<string[]>([]);
   const [materialIds, setMaterialIds] = useState<string[]>([]);
   const [linkedMaterials, setLinkedMaterials] = useState<ReferenceMaterialView[]>([]);
+  const [jobRecommendations, setJobRecommendations] = useState<MaterialRecommendation[]>([]);
   const [includeGlobalSkeleton, setIncludeGlobalSkeleton] = useState(true);
   const appliedInitialCtxRef = useRef<string | null>(null);
+  const autoMountedJobRef = useRef<string | null>(null);
 
   // Path B: Investigate requirement state
   const [investigateReqId, setInvestigateReqId] = useState<string | null>(null);
@@ -244,14 +247,31 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           `已自动挂载发现岗位推荐的提示词方案${initCtx.materialIds?.length ? `与 ${initCtx.materialIds.length} 份关联参考素材` : ''}（素材仅作思路参考，不直接写为实绩）。`,
         );
       }
-      const [loadedResume, allFinals, loadedMats] = await Promise.all([
+      const [loadedResume, allFinals, loadedMats, recRes] = await Promise.all([
         request<Resume>(`/api/resume/${loadedDraft.resumeId}`).catch(() => null),
         request<FinalView[]>('/api/career/finals'),
         request<MaterialsListResponse>('/api/career/materials?limit=200').catch(() => null),
+        request<{ recommendations?: MaterialRecommendation[] }>(
+          `/api/career/materials/recommend?jobId=${encodeURIComponent(loadedDraft.jobId)}&limit=6`,
+        ).catch(() => null),
       ]);
       setResume(loadedResume);
       if (loadedMats?.items) {
         setLinkedMaterials(loadedMats.items);
+      }
+      const recs = recRes?.recommendations ?? [];
+      setJobRecommendations(recs);
+      if (autoMountedJobRef.current !== draftId) {
+        autoMountedJobRef.current = draftId;
+        if (!(initCtx?.materialIds?.length)) {
+          const topAutoIds = recs
+            .filter((r) => r.matchScore >= 45)
+            .slice(0, 3)
+            .map((r) => r.material.id);
+          if (topAutoIds.length > 0) {
+            setMaterialIds(topAutoIds);
+          }
+        }
       }
       if (loadedResume) {
         setSelectedExportSections((prev) =>
@@ -875,28 +895,68 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {promptPacks.length > 0 && (
-            <select
-              value={promptPackId}
-              onChange={(e) => setPromptPackId(e.target.value)}
-              disabled={busy}
-              className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-              title="选择优化提示词方案（在右上角设置 → AI 提示词库管理）"
-            >
-              <option value="">提示词：跟随默认</option>
-              {promptPacks.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}{p.isDefault ? '（默认）' : ''}
-                </option>
-              ))}
-            </select>
-          )}
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button variant="outline" size="sm" disabled={busy} title="配置提示词方案、全局骨架与双轮审稿">
+                <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />
+                改写偏好
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-72 space-y-3 p-3 text-xs">
+              <div className="font-semibold text-zinc-900 dark:text-zinc-100">专家改写偏好设置</div>
+              {promptPacks.length > 0 && (
+                <div className="space-y-1">
+                  <label className="text-[11px] text-zinc-500">提示词方案（在设置 → AI 提示词库管理）</label>
+                  <select
+                    value={promptPackId}
+                    onChange={(e) => setPromptPackId(e.target.value)}
+                    disabled={busy}
+                    className="h-8 w-full rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                  >
+                    <option value="">跟随默认方案</option>
+                    {promptPacks.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}{p.isDefault ? '（默认）' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <label className="flex cursor-pointer items-center gap-2 text-zinc-700 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={includeGlobalSkeleton}
+                  onChange={(e) => setIncludeGlobalSkeleton(e.target.checked)}
+                />
+                <span>携带全局只读防重复骨架</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-zinc-700 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={deepReviewSingle}
+                  onChange={(e) => setDeepReviewSingle(e.target.checked)}
+                />
+                <span>开启单句招聘官双轮审稿（多 1 次调用）</span>
+              </label>
+            </PopoverContent>
+          </Popover>
           <Button
             variant={showContextDrawer ? 'secondary' : 'outline'}
             size="sm"
             onClick={() => setShowContextDrawer((v) => !v)}
           >
             本次用料 ({contextFactIds.length + materialIds.length})
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setExpModalMaterialIds(materialIds);
+              setExpModalOpen(true);
+            }}
+          >
+            <Plus className="mr-1 h-3.5 w-3.5" />
+            由素材新建经历
           </Button>
           <Button variant="outline" size="sm" asChild>
             <Link href={`/career/new?jobId=${draft.jobId}`}>编辑岗位 JD</Link>
@@ -933,7 +993,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
             批量生成改写提案
           </Button>
           <Button variant="outline" size="sm" onClick={() => window.open(`/${locale}/editor/${draft.resumeId}`, '_blank')}>
-            在完整编辑器中排版
+            完整排版
           </Button>
           <Button size="sm" disabled={busy} onClick={() => void runFinalize(false)}>
             定稿
@@ -958,9 +1018,71 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         </div>
       )}
 
+      {jobRecommendations.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200/80 bg-sky-50/50 px-3.5 py-2 text-xs dark:border-sky-900/60 dark:bg-sky-950/25">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-sky-900 dark:text-sky-200">🎯 本岗推荐素材（点击挂载供 AI 引用）：</span>
+            {jobRecommendations.slice(0, 4).map((rec) => {
+              const m = rec.material;
+              const mounted = materialIds.includes(m.id);
+              const roleMeta = MATERIAL_ROLE_BADGE[m.positioning as MaterialPositioning] ?? MATERIAL_ROLE_BADGE.unassigned;
+              return (
+                <div
+                  key={m.id}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] transition ${
+                    mounted
+                      ? 'border-sky-600 bg-sky-600 text-white'
+                      : 'border-sky-200 bg-white text-zinc-700 hover:bg-sky-50 dark:border-sky-800 dark:bg-zinc-900 dark:text-zinc-200'
+                  }`}
+                  title={`${rec.matchReasons.join('；')} — 点击${mounted ? '取消挂载' : '挂载'}`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMaterialIds((prev) =>
+                        prev.includes(m.id)
+                          ? prev.filter((id) => id !== m.id)
+                          : prev.length >= 4
+                            ? prev
+                            : [...prev, m.id],
+                      );
+                    }}
+                    className="inline-flex items-center gap-1"
+                  >
+                    <span>{mounted ? '✓' : roleMeta.shortLabel}</span>
+                    <span className="max-w-[160px] truncate font-medium">{m.title}</span>
+                    <span className={`text-[10px] ${mounted ? 'text-white/85' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                      {rec.matchScore}分
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInspectMaterialId(m.id)}
+                    className={`ml-0.5 underline text-[10px] ${mounted ? 'text-white/90' : 'text-zinc-500 hover:text-zinc-800'}`}
+                  >
+                    详情
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setExpModalMaterialIds(jobRecommendations.slice(0, 2).map((r) => r.material.id));
+              setExpModalOpen(true);
+            }}
+            className="shrink-0 rounded-md border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-zinc-900 dark:text-sky-200"
+          >
+            + 由推荐素材新建经历
+          </button>
+        </div>
+      )}
+
       {showContextDrawer && (
         <ContextPickerDrawer
           compact
+          jobId={draft.jobId}
           availableFacts={draft.facts
             .filter((f) => f.kind === 'bullet' && (f.confirmed || f.provisional) && !f.archived)
             .map((f) => ({ id: f.id, section: f.section, group: f.group, text: f.text }))}
@@ -976,7 +1098,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
 
       {draft.provisional && (
         <Notice tone="info">
-          这份稿里包含{(draft.unconfirmedItems?.length ?? 0) > 0 ? ` ${draft.unconfirmedItems?.length} 条` : ''}暂用或未确认的内容。点击「定稿」时会弹出清单供你逐条确认或放行。
+          这份稿里包含{(draft.unconfirmedItems?.length ?? 0) > 0 ? ` ${draft.unconfirmedItems?.length} 条` : ''}待你确认的内容。点击「定稿」时会弹出清单供你逐条确认或放行。
         </Notice>
       )}
       {draft.editedInEditor && (
@@ -1572,7 +1694,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                         onClick={() => void prepareInvestigateReq(req.id)}
                       >
                         <Search className="mr-1 h-3 w-3" />
-                        {investigateReqId === req.id ? '收起查证' : '按岗补经历'}
+                        {investigateReqId === req.id ? '收起补写' : '按要求补写'}
                       </Button>
                     </div>
                     <p className="mt-1.5 font-medium text-zinc-900 dark:text-zinc-100">{req.text}</p>
@@ -2119,6 +2241,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
         open={expModalOpen}
         onClose={() => setExpModalOpen(false)}
         mode="draft"
+        jobId={draft.jobId}
         draftId={draft.id}
         draftRevision={latestRevisionRef.current || draft.revision}
         masterRevision={draft.latestMasterRevision ?? draft.masterRevision}

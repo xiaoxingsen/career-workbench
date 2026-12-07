@@ -23,24 +23,24 @@ interface NavStageGroup {
 
 const STAGE_GROUPS: NavStageGroup[] = [
   {
-    stage: '底座',
+    stage: '底稿',
     items: [
-      { href: '/career/master', label: '母简历', match: /^\/career\/master/, badgeKey: 'conflicts' },
-      { href: '/career/materials', label: '方向与素材', match: /^\/career\/materials/ },
+      { href: '/career/master', label: '简历底稿', match: /^\/career\/master/, badgeKey: 'conflicts' },
+      { href: '/career/materials', label: '项目素材库', match: /^\/career\/materials/ },
     ],
   },
   {
-    stage: '作战',
+    stage: '定制',
     items: [
-      { href: '/career/discover', label: '岗位发现', match: /^\/career\/discover/, badgeKey: 'queue' },
-      { href: '/career/jobs', label: '岗位版本', match: /^\/career\/(jobs|new|drafts)/ },
+      { href: '/career/discover', label: '搜岗筛选', match: /^\/career\/discover/, badgeKey: 'queue' },
+      { href: '/career/jobs', label: '定制简历', match: /^\/career\/(jobs|new|drafts)/ },
     ],
   },
   {
     stage: '复盘',
     items: [
-      { href: '/career/applications', label: '投递台账', match: /^\/career\/applications/ },
-      { href: '/career/growth', label: '技能成长', match: /^\/career\/growth/ },
+      { href: '/career/applications', label: '投递与面试', match: /^\/career\/applications/ },
+      { href: '/career/growth', label: '短板补学', match: /^\/career\/growth/ },
     ],
   },
 ];

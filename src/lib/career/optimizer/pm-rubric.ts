@@ -25,6 +25,8 @@ export interface RewriteDepthPreset {
   depth: RewriteDepth;
   label: string;
   shortLabel: string;
+  uiLabel: string;
+  uiHint: string;
   hint: string;
   badgeClass: string;
   defaultPrompt: string;
@@ -35,6 +37,8 @@ export const REWRITE_DEPTH_PRESETS: Record<RewriteDepth, RewriteDepthPreset> = {
     depth: 'faithful',
     label: '1档 · 原貌精修',
     shortLabel: '原貌',
+    uiLabel: '1档 · 润色字句',
+    uiHint: '只顺语句、去 AI 套话，角色和数字 100% 保持原样',
     hint: '仅调语序/动词/去AI味，仅用原档校准术语；角色、阶段、数字 100% 锁定原句',
     badgeClass: 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200',
     defaultPrompt: [
@@ -48,6 +52,8 @@ export const REWRITE_DEPTH_PRESETS: Record<RewriteDepth, RewriteDepthPreset> = {
     depth: 'enrich',
     label: '2档 · 素材扩写',
     shortLabel: '扩写',
+    uiLabel: '2档 · 补充细节',
+    uiHint: '从「📘我的项目底稿」补齐漏写的业务规则与交付细节，不编数字不拔高角色',
     hint: '从📘项目原档补齐漏写的业务卡点、规则边界、异常处理与验收；可借📙蓝本术语，禁编数字与拔高角色',
     badgeClass: 'border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-200',
     defaultPrompt: [
@@ -62,6 +68,8 @@ export const REWRITE_DEPTH_PRESETS: Record<RewriteDepth, RewriteDepthPreset> = {
     depth: 'elevate',
     label: '3档 · 升维重构',
     shortLabel: '升维',
+    uiLabel: '3档 · 拔高深度',
+    uiHint: '参考「📙行业参考案例」重构高阶机制；缺数字用 [建议核填量级] 占位并生成面试备忘',
     hint: '允许嫁接📙升维蓝本高阶机制（规则引擎/评测集/状态机/人工闸门）重塑操盘深度；缺数字必须用[建议核填量级: XX%]占位并输出圆场底牌',
     badgeClass: 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200',
     defaultPrompt: [

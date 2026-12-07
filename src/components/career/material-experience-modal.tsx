@@ -11,6 +11,7 @@ import { hasModel, modelHeaders, patch, post, request } from '@/lib/career/clien
 import {
   MATERIAL_ROLE_BADGE,
   type MaterialPositioning,
+  type MaterialRecommendation,
   type MaterialsListResponse,
   type ReferenceMaterialView,
 } from '@/lib/career/materials-types';
@@ -22,6 +23,7 @@ export interface MaterialExperienceModalProps {
   open: boolean;
   onClose: () => void;
   mode: 'master' | 'draft';
+  jobId?: string;
   draftId?: string;
   draftRevision?: number;
   masterRevision?: number;
@@ -42,6 +44,7 @@ interface EditableBullet {
 
 function MaterialExperienceModalBody(props: MaterialExperienceModalProps) {
   const [materials, setMaterials] = useState<ReferenceMaterialView[]>([]);
+  const [recMap, setRecMap] = useState<Record<string, { matchScore: number; reason: string }>>({});
   const [matsLoading, setMatsLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>(() => props.defaultMaterialIds ?? []);
@@ -64,11 +67,26 @@ function MaterialExperienceModalBody(props: MaterialExperienceModalProps) {
 
   useEffect(() => {
     let cancelled = false;
-    request<MaterialsListResponse>('/api/career/materials?limit=200')
-      .then((res) => {
+    const matReq = request<MaterialsListResponse>('/api/career/materials?limit=200');
+    const recReq = props.jobId
+      ? request<{ recommendations?: MaterialRecommendation[] }>(
+          `/api/career/materials/recommend?jobId=${encodeURIComponent(props.jobId)}&limit=12`,
+        ).catch(() => null)
+      : Promise.resolve(null);
+
+    Promise.all([matReq, recReq])
+      .then(([res, recRes]) => {
         if (cancelled) return;
         const items = (res?.items ?? []).filter((m) => m.status !== 'archived');
         setMaterials(items);
+        const nextRec: Record<string, { matchScore: number; reason: string }> = {};
+        for (const r of recRes?.recommendations ?? []) {
+          nextRec[r.material.id] = {
+            matchScore: r.matchScore,
+            reason: r.matchReasons[0] ?? '贴合本岗要求',
+          };
+        }
+        setRecMap(nextRec);
       })
       .catch(() => {})
       .finally(() => {
@@ -77,7 +95,7 @@ function MaterialExperienceModalBody(props: MaterialExperienceModalProps) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [props.jobId]);
 
   const filteredMaterials = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -85,6 +103,12 @@ function MaterialExperienceModalBody(props: MaterialExperienceModalProps) {
       const aSel = selectedIds.includes(a.id) ? 0 : 1;
       const bSel = selectedIds.includes(b.id) ? 0 : 1;
       if (aSel !== bSel) return aSel - bSel;
+      const aRec = recMap[a.id]?.matchScore ?? 0;
+      const bRec = recMap[b.id]?.matchScore ?? 0;
+      if (aRec !== bRec) return bRec - aRec;
+      const aUnbound = a.linkedGroups.length === 0 && a.linkedFactIds.length === 0 ? 1 : 0;
+      const bUnbound = b.linkedGroups.length === 0 && b.linkedFactIds.length === 0 ? 1 : 0;
+      if (aUnbound !== bUnbound) return bUnbound - aUnbound;
       return b.valueScore - a.valueScore;
     });
     if (!q) return sorted;
@@ -95,7 +119,16 @@ function MaterialExperienceModalBody(props: MaterialExperienceModalProps) {
         m.summary.toLowerCase().includes(q) ||
         m.domains.join(' ').toLowerCase().includes(q),
     );
-  }, [materials, search, selectedIds]);
+  }, [materials, recMap, search, selectedIds]);
+
+  const topRecommendedIds = useMemo(
+    () =>
+      Object.entries(recMap)
+        .sort((a, b) => b[1].matchScore - a[1].matchScore)
+        .slice(0, 3)
+        .map(([id]) => id),
+    [recMap],
+  );
 
   const toggleMat = (id: string) => {
     setSelectedIds((prev) => {
@@ -276,9 +309,22 @@ function MaterialExperienceModalBody(props: MaterialExperienceModalProps) {
       {/* Material Picker */}
       <div className="space-y-2 rounded-lg border border-zinc-200 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-900/50">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-            1. 选择公司或参考素材（已选 {selectedIds.length}/6 份）
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+              1. 选择项目或参考素材（已选 {selectedIds.length}/6 份）
+            </span>
+            {topRecommendedIds.length > 0 && (
+              <button
+                type="button"
+                disabled={generating || saving}
+                onClick={() => setSelectedIds(topRecommendedIds)}
+                className="inline-flex items-center gap-1 rounded border border-sky-300 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200"
+              >
+                <Sparkles className="h-3 w-3" />
+                一键选本岗推荐 Top {topRecommendedIds.length}
+              </button>
+            )}
+          </div>
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -289,13 +335,15 @@ function MaterialExperienceModalBody(props: MaterialExperienceModalProps) {
         {matsLoading ? (
           <p className="py-2 text-zinc-500">正在加载素材库…</p>
         ) : filteredMaterials.length === 0 ? (
-          <p className="py-2 text-zinc-500">暂无匹配素材，请先在「方向与素材」导入公司或参考文档。</p>
+          <p className="py-2 text-zinc-500">暂无匹配素材，请先在「项目素材库」上传项目或参考文档。</p>
         ) : (
           <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
             {filteredMaterials.slice(0, 60).map((m) => {
               const checked = selectedIds.includes(m.id);
               const badge =
                 MATERIAL_ROLE_BADGE[m.positioning as MaterialPositioning] ?? MATERIAL_ROLE_BADGE.unassigned;
+              const rec = recMap[m.id];
+              const isUnbound = m.linkedGroups.length === 0 && m.linkedFactIds.length === 0;
               return (
                 <label
                   key={m.id}
@@ -317,11 +365,27 @@ function MaterialExperienceModalBody(props: MaterialExperienceModalProps) {
                       <span className={`rounded border px-1 py-0.2 text-[10px] ${badge.badgeClass}`}>
                         {badge.shortLabel}
                       </span>
+                      {rec && (
+                        <span className="rounded bg-emerald-100 px-1.5 py-0.2 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
+                          🎯 本岗推荐 {rec.matchScore}分
+                        </span>
+                      )}
+                      {isUnbound && (
+                        <span className="rounded bg-violet-100 px-1.5 py-0.2 text-[10px] text-violet-800 dark:bg-violet-950/60 dark:text-violet-200">
+                          ✨ 未绑现有经历 · 适合新建
+                        </span>
+                      )}
                       <span className="font-medium text-zinc-900 dark:text-zinc-100">{m.title}</span>
                       <span className="text-[10px] text-zinc-400">{m.sourceGroup}</span>
                     </div>
-                    {m.summary && (
-                      <p className="mt-0.5 line-clamp-1 text-[11px] text-zinc-500">{m.summary}</p>
+                    {rec ? (
+                      <p className="mt-0.5 line-clamp-1 text-[11px] text-emerald-700 dark:text-emerald-300">
+                        {rec.reason}
+                      </p>
+                    ) : (
+                      m.summary && (
+                        <p className="mt-0.5 line-clamp-1 text-[11px] text-zinc-500">{m.summary}</p>
+                      )
                     )}
                   </div>
                 </label>

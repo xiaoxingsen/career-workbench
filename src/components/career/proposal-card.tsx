@@ -148,7 +148,7 @@ export function ProposalCard({ proposal, busy, onDecide, onPracticeSentence, onI
 
       {proposal.defenseTip && (
         <div className="mt-1.5 rounded border border-amber-200 bg-amber-50/70 px-2 py-1.5 text-[11px] text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
-          <span className="font-semibold">圆场底牌（应答口径）：</span>
+          <span className="font-semibold">面试追问备忘（圆场底牌）：</span>
           <span>{proposal.defenseTip}</span>
         </div>
       )}

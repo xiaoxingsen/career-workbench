@@ -37,7 +37,7 @@ export const CONFLICT_TYPE: Record<Conflict['type'], string> = {
 /** The status of a paragraph as one short word for the list. */
 export function factStatus(fact: Fact): { label: string; className: string } {
   if (fact.archived) return { label: '已隐藏', className: 'bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400' };
-  if (fact.provisional) return { label: '暂用·待核准', className: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' };
+  if (fact.provisional) return { label: '待你确认', className: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' };
   if (fact.confirmed) return { label: fact.note === '你手工添加' ? '手工添加' : '已确认', className: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' };
   return { label: '待核实', className: 'bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300' };
 }

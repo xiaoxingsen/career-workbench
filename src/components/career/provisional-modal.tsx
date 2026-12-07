@@ -40,7 +40,7 @@ export function ProvisionalModal({
           </DialogTitle>
         </DialogHeader>
         <p className="text-xs text-zinc-600 dark:text-zinc-400">
-          以下条目属于「暂用待核 / 待核实」或「3档·升维重构」。请确认你已掌握升维条目的圆场口径与细节，放行定稿后系统会把所有扩写/升维记录一并冻结进投递台账的「圆场底牌」。
+          以下条目属于「待你确认 / 待核实」或「3档·拔高深度」。请确认你已掌握升维条目的面试应答口径与细节，放行定稿后系统会把所有补充/升维记录一并冻结进投递与面试页的「面试追问备忘」。
         </p>
         <div className="max-h-72 space-y-2 overflow-y-auto py-1">
           {items.map((item) => (
@@ -59,7 +59,7 @@ export function ProvisionalModal({
                       item.status === 'elevated' ? 'bg-amber-600' : 'bg-red-600'
                     }`}
                   >
-                    {item.status === 'elevated' ? '3档升维' : item.status === 'provisional' ? '暂用待核' : '未确认'}
+                    {item.status === 'elevated' ? '3档拔高' : item.status === 'provisional' ? '待你确认' : '未确认'}
                   </span>
                   <span className="font-medium text-zinc-800 dark:text-zinc-200">
                     {item.section} · {item.group}

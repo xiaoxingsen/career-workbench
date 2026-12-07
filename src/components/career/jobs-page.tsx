@@ -130,9 +130,9 @@ export function JobsPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-foreground">岗位版本</h1>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">定制简历（岗位版本）</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            按目标岗位聚合管理草稿与定稿；每次定稿都会冻结内容与导出文件，后续修改生成新的一版。
+            按目标岗位一对一定制简历并保留历史定稿；每次定稿都会冻结内容与 PDF/Word 文件。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -142,10 +142,13 @@ export function JobsPage() {
             onChange={(event) => setQuery(event.target.value)}
             placeholder="按公司或岗位查找"
           />
+          <Button variant="outline" asChild>
+            <Link href="/career/discover">去搜岗筛选</Link>
+          </Button>
           <Button asChild className="bg-brand text-brand-foreground hover:bg-brand-hover">
             <Link href="/career/new">
               <Plus className="mr-1 h-4 w-4" />
-              手动新建岗位
+              粘贴岗位 JD 定制简历
             </Link>
           </Button>
         </div>
@@ -182,13 +185,13 @@ export function JobsPage() {
 
       {loaded && groupedJobs.length === 0 && (
         <div className="rounded-xl border-2 border-dashed border-border bg-card px-6 py-10 text-center text-muted-foreground">
-          还没有保存过目标岗位或岗位稿。
+          还没有保存过目标岗位或定制草稿。
           <Link href="/career/new" className="ml-1.5 font-medium text-sky-700 underline-offset-2 hover:underline dark:text-sky-300">
-            去手动新建岗位
+            粘贴岗位 JD 立即定制简历
           </Link>
           {' · '}
           <Link href="/career/discover" className="font-medium text-sky-700 underline-offset-2 hover:underline dark:text-sky-300">
-            或前往岗位发现导入
+            或前往搜岗筛选导入
           </Link>
         </div>
       )}

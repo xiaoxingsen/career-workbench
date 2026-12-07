@@ -1,10 +1,14 @@
+import { extname } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
-import { extname, isAbsolute, resolve } from 'node:path';
 import { eq } from 'drizzle-orm';
 import { db, dbReady } from '@/lib/db';
 import { careerReferenceMaterials } from '@/lib/db/schema-career';
 import { conceptsOf } from '../lexicon';
-import { listMaterialsLinkedToTarget, recommendMaterialsForTarget } from '../materials';
+import {
+  listMaterialsLinkedToTarget,
+  recommendMaterialsForTarget,
+  resolveMaterialLocalPath,
+} from '../materials';
 import { MATERIAL_POSITIONING_META, type MaterialPositioning } from '../materials-types';
 import { normalize, similarity } from '../text';
 import { matchTrackDictionaries } from './pm-rubric';
@@ -63,10 +67,10 @@ function readFullLocalMaterialText(relPath: string): string {
   const trimmed = relPath.trim();
   if (!trimmed) return '';
   const ext = extname(trimmed).toLowerCase();
-  if (ext !== '.md' && ext !== '.txt') return '';
+  if (ext !== '.md' && ext !== '.markdown' && ext !== '.txt') return '';
   try {
-    const abs = isAbsolute(trimmed) ? trimmed : resolve(process.cwd(), trimmed);
-    if (existsSync(abs)) {
+    const abs = resolveMaterialLocalPath(trimmed);
+    if (abs && existsSync(abs)) {
       return readFileSync(abs, 'utf-8').slice(0, 60000);
     }
   } catch {
@@ -169,19 +173,23 @@ export function extractRelevantMaterialSnippet(input: {
   });
 
   const hasMatches = scored.some((s) => s.score > 3);
-  const picked = (hasMatches ? [...scored].sort((a, b) => b.score - a.score) : scored)
-    .slice(0, 4)
-    .sort((a, b) => a.idx - b.idx);
+  const ranked = (
+    hasMatches ? scored.filter((s) => s.score > 3).sort((a, b) => b.score - a.score) : scored
+  ).slice(0, 4);
 
-  const selected: string[] = [];
+  const chosen: typeof ranked = [];
   let total = 0;
-  for (const item of picked) {
-    if (total + item.p.length > maxChars && selected.length > 0) break;
-    selected.push(item.p.slice(0, maxChars - total));
+  for (const item of ranked) {
+    if (total + item.p.length > maxChars && chosen.length > 0) continue;
+    chosen.push(item);
     total += item.p.length + 1;
     if (total >= maxChars) break;
   }
-  return selected.join('\n').slice(0, maxChars);
+  chosen.sort((a, b) => a.idx - b.idx);
+  return chosen
+    .map((item) => item.p)
+    .join('\n')
+    .slice(0, maxChars);
 }
 
 export async function loadSelectedMaterials(

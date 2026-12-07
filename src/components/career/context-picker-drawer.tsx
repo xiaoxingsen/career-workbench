@@ -1,10 +1,15 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { BookOpen, ChevronDown, ChevronRight, Eye, FileText, ShieldCheck, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { BookOpen, ChevronDown, ChevronRight, Eye, FileText, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { request } from '@/lib/career/client';
-import type { ReferenceMaterialView } from '@/lib/career/materials-types';
+import {
+  MATERIAL_ROLE_BADGE,
+  type MaterialPositioning,
+  type MaterialRecommendation,
+  type ReferenceMaterialView,
+} from '@/lib/career/materials-types';
 import { MaterialDetailDrawer } from './material-detail-drawer';
 
 export interface ContextPickerFactOption {
@@ -13,13 +18,6 @@ export interface ContextPickerFactOption {
   group: string;
   text: string;
 }
-
-const POSITIONING_BADGE: Record<string, { label: string; cls: string }> = {
-  verified_work: { label: '本人参与', cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' },
-  domain_study: { label: '专题拆解', cls: 'bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300' },
-  portfolio_case: { label: '方案作品集', cls: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' },
-  unassigned: { label: '未定性参考', cls: 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300' },
-};
 
 interface ContextPickerDrawerProps {
   /** Available confirmed bullets from master resume to optionally mount as read-only context */
@@ -30,6 +28,8 @@ interface ContextPickerDrawerProps {
   onChangeMaterialIds: (ids: string[]) => void;
   includeGlobalSkeleton: boolean;
   onChangeIncludeGlobalSkeleton: (next: boolean) => void;
+  /** Optional target jobId for job-aware auto-recommended materials sorting & badges */
+  jobId?: string;
   /** Optional preview callback that calls previewPromptOnly=true */
   onPreviewPrompt?: () => Promise<{ previewPrompt?: string; estimatedChars?: number; promptPackName?: string } | null>;
   compact?: boolean;
@@ -38,6 +38,7 @@ interface ContextPickerDrawerProps {
 export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
   const [open, setOpen] = useState(false);
   const [materials, setMaterials] = useState<ReferenceMaterialView[]>([]);
+  const [recMap, setRecMap] = useState<Record<string, { matchScore: number; reason: string }>>({});
   const [matsLoaded, setMatsLoaded] = useState(false);
   const [search, setSearch] = useState('');
   const [previewing, setPreviewing] = useState(false);
@@ -46,13 +47,28 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
 
   useEffect(() => {
     if (!open || matsLoaded) return;
-    request<{ items: ReferenceMaterialView[] }>('/api/career/materials?limit=60')
-      .then((res) => {
+    const matReq = request<{ items: ReferenceMaterialView[] }>('/api/career/materials?limit=60');
+    const recReq = props.jobId
+      ? request<{ recommendations?: MaterialRecommendation[] }>(
+          `/api/career/materials/recommend?jobId=${encodeURIComponent(props.jobId)}&limit=12`,
+        ).catch(() => null)
+      : Promise.resolve(null);
+
+    Promise.all([matReq, recReq])
+      .then(([res, recRes]) => {
         setMaterials((res.items ?? []).filter((m) => m.status !== 'archived'));
+        const nextRec: Record<string, { matchScore: number; reason: string }> = {};
+        for (const r of recRes?.recommendations ?? []) {
+          nextRec[r.material.id] = {
+            matchScore: r.matchScore,
+            reason: r.matchReasons[0] ?? '贴合目标岗位',
+          };
+        }
+        setRecMap(nextRec);
         setMatsLoaded(true);
       })
       .catch(() => setMatsLoaded(true));
-  }, [open, matsLoaded]);
+  }, [open, matsLoaded, props.jobId]);
 
   const toggleFact = (id: string) => {
     if (props.selectedFactIds.includes(id)) {
@@ -70,11 +86,31 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
     }
   };
 
-  const filteredMats = materials.filter((m) => {
+  const filteredMats = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return `${m.title} ${m.summary} ${m.category} ${m.domains.join(' ')}`.toLowerCase().includes(q);
-  });
+    const sorted = [...materials].sort((a, b) => {
+      const aRec = recMap[a.id]?.matchScore ?? 0;
+      const bRec = recMap[b.id]?.matchScore ?? 0;
+      if (aRec !== bRec) return bRec - aRec;
+      const aSel = props.selectedMaterialIds.includes(a.id) ? 1 : 0;
+      const bSel = props.selectedMaterialIds.includes(b.id) ? 1 : 0;
+      if (aSel !== bSel) return bSel - aSel;
+      return b.valueScore - a.valueScore;
+    });
+    if (!q) return sorted;
+    return sorted.filter((m) =>
+      `${m.title} ${m.summary} ${m.category} ${m.domains.join(' ')}`.toLowerCase().includes(q),
+    );
+  }, [materials, recMap, props.selectedMaterialIds, search]);
+
+  const topRecommendedIds = useMemo(
+    () =>
+      Object.entries(recMap)
+        .sort((a, b) => b[1].matchScore - a[1].matchScore)
+        .slice(0, 3)
+        .map(([id]) => id),
+    [recMap],
+  );
 
   const handlePreview = async () => {
     if (!props.onPreviewPrompt) return;
@@ -180,8 +216,20 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
           )}
 
           <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2 font-medium text-zinc-700 dark:text-zinc-300">
-              <span>挂载公司 / 行业参考素材（最多 4 条）</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-zinc-700 dark:text-zinc-300">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span>挂载公司 / 行业参考素材（最多 4 条）</span>
+                {topRecommendedIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => props.onChangeMaterialIds(topRecommendedIds)}
+                    className="inline-flex items-center gap-1 rounded border border-sky-300 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200"
+                  >
+                    <Sparkles className="h-2.5 w-2.5" />
+                    一键勾选本岗推荐 Top {topRecommendedIds.length}
+                  </button>
+                )}
+              </div>
               <input
                 type="text"
                 value={search}
@@ -192,13 +240,14 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
             </div>
             {filteredMats.length === 0 ? (
               <div className="rounded border border-dashed border-zinc-200 py-2 text-center text-[10px] text-zinc-400 dark:border-zinc-800">
-                暂无可挂载的公司/行业素材（可在「方向与素材」页导入）
+                暂无可挂载的公司/行业素材（可在「项目素材库」页上传）
               </div>
             ) : (
               <div className={`space-y-1 overflow-y-auto rounded border border-zinc-100 p-1.5 dark:border-zinc-800 ${props.compact ? 'max-h-28' : 'max-h-36'}`}>
                 {filteredMats.slice(0, 25).map((m) => {
                   const checked = props.selectedMaterialIds.includes(m.id);
-                  const badge = POSITIONING_BADGE[m.positioning] ?? POSITIONING_BADGE.unassigned;
+                  const badge = MATERIAL_ROLE_BADGE[m.positioning as MaterialPositioning] ?? MATERIAL_ROLE_BADGE.unassigned;
+                  const rec = recMap[m.id];
                   return (
                     <label key={m.id} className="flex cursor-pointer items-start gap-1.5 rounded px-1 py-0.5 hover:bg-zinc-50 dark:hover:bg-zinc-900">
                       <input
@@ -211,7 +260,15 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center justify-between gap-1">
                           <div className="flex min-w-0 flex-wrap items-center gap-1">
-                            <span className={`rounded px-1 text-[9px] font-medium ${badge.cls}`}>{badge.label}</span>
+                            <span className={`rounded border px-1 text-[9px] font-medium ${badge.badgeClass}`}>{badge.shortLabel}</span>
+                            {rec && (
+                              <span
+                                title={rec.reason}
+                                className="rounded bg-emerald-100 px-1 text-[9px] font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200"
+                              >
+                                🎯 本岗推荐 {rec.matchScore}分
+                              </span>
+                            )}
                             <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">{m.title}</span>
                           </div>
                           <button
@@ -226,7 +283,11 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
                             详情
                           </button>
                         </div>
-                        {m.summary && <p className="line-clamp-1 text-[10px] text-zinc-500">{m.summary}</p>}
+                        {rec ? (
+                          <p className="line-clamp-1 text-[10px] text-emerald-700 dark:text-emerald-300">{rec.reason}</p>
+                        ) : (
+                          m.summary && <p className="line-clamp-1 text-[10px] text-zinc-500">{m.summary}</p>
+                        )}
                       </div>
                     </label>
                   );

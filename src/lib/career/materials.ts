@@ -1,30 +1,38 @@
 import { generateText, type LanguageModel } from 'ai';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, resolve as resolvePath } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname, extname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { and, asc, desc, eq } from 'drizzle-orm';
 import { db, dbReady } from '@/lib/db';
 import {
   careerDiscoveredJobs,
   careerDiscoverySettings,
   careerJobs,
+  careerMasterRevisions,
   careerReferenceMaterials,
   careerTargetDirections,
 } from '@/lib/db/schema-career';
+import { parseDocx } from './docx';
 import { applySkillToDrafts, extractNamedSkills, importLearnedSkill, upsertSkillGrowth } from './growth';
 import { conceptsOf } from './lexicon';
 import {
   BUILTIN_DIRECTION_PRESETS,
   getDirectionEvidenceGuide,
   MATERIAL_POSITIONING_META,
+  ROLE_PACK_PRESETS,
+  type GroupMaterialRecommendation,
+  type MaterialBindingCandidate,
+  type MaterialBindingStrictness,
   type MaterialPositioning,
   type MaterialRecommendation,
   type MaterialsListResponse,
   type MaterialStatus,
+  type RecommendMasterMaterialsResponse,
   type ReferenceMaterialView,
+  type RolePackKey,
   type TargetDirectionView,
 } from './materials-types';
-import { normalize } from './text';
-import type { Requirement } from './types';
+import { normalize, similarity } from './text';
+import type { Fact, Requirement } from './types';
 
 export * from './materials-types';
 
@@ -224,6 +232,280 @@ export async function upsertTargetDirection(
 
   const refreshed = await listTargetDirections(userId);
   return refreshed.find((d) => d.id === id)!;
+}
+
+export function userMaterialsDir(): string {
+  const dir = join(dirname(process.env.SQLITE_PATH || './data/jade.db'), 'career-materials');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function resolveMaterialLocalPath(relPath: string): string | null {
+  const trimmed = relPath.trim().replace(/^["']|["']$/g, '');
+  if (!trimmed) return null;
+  const slashNormalized = trimmed.replace(/\\/g, '/');
+  if (slashNormalized.startsWith('career-materials/')) {
+    const portable = join(dirname(process.env.SQLITE_PATH || './data/jade.db'), slashNormalized);
+    if (existsSync(portable)) return portable;
+  }
+  const abs = isAbsolute(trimmed) ? trimmed : resolvePath(process.cwd(), trimmed);
+  if (existsSync(abs)) return abs;
+  return null;
+}
+
+export async function applyRolePackDirections(
+  userId: string,
+  rolePackKey: RolePackKey,
+  options: { disableOthers?: boolean } = {},
+): Promise<{ packKey: RolePackKey; packLabel: string; directions: TargetDirectionView[] }> {
+  const pack = ROLE_PACK_PRESETS.find((p) => p.key === rolePackKey);
+  if (!pack) {
+    throw Object.assign(new Error(`未知的岗位大类模板：${rolePackKey}`), { status: 400 });
+  }
+  const existing = await listTargetDirections(userId);
+  const packKeys = new Set(pack.directions.map((d) => d.key));
+  const now = new Date();
+  let primaryKey = pack.directions[0]?.key ?? '';
+
+  db.transaction((tx: { insert: typeof db.insert; update: typeof db.update }) => {
+    for (let i = 0; i < pack.directions.length; i += 1) {
+      const preset = pack.directions[i];
+      const match = existing.find(
+        (d) => d.key === preset.key || normalize(d.name) === normalize(preset.name),
+      );
+      const isPrimary = i === 0;
+      if (match) {
+        if (isPrimary) primaryKey = match.key;
+        tx.update(careerTargetDirections)
+          .set({
+            enabled: true,
+            confirmed: isPrimary,
+            focusKeywords: preset.focusKeywords,
+            prioritySkills: preset.prioritySkills,
+            pitchHint: preset.pitchHint,
+            sortOrder: preset.sortOrder,
+            updatedAt: now,
+          })
+          .where(and(eq(careerTargetDirections.id, match.id), eq(careerTargetDirections.userId, userId)))
+          .run();
+      } else {
+        tx.insert(careerTargetDirections)
+          .values({
+            id: crypto.randomUUID(),
+            userId,
+            key: preset.key,
+            name: preset.name,
+            builtin: rolePackKey === 'pm',
+            enabled: true,
+            confirmed: isPrimary,
+            focusKeywords: preset.focusKeywords,
+            prioritySkills: preset.prioritySkills,
+            pitchHint: preset.pitchHint,
+            sortOrder: preset.sortOrder,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+      }
+    }
+
+    if (options.disableOthers !== false) {
+      for (const dir of existing) {
+        const belongs = packKeys.has(dir.key) || pack.directions.some((p) => normalize(p.name) === normalize(dir.name));
+        if (!belongs && dir.enabled) {
+          tx.update(careerTargetDirections)
+            .set({ enabled: false, confirmed: false, updatedAt: now })
+            .where(and(eq(careerTargetDirections.id, dir.id), eq(careerTargetDirections.userId, userId)))
+            .run();
+        }
+      }
+    }
+  });
+
+  if (primaryKey) {
+    const [settings] = (await db
+      .select({ id: careerDiscoverySettings.id, careerProfile: careerDiscoverySettings.careerProfile })
+      .from(careerDiscoverySettings)
+      .where(eq(careerDiscoverySettings.userId, userId))
+      .limit(1)) as Array<{ id: string; careerProfile: unknown }>;
+    if (settings) {
+      const prevProfile =
+        settings.careerProfile && typeof settings.careerProfile === 'object'
+          ? (settings.careerProfile as Record<string, unknown>)
+          : {};
+      await db
+        .update(careerDiscoverySettings)
+        .set({
+          careerProfile: { ...prevProfile, primaryDirectionKey: primaryKey },
+          updatedAt: now,
+        })
+        .where(eq(careerDiscoverySettings.id, settings.id));
+    }
+  }
+
+  return {
+    packKey: pack.key,
+    packLabel: pack.label,
+    directions: await listTargetDirections(userId),
+  };
+}
+
+export async function autoDeriveDirectionsFromMaster(userId: string): Promise<{
+  derived: TargetDirectionView[];
+  allDirections: TargetDirectionView[];
+  summary: string;
+}> {
+  await dbReady;
+  const [masterRow] = (await db
+    .select()
+    .from(careerMasterRevisions)
+    .where(eq(careerMasterRevisions.userId, userId))
+    .orderBy(desc(careerMasterRevisions.revision))
+    .limit(1)) as Array<{ facts: unknown }>;
+
+  const allFacts = Array.isArray(masterRow?.facts) ? (masterRow.facts as Fact[]) : [];
+  const activeFacts = allFacts.filter((f) => f && !f.archived && typeof f.text === 'string' && f.text.trim());
+  if (activeFacts.length === 0) {
+    throw Object.assign(new Error('请先上传或录入简历底稿，再自动识别求职方向'), { status: 400 });
+  }
+
+  const fullText = activeFacts.map((f) => f.text).join('\n');
+  const fullNorm = normalize(fullText);
+  const resumeConcepts = new Set(conceptsOf(fullText));
+  const resumeSkills = extractNamedSkills(fullText).slice(0, 14);
+
+  const roleCandidates: string[] = [];
+  const roleRe =
+    /([A-Za-z0-9\u4e00-\u9fff/+]{2,14}(?:产品经理|研发工程师|开发工程师|算法工程师|架构师|产品运营|数据分析师|商业分析师|数据工程师|测试工程师|项目经理|PM|解决方案顾问))/g;
+  for (const f of activeFacts) {
+    if (f.entry?.title) roleCandidates.push(f.entry.title.trim());
+    if (f.section === '求职意向' || f.section === '个人简介' || f.kind === 'header') {
+      for (const m of f.text.matchAll(roleRe)) {
+        const clean = m[1].trim();
+        if (clean.length >= 2 && clean.length <= 24) roleCandidates.push(clean);
+      }
+    }
+  }
+
+  const allPresets = ROLE_PACK_PRESETS.flatMap((p) => p.directions);
+  const scoredPresets = allPresets
+    .map((preset) => {
+      let score = 0;
+      const pNameNorm = normalize(preset.name);
+      for (const rc of roleCandidates) {
+        const rcNorm = normalize(rc);
+        if (!rcNorm) continue;
+        if (pNameNorm.includes(rcNorm) || rcNorm.includes(pNameNorm)) score += 32;
+        else if (similarity(rcNorm, pNameNorm) > 0.35) score += 18;
+      }
+      for (const kw of preset.focusKeywords) {
+        const kNorm = normalize(kw);
+        if (kNorm.length >= 2 && fullNorm.includes(kNorm)) score += 9;
+      }
+      for (const sk of preset.prioritySkills) {
+        for (const c of conceptsOf(sk)) {
+          if (resumeConcepts.has(c)) score += 5;
+        }
+      }
+      return { preset, score };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  const pickedPresets = scoredPresets.filter((item) => item.score >= 16).slice(0, 3);
+  const existing = await listTargetDirections(userId);
+  const now = new Date();
+  const derivedIds: string[] = [];
+  let primaryKey = '';
+
+  if (pickedPresets.length > 0) {
+    db.transaction((tx: { insert: typeof db.insert; update: typeof db.update }) => {
+      pickedPresets.forEach(({ preset }, idx) => {
+        const mergedKw = cleanStringList([...preset.focusKeywords, ...resumeSkills.slice(0, 6)]).slice(0, 14);
+        const match = existing.find(
+          (d) => d.key === preset.key || normalize(d.name) === normalize(preset.name),
+        );
+        const isPrimary = idx === 0;
+        if (match) {
+          if (isPrimary) primaryKey = match.key;
+          derivedIds.push(match.id);
+          tx.update(careerTargetDirections)
+            .set({
+              enabled: true,
+              confirmed: isPrimary,
+              focusKeywords: mergedKw,
+              prioritySkills: preset.prioritySkills,
+              pitchHint: preset.pitchHint,
+              updatedAt: now,
+            })
+            .where(and(eq(careerTargetDirections.id, match.id), eq(careerTargetDirections.userId, userId)))
+            .run();
+        } else {
+          const newId = crypto.randomUUID();
+          if (isPrimary) primaryKey = preset.key;
+          derivedIds.push(newId);
+          tx.insert(careerTargetDirections)
+            .values({
+              id: newId,
+              userId,
+              key: preset.key,
+              name: preset.name,
+              builtin: false,
+              enabled: true,
+              confirmed: isPrimary,
+              focusKeywords: mergedKw,
+              prioritySkills: preset.prioritySkills,
+              pitchHint: preset.pitchHint,
+              sortOrder: preset.sortOrder,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .run();
+        }
+      });
+    });
+  } else {
+    const customName = roleCandidates[0] || '目标求职方向（基于简历识别）';
+    const kw = cleanStringList([...resumeSkills, ...resumeConcepts]).slice(0, 12);
+    const created = await upsertTargetDirection(userId, {
+      name: customName,
+      enabled: true,
+      confirmed: true,
+      focusKeywords: kw.length > 0 ? kw : ['核心项目', '交付落地', '数据分析'],
+      prioritySkills: resumeSkills.slice(0, 4),
+      pitchHint: '围绕简历核心项目背景与真实可验证结果做精准表达',
+    });
+    derivedIds.push(created.id);
+    primaryKey = created.key;
+  }
+
+  if (primaryKey) {
+    const [settings] = (await db
+      .select({ id: careerDiscoverySettings.id, careerProfile: careerDiscoverySettings.careerProfile })
+      .from(careerDiscoverySettings)
+      .where(eq(careerDiscoverySettings.userId, userId))
+      .limit(1)) as Array<{ id: string; careerProfile: unknown }>;
+    if (settings) {
+      const prevProfile =
+        settings.careerProfile && typeof settings.careerProfile === 'object'
+          ? (settings.careerProfile as Record<string, unknown>)
+          : {};
+      await db
+        .update(careerDiscoverySettings)
+        .set({
+          careerProfile: { ...prevProfile, primaryDirectionKey: primaryKey },
+          updatedAt: now,
+        })
+        .where(eq(careerDiscoverySettings.id, settings.id));
+    }
+  }
+
+  const allDirections = await listTargetDirections(userId);
+  const derived = allDirections.filter((d) => derivedIds.includes(d.id));
+  return {
+    derived,
+    allDirections,
+    summary: `已从简历底稿识别并激活 ${derived.map((d) => d.name).join('、')}`,
+  };
 }
 
 export async function deleteTargetDirection(userId: string, id: string): Promise<void> {
@@ -655,9 +937,492 @@ export async function deleteReferenceMaterial(userId: string, id: string): Promi
 
 function trackTagForDirection(direction: TargetDirectionView | null): string | null {
   if (!direction) return null;
-  const preset = BUILTIN_DIRECTION_PRESETS.find((p) => p.key === direction.key);
+  const preset =
+    BUILTIN_DIRECTION_PRESETS.find((p) => p.key === direction.key) ??
+    ROLE_PACK_PRESETS.flatMap((pack) => pack.directions).find((p) => p.key === direction.key);
   if (preset) return preset.trackTag;
   return direction.name.replace(/产品经理$/g, '').trim() || null;
+}
+
+export interface DocumentMaterialUploadInput {
+  filename?: string;
+  title?: string;
+  bytes?: Buffer;
+  text?: string;
+  positioning?: MaterialPositioning;
+  sourceGroup?: string;
+  org?: string;
+}
+
+async function extractTextFromDocumentInput(input: DocumentMaterialUploadInput): Promise<{ text: string; warnings: string[] }> {
+  if (typeof input.text === 'string' && input.text.trim()) {
+    return { text: input.text.trim(), warnings: [] };
+  }
+  const name = (input.filename ?? '').trim();
+  const lower = name.toLowerCase();
+  const bytes = input.bytes ?? Buffer.alloc(0);
+  if (bytes.length === 0) return { text: '', warnings: [] };
+
+  if (lower.endsWith('.docx')) {
+    const parsed = parseDocx(bytes);
+    const text = parsed.lines.map((l) => l.text.trim()).filter(Boolean).join('\n');
+    return { text, warnings: parsed.warnings };
+  }
+  if (lower.endsWith('.pdf')) {
+    const { parsePdf } = await import('./pdf');
+    const parsed = await parsePdf(bytes);
+    const text = parsed.lines.map((l) => l.text.trim()).filter(Boolean).join('\n');
+    return { text, warnings: parsed.warnings };
+  }
+  if (/\.(md|markdown|txt)$/i.test(lower) || !extname(lower)) {
+    return { text: bytes.toString('utf8').trim(), warnings: [] };
+  }
+  throw Object.assign(
+    new Error(`暂不支持文件「${name}」，请上传 .docx、文字版 .pdf、.md 或 .txt 文件`),
+    { status: 400 },
+  );
+}
+
+/** Uploads user project files (.docx/.pdf/.md/.txt) or pasted notes into portable career-materials storage. */
+export async function uploadDocumentMaterials(
+  userId: string,
+  inputs: DocumentMaterialUploadInput[],
+): Promise<{ imported: number; updated: number; warnings: string[]; items: ReferenceMaterialView[] }> {
+  await dbReady;
+  if (!Array.isArray(inputs) || inputs.length === 0) {
+    throw Object.assign(new Error('请至少上传 1 份文档或填写一段项目内容'), { status: 400 });
+  }
+
+  const directions = await listTargetDirections(userId);
+  const enabledDirs = directions.filter((d) => d.enabled);
+  const existingRows = (await db
+    .select()
+    .from(careerReferenceMaterials)
+    .where(eq(careerReferenceMaterials.userId, userId))) as Array<Record<string, unknown>>;
+  const byTitle = new Map<string, Record<string, unknown>>();
+  for (const row of existingRows) {
+    const tKey = normalize(String(row.title ?? ''));
+    if (tKey) byTitle.set(tKey, row);
+  }
+
+  const dir = userMaterialsDir();
+  const allWarnings: string[] = [];
+  const resultIds: string[] = [];
+  let imported = 0;
+  let updated = 0;
+  const now = new Date();
+
+  for (const rawInput of inputs) {
+    const { text, warnings } = await extractTextFromDocumentInput(rawInput);
+    allWarnings.push(...warnings);
+    const cleanText = text.replace(/\r\n/g, '\n').trim();
+    if (!cleanText) continue;
+
+    const rawName = (rawInput.filename ?? '').trim();
+    const baseTitle = rawName ? basename(rawName, extname(rawName)) : '';
+    const title = (rawInput.title ?? baseTitle).trim() || `项目素材 ${new Date().toLocaleDateString('zh-CN')}`;
+    const safeSlug =
+      title
+        .replace(/[^\u4e00-\u9fffA-Za-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 32) || 'material';
+    const fileId = `${safeSlug}-${crypto.randomUUID().slice(0, 8)}.md`;
+    const fullPath = join(dir, fileId);
+    writeFileSync(fullPath, `# ${title}\n\n${cleanText}\n`, 'utf8');
+    const relPath = `career-materials/${fileId}`;
+
+    const compact = cleanText.replace(/\s+/g, ' ').trim();
+    const summary = compact.slice(0, 180);
+    const contentSnippet = cleanText.slice(0, 1200);
+    const domains = cleanStringList([...conceptsOf(cleanText), ...extractNamedSkills(cleanText)]).slice(0, 8);
+    const hayNorm = normalize(`${title} ${cleanText.slice(0, 3000)}`);
+    const matchedTracks = cleanStringList(
+      enabledDirs
+        .filter((d) => d.focusKeywords.some((kw) => kw.trim().length >= 2 && hayNorm.includes(normalize(kw))))
+        .map((d) => trackTagForDirection(d) || d.name),
+    );
+    const pmTracks = matchedTracks.length > 0 ? matchedTracks : ['项目素材'];
+    const positioning: MaterialPositioning =
+      rawInput.positioning && VALID_POSITIONINGS.has(rawInput.positioning) && rawInput.positioning !== 'unassigned'
+        ? rawInput.positioning
+        : 'verified_work';
+    const sourceGroup = (rawInput.sourceGroup ?? '').trim() || '个人上传文档';
+    const org = (rawInput.org ?? '').trim();
+
+    const existing = byTitle.get(normalize(title));
+    if (existing) {
+      const id = String(existing.id);
+      await db
+        .update(careerReferenceMaterials)
+        .set({
+          sourceGroup,
+          summary,
+          org: org || String(existing.org ?? ''),
+          pmTracks,
+          domains,
+          valueScore: Math.max(78, Number(existing.valueScore ?? 0)),
+          relPath,
+          contentSnippet,
+          positioning:
+            rawInput.positioning && VALID_POSITIONINGS.has(rawInput.positioning)
+              ? rawInput.positioning
+              : (existing.positioning as MaterialPositioning),
+          status: existing.status === 'pool' ? 'shortlisted' : existing.status,
+          updatedAt: now,
+        })
+        .where(and(eq(careerReferenceMaterials.id, id), eq(careerReferenceMaterials.userId, userId)));
+      updated += 1;
+      resultIds.push(id);
+    } else {
+      const id = crypto.randomUUID();
+      await db.insert(careerReferenceMaterials).values({
+        id,
+        userId,
+        externalId: `upload_${id.slice(0, 8)}`,
+        sourceGroup,
+        category: positioning === 'verified_work' ? '项目底稿' : '参考案例',
+        title,
+        summary,
+        org,
+        materialDate: now.toISOString().slice(0, 10),
+        pmTracks,
+        domains,
+        valueScore: 78,
+        relPath,
+        contentSnippet,
+        status: 'shortlisted',
+        learningNotes: '',
+        positioning,
+        linkedSkillId: null,
+        linkedFactId: '',
+        linkedGroups: [],
+        linkedFactIds: [],
+        createdAt: now,
+        updatedAt: now,
+      });
+      imported += 1;
+      resultIds.push(id);
+      byTitle.set(normalize(title), { id, title, positioning, status: 'shortlisted', org: '' });
+    }
+  }
+
+  if (resultIds.length === 0) {
+    throw Object.assign(
+      new Error('未能从上传的文件或文本中提取到有效文字（扫描版 PDF 请先转为文字版或直接粘贴文本）'),
+      { status: 400 },
+    );
+  }
+
+  const freshRows = (await db
+    .select()
+    .from(careerReferenceMaterials)
+    .where(eq(careerReferenceMaterials.userId, userId))) as Array<Record<string, unknown>>;
+  const idSet = new Set(resultIds);
+  const items = freshRows.map(rowToMaterial).filter((m) => idSet.has(m.id));
+  return { imported, updated, warnings: Array.from(new Set(allWarnings)), items };
+}
+
+function splitMatchTokens(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (tok: string) => {
+    const clean = tok.trim().replace(/^[-·•\d.]+|[-·•]+$/g, '');
+    const n = normalize(clean);
+    if (!clean || n.length < 2 || seen.has(n)) return;
+    seen.add(n);
+    out.push(clean);
+  };
+  for (const m of text.matchAll(/[A-Za-z][A-Za-z0-9._+-]{1,22}/g)) add(m[0]);
+  for (const seg of text.split(/[\s、，,。；;：:（）()【】「」|/\\\-]+/)) {
+    const s = seg.trim();
+    if (/^[\u4e00-\u9fff]{2,12}$/.test(s)) add(s);
+  }
+  return out;
+}
+
+const EXPERIENCE_SECTIONS = new Set(['工作经历', '实习经历', '项目经历', '科研经历']);
+
+export async function recommendMaterialBindingsForMaster(
+  userId: string,
+  options: {
+    strictness?: MaterialBindingStrictness;
+    maxPerGroup?: number;
+    onlyMaterialIds?: string[];
+    targetGroup?: string;
+  } = {},
+): Promise<RecommendMasterMaterialsResponse> {
+  await dbReady;
+  const strictness: MaterialBindingStrictness =
+    options.strictness === 'strict' || options.strictness === 'broad' ? options.strictness : 'balanced';
+  const threshold = strictness === 'strict' ? 50 : strictness === 'broad' ? 20 : 34;
+  const maxPerGroup = Math.max(1, Math.min(12, Number(options.maxPerGroup ?? 5)));
+
+  const [masterRow] = (await db
+    .select()
+    .from(careerMasterRevisions)
+    .where(eq(careerMasterRevisions.userId, userId))
+    .orderBy(desc(careerMasterRevisions.revision))
+    .limit(1)) as Array<{ facts: unknown }>;
+
+  const allFacts = Array.isArray(masterRow?.facts) ? (masterRow.facts as Fact[]) : [];
+  const activeFacts = allFacts.filter((f) => f && !f.archived);
+
+  interface GroupBucket {
+    section: string;
+    group: string;
+    headerText: string;
+    org: string;
+    role: string;
+    bullets: string[];
+  }
+  const bucketMap = new Map<string, GroupBucket>();
+  for (const f of activeFacts) {
+    const isExp = EXPERIENCE_SECTIONS.has(f.section) || f.kind === 'header';
+    if (!isExp || !f.group?.trim()) continue;
+    const key = f.group.trim();
+    let bucket = bucketMap.get(key);
+    if (!bucket) {
+      bucket = {
+        section: f.section,
+        group: key,
+        headerText: f.kind === 'header' ? f.text : key,
+        org: f.entry?.org ?? '',
+        role: f.entry?.title ?? '',
+        bullets: [],
+      };
+      bucketMap.set(key, bucket);
+    }
+    if (f.kind === 'header') {
+      bucket.headerText = f.text;
+      if (f.entry?.org) bucket.org = f.entry.org;
+      if (f.entry?.title) bucket.role = f.entry.title;
+    } else if (f.kind === 'bullet' && f.text.trim()) {
+      bucket.bullets.push(f.text.trim());
+    }
+  }
+
+  let groups = Array.from(bucketMap.values());
+  if (options.targetGroup?.trim()) {
+    const targetNorm = normalize(options.targetGroup);
+    groups = groups.filter((g) => normalize(g.group) === targetNorm);
+  }
+
+  const matRows = (await db
+    .select()
+    .from(careerReferenceMaterials)
+    .where(eq(careerReferenceMaterials.userId, userId))) as Array<Record<string, unknown>>;
+  const allActiveMaterials = matRows.map(rowToMaterial).filter((m) => m.status !== 'archived');
+  const onlySet =
+    Array.isArray(options.onlyMaterialIds) && options.onlyMaterialIds.length > 0
+      ? new Set(options.onlyMaterialIds)
+      : null;
+  const candidateMaterials = onlySet
+    ? allActiveMaterials.filter((m) => onlySet.has(m.id))
+    : allActiveMaterials;
+
+  const unboundMaterialCount = allActiveMaterials.filter(
+    (m) => m.linkedGroups.length === 0 && m.linkedFactIds.length === 0 && !m.linkedFactId,
+  ).length;
+
+  const localTextCache = new Map<string, string>();
+  const getMaterialCorpus = (m: ReferenceMaterialView) => {
+    let localHead = localTextCache.get(m.id);
+    if (localHead === undefined) {
+      const resolved = m.relPath ? resolveMaterialLocalPath(m.relPath) : null;
+      if (resolved && /\.(md|markdown|txt)$/i.test(resolved)) {
+        try {
+          localHead = readFileSync(resolved, 'utf8').slice(0, 2500);
+        } catch {
+          localHead = '';
+        }
+      } else {
+        localHead = '';
+      }
+      localTextCache.set(m.id, localHead);
+    }
+    return [m.title, m.org, m.sourceGroup, m.category, m.summary, m.domains.join(' '), m.contentSnippet, localHead]
+      .filter(Boolean)
+      .join('\n');
+  };
+
+  const results: GroupMaterialRecommendation[] = [];
+
+  for (const g of groups) {
+    const groupNorm = normalize(g.group);
+    const existingLinkedCount = allActiveMaterials.filter((m) =>
+      m.linkedGroups.some((lg) => normalize(lg) === groupNorm),
+    ).length;
+
+    const groupBody = `${g.headerText}\n${g.bullets.join('\n')}`;
+    const groupNormText = normalize(groupBody);
+    const groupConcepts = new Set(conceptsOf(groupBody));
+    const groupSkills = new Set(extractNamedSkills(groupBody).map((s) => normalize(s)));
+    const headerTokens = splitMatchTokens(`${g.org} ${g.headerText}`);
+
+    const candidates: MaterialBindingCandidate[] = [];
+
+    for (const m of candidateMaterials) {
+      if (m.linkedGroups.some((lg) => normalize(lg) === groupNorm)) continue;
+
+      const corpus = getMaterialCorpus(m);
+      const corpusNorm = normalize(corpus);
+      if (!corpusNorm) continue;
+
+      let score = 0;
+      const reasons: string[] = [];
+
+      const orgNorm = normalize(m.org);
+      const groupOrgNorm = normalize(g.org);
+      let orgOrHeaderDirectHit = false;
+      if (orgNorm && groupOrgNorm && (orgNorm.includes(groupOrgNorm) || groupOrgNorm.includes(orgNorm))) {
+        score += 42;
+        orgOrHeaderDirectHit = true;
+        reasons.push(`同组织/公司匹配：${m.org || g.org}`);
+      } else {
+        const directHits = headerTokens.filter((tok) => {
+          const tNorm = normalize(tok);
+          return tNorm.length >= 3 && corpusNorm.includes(tNorm);
+        });
+        if (directHits.length > 0) {
+          score += Math.min(38, 22 + directHits.length * 8);
+          orgOrHeaderDirectHit = true;
+          reasons.push(`命中经历名称关键词：${directHits.slice(0, 3).join('、')}`);
+        }
+      }
+
+      const matConcepts = new Set(conceptsOf(corpus));
+      const sharedConcepts = [...groupConcepts].filter((c) => matConcepts.has(c));
+      if (sharedConcepts.length > 0) {
+        score += Math.min(28, sharedConcepts.length * 7);
+        reasons.push(`对齐业务域：${sharedConcepts.slice(0, 3).join('、')}`);
+      }
+
+      const matSkills = extractNamedSkills(corpus).map((s) => normalize(s));
+      const sharedSkills = matSkills.filter((sk) => groupSkills.has(sk));
+      if (sharedSkills.length > 0) {
+        score += Math.min(18, sharedSkills.length * 6);
+        reasons.push(`共用工具/技能：${sharedSkills.slice(0, 3).join('、')}`);
+      }
+
+      const sim = similarity(groupNormText.slice(0, 800), corpusNorm.slice(0, 1200));
+      if (sim > 0.06) {
+        const simPts = Math.min(20, Math.round(sim * 45));
+        score += simPts;
+        if (reasons.length === 0) {
+          reasons.push('文本语境高度重合');
+        }
+      }
+
+      const cappedScore = Math.min(100, Math.round(score));
+      if (cappedScore < threshold || reasons.length === 0) continue;
+
+      let suggestedPositioning: MaterialPositioning = m.positioning;
+      let roleReason = '';
+      if (suggestedPositioning !== 'unassigned') {
+        roleReason =
+          suggestedPositioning === 'verified_work'
+            ? '沿用已标记角色「我的项目底稿」'
+            : '沿用已标记角色「参考案例/作品集」';
+      } else {
+        const personalCue = /周报|复盘|述职|prd|需求文档|项目总结|汇报|个人|底稿/i.test(
+          `${m.title} ${m.sourceGroup} ${m.category}`,
+        );
+        if (orgOrHeaderDirectHit || (personalCue && cappedScore >= 40)) {
+          suggestedPositioning = 'verified_work';
+          roleReason = orgOrHeaderDirectHit
+            ? '命中同公司/项目名，建议标为「📘 我的项目底稿」'
+            : '文档特征偏向亲历底稿，建议标为「📘 我的项目底稿」';
+        } else {
+          suggestedPositioning = 'domain_study';
+          roleReason = '跨项目方法论/业务专题对齐，建议标为「📙 行业参考案例」';
+        }
+      }
+
+      candidates.push({
+        material: m,
+        matchScore: cappedScore,
+        matchReasons: reasons,
+        suggestedPositioning,
+        roleReason,
+        defaultChecked: false,
+      });
+    }
+
+    candidates.sort((a, b) => b.matchScore - a.matchScore || b.material.valueScore - a.material.valueScore);
+    const trimmed = candidates.slice(0, maxPerGroup).map((c, idx) => ({
+      ...c,
+      defaultChecked: idx < 3 && c.matchScore >= (strictness === 'broad' ? 32 : 44),
+    }));
+
+    results.push({
+      section: g.section,
+      group: g.group,
+      headerText: g.headerText,
+      bulletCount: g.bullets.length,
+      existingLinkedCount,
+      candidates: trimmed,
+    });
+  }
+
+  const totalRecommendedCount = results.reduce((sum, g) => sum + g.candidates.length, 0);
+  return {
+    strictness,
+    groups: results,
+    totalRecommendedCount,
+    unboundMaterialCount,
+  };
+}
+
+export async function applyMaterialBindingsToMaster(
+  userId: string,
+  bindings: Array<{ materialId: string; addGroups: string[]; positioning?: MaterialPositioning }>,
+): Promise<{ updatedCount: number; materials: ReferenceMaterialView[] }> {
+  await dbReady;
+  if (!Array.isArray(bindings) || bindings.length === 0) {
+    return { updatedCount: 0, materials: [] };
+  }
+
+  const rows = (await db
+    .select()
+    .from(careerReferenceMaterials)
+    .where(eq(careerReferenceMaterials.userId, userId))) as Array<Record<string, unknown>>;
+  const byId = new Map<string, ReferenceMaterialView>(rows.map((r) => [String(r.id), rowToMaterial(r)]));
+  const now = new Date();
+  const touchedIds: string[] = [];
+
+  db.transaction((tx: { update: typeof db.update }) => {
+    for (const item of bindings) {
+      const mat = byId.get(item.materialId);
+      if (!mat) continue;
+      const mergedGroups = cleanStringList([...mat.linkedGroups, ...(item.addGroups ?? [])]);
+      const nextPos =
+        item.positioning && VALID_POSITIONINGS.has(item.positioning) && item.positioning !== 'unassigned'
+          ? item.positioning
+          : mat.positioning;
+
+      tx.update(careerReferenceMaterials)
+        .set({
+          linkedGroups: mergedGroups,
+          positioning: nextPos,
+          status: mat.status === 'pool' ? 'shortlisted' : mat.status,
+          updatedAt: now,
+        })
+        .where(and(eq(careerReferenceMaterials.id, mat.id), eq(careerReferenceMaterials.userId, userId)))
+        .run();
+      touchedIds.push(mat.id);
+    }
+  });
+
+  if (touchedIds.length === 0) return { updatedCount: 0, materials: [] };
+  const refreshed = (await db
+    .select()
+    .from(careerReferenceMaterials)
+    .where(eq(careerReferenceMaterials.userId, userId))) as Array<Record<string, unknown>>;
+  const touchedSet = new Set(touchedIds);
+  return {
+    updatedCount: touchedIds.length,
+    materials: refreshed.map(rowToMaterial).filter((m) => touchedSet.has(m.id)),
+  };
 }
 
 /** Deterministic recommender scoring reference materials against active direction + optional target/discovered job JD. */
@@ -759,7 +1524,7 @@ export async function recommendMaterialsForTarget(
   const scored: MaterialRecommendation[] = [];
 
   for (const m of materials) {
-    const hay = `${m.title} ${m.summary} ${m.category} ${m.domains.join(' ')}`;
+    const hay = `${m.title} ${m.summary} ${m.category} ${m.domains.join(' ')} ${m.contentSnippet.slice(0, 600)}`;
     const hayNorm = normalize(hay);
     let score = Math.round(m.valueScore * 0.25);
     const reasons: string[] = [];

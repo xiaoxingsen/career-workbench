@@ -52,7 +52,7 @@ export function RewriteDepthSelector(props: {
                 props.compact ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-[11px]'
               } ${active ? activeColor : idleColor}`}
             >
-              <span>{preset.label}</span>
+              <span>{preset.uiLabel}</span>
               {isRec && <span className="rounded bg-white/30 px-1 text-[9px]">推荐</span>}
             </button>
           );
@@ -60,7 +60,7 @@ export function RewriteDepthSelector(props: {
       </div>
       {!props.compact && (
         <p className="text-[10px] text-zinc-500 dark:text-zinc-400">
-          {REWRITE_DEPTH_PRESETS[props.value].hint}
+          {REWRITE_DEPTH_PRESETS[props.value].uiHint}
         </p>
       )}
     </div>
@@ -407,46 +407,8 @@ function OptimizeStyleBar(props: {
         />
         {props.isMasterContext && props.rewriteDepth === 'elevate' && (
           <p className="mt-1 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-            母简历真相源保护已开启：3档升维重构不可直接覆盖已确认原句，生成后仅可「存为待核准变体 (provisional)」或「复制去岗位草稿」。
+            简历底稿保护已开启：3档拔高不可直接覆盖已确认原句，生成后仅可「存为待你确认的草稿条」或「复制去定制简历使用」。
           </p>
-        )}
-      </div>
-
-      {/* Archetype / Target Direction & Deep Review */}
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-sky-200/70 bg-white/80 px-2.5 py-1.5 dark:border-sky-900 dark:bg-zinc-950/60">
-        <span className="text-[11px] font-medium text-zinc-600 dark:text-zinc-300">目标方向视角：</span>
-        <select
-          aria-label="目标方向视角"
-          disabled={props.loading || props.disabled}
-          value={props.directionId}
-          onChange={(e) => props.onChangeDirection(e.target.value)}
-          className="h-6 rounded border border-zinc-200 bg-white px-2 text-[11px] text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-        >
-          <option value="">通用视角（不限定方向）</option>
-          {props.directions.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name}
-            </option>
-          ))}
-        </select>
-
-        <label
-          className="inline-flex cursor-pointer items-center gap-1 rounded border border-amber-200/80 bg-amber-50/70 px-2 py-0.5 text-[11px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
-          title="开启后会先起草，再另起一轮严格招聘官审稿挑刺并修订终稿（多 1 次模型调用）"
-        >
-          <input
-            type="checkbox"
-            checked={props.deepReview}
-            disabled={props.loading || props.disabled}
-            onChange={(e) => props.onChangeDeepReview(e.target.checked)}
-          />
-          招聘官双轮审稿（2 步精修）
-        </label>
-
-        {selectedDir?.pitchHint && (
-          <span className="w-full text-[10px] text-sky-700 dark:text-sky-300">
-            方向侧重：{selectedDir.pitchHint}
-          </span>
         )}
       </div>
 
@@ -496,17 +458,6 @@ function OptimizeStyleBar(props: {
           自定义风格
         </button>
 
-        <button
-          type="button"
-          disabled={props.loading || props.disabled}
-          onClick={() => setManageOpen((v) => !v)}
-          className="inline-flex items-center gap-1 rounded-full border border-zinc-200 bg-white px-2 py-1 text-[11px] text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
-          title="查看内置规则 Prompt、复制微调、或导入/导出自定义风格 JSON"
-        >
-          <SlidersHorizontal className="h-3 w-3" />
-          {manageOpen ? '收起规则' : '查看/管理规则'}
-        </button>
-
         <Button
           type="button"
           size="xs"
@@ -528,6 +479,60 @@ function OptimizeStyleBar(props: {
                 : '按当前设置重生成'}
         </Button>
       </div>
+
+      {/* Folded low-frequency expert controls */}
+      <details className="rounded-lg border border-sky-200/70 bg-white/80 px-2.5 py-1.5 text-[11px] dark:border-sky-900 dark:bg-zinc-950/60">
+        <summary className="cursor-pointer font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-300">
+          ⚙️ 高级改写偏好（目标方向视角{selectedDir ? `：${selectedDir.name}` : ''} / 双轮审稿{props.deepReview ? '：已开' : ''} / 风格规则）
+        </summary>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <span className="text-[11px] font-medium text-zinc-600 dark:text-zinc-300">目标方向视角：</span>
+          <select
+            aria-label="目标方向视角"
+            disabled={props.loading || props.disabled}
+            value={props.directionId}
+            onChange={(e) => props.onChangeDirection(e.target.value)}
+            className="h-6 rounded border border-zinc-200 bg-white px-2 text-[11px] text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+          >
+            <option value="">通用视角（不限定方向）</option>
+            {props.directions.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}
+              </option>
+            ))}
+          </select>
+
+          <label
+            className="inline-flex cursor-pointer items-center gap-1 rounded border border-amber-200/80 bg-amber-50/70 px-2 py-0.5 text-[11px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
+            title="开启后会先起草，再另起一轮严格招聘官审稿挑刺并修订终稿（多 1 次模型调用）"
+          >
+            <input
+              type="checkbox"
+              checked={props.deepReview}
+              disabled={props.loading || props.disabled}
+              onChange={(e) => props.onChangeDeepReview(e.target.checked)}
+            />
+            招聘官双轮审稿（2 步精修）
+          </label>
+
+          <button
+            type="button"
+            disabled={props.loading || props.disabled}
+            onClick={() => setManageOpen((v) => !v)}
+            className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-white px-2 py-0.5 text-[11px] text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+            title="查看内置规则 Prompt、复制微调、或导入/导出自定义风格 JSON"
+          >
+            <SlidersHorizontal className="h-3 w-3" />
+            {manageOpen ? '收起规则明细' : '查看/管理风格规则'}
+          </button>
+
+          {selectedDir?.pitchHint && (
+            <span className="w-full text-[10px] text-sky-700 dark:text-sky-300">
+              方向侧重：{selectedDir.pitchHint}
+            </span>
+          )}
+        </div>
+      </details>
 
       {/* Add Custom Style */}
       {adding && (
@@ -1083,7 +1088,7 @@ export function ExperienceOptimizer({
                     }}
                   >
                     <Check className="mr-1 h-3 w-3" />
-                    {applying ? '保存中…' : '存为待核准变体 (provisional)'}
+                    {applying ? '保存中…' : '存为待你确认的草稿条'}
                   </Button>
                 )}
               </>
@@ -1499,7 +1504,7 @@ export function ExperienceGroupOptimizer({
                     }}
                   >
                     <Check className="mr-1 h-3 w-3" />
-                    {applying ? '保存中…' : `存为 ${pickedUpdates.length} 条待核准变体`}
+                    {applying ? '保存中…' : `存为 ${pickedUpdates.length} 条待你确认的草稿条`}
                   </Button>
                 )}
               </>
