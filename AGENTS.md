@@ -1,6 +1,6 @@
 # CareerWorkbench（岗位简历工作台）— AGENTS.md
 
-面向求职者的桌面端个人岗位简历工作台（Electron 43.3.0 + Next.js 16.1.6 Standalone + SQLite WAL），当前版本 **`v0.13.4`**。核心闭环：**母简历卡片库（3步引导/分点预览微调/各板块内联新增+AI一键转格式/协同优化/套用模板与导出自动打开文件夹+素材定位回跳） → 求职方向与外部素材池（置顶导入引导/职业画像主攻次选联动/方向关键词调优/素材详情抽屉与本机原文件打开/推荐对接正式与已收藏发现岗位） → 统一职业画像级联联动 + 可插拔 4 维评分视角与沉浸式筛岗工作台（批量管理/撤销/多维分析看板/过期标牌AI语义点评） → 统一 AI 提示词中心与「优化表达 / 按岗补经历」双路径查证（主张级出处+防外部指标偷渡+口径防越界） → 零乱码导出 → 事实对齐投递队列与6阶段台账 → 技能成长反哺简历**。
+面向求职者的桌面端个人岗位简历工作台（Electron 43.3.0 + Next.js 16.1.6 Standalone + SQLite WAL），当前版本 **`v0.14.1`**。核心闭环：**母简历卡片库（3步引导/分点预览微调/各板块内联新增+AI一键转格式/经历×素材双向绑定/drag滑选批量操作/协同优化/基于公司素材直生新经历/套用模板与导出自动打开文件夹） → 求职方向与外部素材池（双角色 `📘项目原档`/`📙升维蓝本` + 相关性动态切片 + 直生新经历） → 统一职业画像级联联动 + 可插拔 4 维评分视角与沉浸式筛岗工作台 → 统一 AI 提示词中心 + 三档润色力度（原貌/扩写/升维）+ 圆场账本（Stretch Ledger）+「优化表达 / 按岗补经历」双路径查证（主张级出处+防外部指标偷渡+定稿占位符拦截） → 零乱码导出 → 事实对齐投递队列与台账「圆场底牌」速览 → 防穿帮压力模拟面试与技能成长反哺**。
 
 ---
 
@@ -23,7 +23,7 @@
 * **可扩展 AI 设置**：[settings-store.ts](src/stores/settings-store.ts)、[settings-dialog.tsx](src/components/settings/settings-dialog.tsx)（含「AI 提示词库」Tab）、[provider.ts](src/lib/ai/provider.ts)
   * 采用 **内置预设（OpenAI / DeepSeek / Anthropic / Google Gemini）+ 用户自定义添加供应商** 架构，支持自定义协议、Base URL、API Key、模型列表及 `localhost` 免 Key 本地模型。
 * **数据库（`src/lib/db/` 与 `drizzle/migrations/`）**：
-  * SQLite Schema 在 [schema.ts](src/lib/db/schema.ts) 与 [schema-career.ts](src/lib/db/schema-career.ts)（含 13 张 `career_*` 业务表），最新迁移为 [0016_career_profile_and_lenses.sql](drizzle/migrations/0016_career_profile_and_lenses.sql)（需同步维护 [drizzle/migrations/meta/_journal.json](drizzle/migrations/meta/_journal.json)）；[pg-schema.ts](src/lib/db/pg-schema.ts) 仅用于 `drizzle:pg`，SQLite 运行时不引用。
+  * SQLite Schema 在 [schema.ts](src/lib/db/schema.ts) 与 [schema-career.ts](src/lib/db/schema-career.ts)（含 13 张 `career_*` 业务表），最新迁移为 [0017_material_links_and_stretch_ledger.sql](drizzle/migrations/0017_material_links_and_stretch_ledger.sql)（需同步维护 [drizzle/migrations/meta/_journal.json](drizzle/migrations/meta/_journal.json)）；[pg-schema.ts](src/lib/db/pg-schema.ts) 仅用于 `drizzle:pg`，SQLite 运行时不引用。
 
 ---
 
@@ -32,7 +32,7 @@
 1. **功能拓展优先采用“内置预设 + 自定义扩展/插件化”**：
    * 新增模型供应商、优化风格、求职方向、招聘平台适配器或导出模板时，统一设计为“内置预设 + 用户可扩展/配置”，避免硬编码单一固定选项。
 2. **每次功能迭代同步递增版本号**：
-   * 哪怕小改动或补丁修复，提交前都必须递增 [package.json](package.json) 的 `version`（当前 `0.13.4`；同步反映在窗口标题栏与安装包文件名）。
+   * 哪怕小改动或补丁修复，提交前都必须递增 [package.json](package.json) 的 `version`（当前 `0.14.1`；同步反映在窗口标题栏与安装包文件名）。
 3. **构建与样式严格保持离线可用**：
    * [layout.tsx](src/app/layout.tsx) 严禁重新引入 `next/font/google` 等构建期外网字体抓取；界面字体栈统一由 [globals.css](src/app/globals.css) 中本地系统字体变量定义。
 4. **PDF 中文字体防乱码不可退化**：

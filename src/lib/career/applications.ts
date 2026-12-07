@@ -7,6 +7,7 @@ import {
   careerFinals,
   careerJobs,
 } from '@/lib/db/schema-career';
+import type { StretchLedgerEntry } from './types';
 
 export type ApplicationStatus =
   | 'pending'
@@ -68,6 +69,7 @@ export interface ApplicationView {
   debrief: ApplicationDebrief;
   latestDraftId: string | null;
   finalVersion: number | null;
+  stretchLedger: StretchLedgerEntry[];
   availableFinals: Array<{ id: string; version: number }>;
   createdAt: string;
   updatedAt: string;
@@ -198,10 +200,11 @@ export async function listApplications(userId: string) {
   for (const d of drafts as Array<{ id: string; jobId: string }>) {
     if (!latestDraftByJob.has(d.jobId)) latestDraftByJob.set(d.jobId, d.id);
   }
-  const finalById = new Map<string, { id: string; jobId: string; version: number }>();
+  const finalById = new Map<string, { id: string; jobId: string; version: number; stretchLedger: StretchLedgerEntry[] }>();
   const latestFinalByJob = new Map<string, { id: string; version: number }>();
-  for (const f of finals as Array<{ id: string; jobId: string; version: number }>) {
-    finalById.set(f.id, f);
+  for (const f of finals as Array<{ id: string; jobId: string; version: number; content?: { stretchLedger?: StretchLedgerEntry[] } }>) {
+    const ledger = Array.isArray(f.content?.stretchLedger) ? f.content.stretchLedger : [];
+    finalById.set(f.id, { id: f.id, jobId: f.jobId, version: f.version, stretchLedger: ledger });
     if (!latestFinalByJob.has(f.jobId)) latestFinalByJob.set(f.jobId, { id: f.id, version: f.version });
   }
 
@@ -223,6 +226,7 @@ export async function listApplications(userId: string) {
       debrief: normalizeDebrief(row.debrief),
       latestDraftId: latestDraftByJob.get(String(row.jobId)) ?? null,
       finalVersion: finalRow?.version ?? null,
+      stretchLedger: finalRow?.stretchLedger ?? [],
       availableFinals: (finals as Array<{ id: string; jobId: string; version: number }>)
         .filter((f) => f.jobId === String(row.jobId))
         .map((f) => ({ id: f.id, version: f.version })),

@@ -1,16 +1,20 @@
 'use client';
 
 import { useState } from 'react';
-import { AlertTriangle, BookOpen, Check, ChevronDown, ChevronRight, MessageSquareText, Pencil, ShieldAlert, X } from 'lucide-react';
+import { AlertTriangle, BookOpen, Check, ChevronDown, ChevronRight, ExternalLink, MessageSquareText, Pencil, ShieldAlert, X } from 'lucide-react';
+import { Link } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
-import type { RewriteProposal } from '@/lib/career/types';
+import { MATERIAL_ROLE_BADGE, type MaterialPositioning } from '@/lib/career/materials-types';
+import { REWRITE_DEPTH_PRESETS } from '@/lib/career/optimizer/pm-rubric';
+import type { RewriteDepth, RewriteProposal } from '@/lib/career/types';
 
 interface ProposalCardProps {
   proposal: RewriteProposal;
   busy?: boolean;
   onDecide: (params: { proposalId: string; action: 'accept' | 'edit' | 'reject'; editedText?: string; confirmRisk?: boolean }) => Promise<void>;
   onPracticeSentence: (text: string, group: string, section: string) => void;
+  onInspectMaterial?: (materialId: string) => void;
 }
 
 const STYLE_BADGE: Record<RewriteProposal['style'], string> = {
@@ -29,12 +33,15 @@ const ACTOR_LABEL: Record<'candidate' | 'team' | 'reference_only', string> = {
   reference_only: '仅参考术语',
 };
 
-export function ProposalCard({ proposal, busy, onDecide, onPracticeSentence }: ProposalCardProps) {
+export function ProposalCard({ proposal, busy, onDecide, onPracticeSentence, onInspectMaterial }: ProposalCardProps) {
   const [editing, setEditing] = useState(false);
   const [draftText, setDraftText] = useState(proposal.suggested);
   const [confirmingRisk, setConfirmingRisk] = useState(false);
   const [showProvenance, setShowProvenance] = useState(false);
 
+  const depth: RewriteDepth = proposal.rewriteDepth ?? 'faithful';
+  const blockingRisks = proposal.riskFlags.filter((f) => f.code !== 'placeholder_unfilled');
+  const hasBlockingRisk = blockingRisks.length > 0;
   const hasRisk = proposal.riskFlags.length > 0;
   const isDecided = proposal.status !== 'pending';
   const hasProvenance =
@@ -45,13 +52,24 @@ export function ProposalCard({ proposal, busy, onDecide, onPracticeSentence }: P
   return (
     <div
       className={`rounded-lg border p-3 text-xs transition-colors ${
-        hasRisk && !isDecided
+        hasBlockingRisk && !isDecided
           ? 'border-red-300 bg-red-50/40 dark:border-red-900/60 dark:bg-red-950/20'
           : 'border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950'
       }`}
     >
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className={`rounded px-1.5 py-0.5 font-medium ${
+              depth === 'elevate'
+                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                : depth === 'enrich'
+                  ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                  : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+            }`}
+          >
+            {REWRITE_DEPTH_PRESETS[depth].shortLabel}
+          </span>
           <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
             {STYLE_BADGE[proposal.style] ?? 'AI 建议'}
           </span>
@@ -72,18 +90,28 @@ export function ProposalCard({ proposal, busy, onDecide, onPracticeSentence }: P
 
       {hasRisk && (
         <div className="mb-2 space-y-1">
-          {proposal.riskFlags.map((flag, idx) => (
-            <div
-              key={`${flag.code}-${idx}`}
-              className="flex items-start gap-1.5 rounded bg-red-100/90 px-2 py-1 text-red-800 dark:bg-red-950/70 dark:text-red-200"
-            >
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <div>
-                <span className="font-semibold">风险提示：{flag.label}</span>
-                <span className="ml-1 opacity-90">{flag.detail}</span>
+          {proposal.riskFlags.map((flag, idx) => {
+            const isPlaceholder = flag.code === 'placeholder_unfilled';
+            return (
+              <div
+                key={`${flag.code}-${idx}`}
+                className={`flex items-start gap-1.5 rounded px-2 py-1 ${
+                  isPlaceholder
+                    ? 'bg-amber-100/80 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200'
+                    : 'bg-red-100/90 text-red-800 dark:bg-red-950/70 dark:text-red-200'
+                }`}
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <div>
+                  <span className="font-semibold">
+                    {isPlaceholder ? '占位提醒：' : '风险提示：'}
+                    {flag.label}
+                  </span>
+                  <span className="ml-1 opacity-90">{flag.detail}</span>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -106,6 +134,53 @@ export function ProposalCard({ proposal, busy, onDecide, onPracticeSentence }: P
           </span>
         )}
       </p>
+
+      {proposal.elaboratedPoints && proposal.elaboratedPoints.length > 0 && (
+        <div className="mt-1.5 rounded bg-sky-50/70 px-2 py-1.5 text-[11px] text-sky-900 dark:bg-sky-950/30 dark:text-sky-200">
+          <div className="font-semibold">本次补全 / 嫁接要点：</div>
+          <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+            {proposal.elaboratedPoints.map((pt, idx) => (
+              <li key={idx}>{pt}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {proposal.defenseTip && (
+        <div className="mt-1.5 rounded border border-amber-200 bg-amber-50/70 px-2 py-1.5 text-[11px] text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+          <span className="font-semibold">圆场底牌（应答口径）：</span>
+          <span>{proposal.defenseTip}</span>
+        </div>
+      )}
+
+      {proposal.usedMaterials && proposal.usedMaterials.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {proposal.usedMaterials.map((m) =>
+            onInspectMaterial ? (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => onInspectMaterial(m.id)}
+                className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-[10px] text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+              >
+                <span>{(MATERIAL_ROLE_BADGE[m.positioning as MaterialPositioning] ?? MATERIAL_ROLE_BADGE.unassigned).shortLabel}</span>
+                <span>{m.title}</span>
+                <ExternalLink className="h-2.5 w-2.5 opacity-60" />
+              </button>
+            ) : (
+              <Link
+                key={m.id}
+                href={`/career/materials?mat=${encodeURIComponent(m.id)}`}
+                className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-[10px] text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+              >
+                <span>{(MATERIAL_ROLE_BADGE[m.positioning as MaterialPositioning] ?? MATERIAL_ROLE_BADGE.unassigned).shortLabel}</span>
+                <span>{m.title}</span>
+                <ExternalLink className="h-2.5 w-2.5 opacity-60" />
+              </Link>
+            ),
+          )}
+        </div>
+      )}
 
       {hasProvenance && (
         <div className="mt-1.5 rounded border border-zinc-200/70 bg-zinc-50/70 px-2 py-1 dark:border-zinc-800 dark:bg-zinc-900/40">
@@ -216,7 +291,7 @@ export function ProposalCard({ proposal, busy, onDecide, onPracticeSentence }: P
                   size="xs"
                   disabled={busy}
                   onClick={() => {
-                    if (hasRisk) setConfirmingRisk(true);
+                    if (hasBlockingRisk) setConfirmingRisk(true);
                     else void onDecide({ proposalId: proposal.id, action: 'accept' });
                   }}
                 >

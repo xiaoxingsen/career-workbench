@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronRight, Layers, Merge, MoreHorizontal, Plus, Upload } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, Layers, Merge, MoreHorizontal, Paperclip, Plus, Sparkles, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { Link } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
@@ -16,11 +16,19 @@ import { Notice } from './notice';
 import { CONFLICT_TYPE, Sources, StatusBadge } from './sources';
 import { ExperienceGroupOptimizer, ExperienceOptimizer } from './experience-optimizer';
 import { MasterExportModal } from './master-export-modal';
+import { MaterialExperienceModal } from './material-experience-modal';
 import { SectionAdder } from './section-adder';
 import { emitOpenProfileDrawer, emitSummaryRefresh, useDirtyForm } from './use-dirty-guard';
+import { useDragMultiSelect } from './use-drag-select';
 import { MasterSkeleton } from './workbench-skeletons';
 import { EDITED_NOTE } from '@/lib/career/types';
-import { post, put, request } from '@/lib/career/client';
+import { patch, post, put, request } from '@/lib/career/client';
+import {
+  MATERIAL_ROLE_BADGE,
+  type MaterialPositioning,
+  type MaterialsListResponse,
+  type ReferenceMaterialView,
+} from '@/lib/career/materials-types';
 import type { Conflict, Fact } from '@/lib/career/types';
 
 /**
@@ -113,6 +121,7 @@ function summarizePreview(facts: PreviewFact[]) {
 
 export function MasterPage() {
   const [master, setMaster] = useState<MasterRow | null>(null);
+  const [materials, setMaterials] = useState<ReferenceMaterialView[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -124,6 +133,8 @@ export function MasterPage() {
   const [importPanelOpen, setImportPanelOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [addingSection, setAddingSection] = useState<string | null>(null);
+  const [expModalSection, setExpModalSection] = useState<'工作经历' | '项目经历' | null>(null);
+  const [batchMaterialOpen, setBatchMaterialOpen] = useState(false);
   const [profileConfigured, setProfileConfigured] = useState(false);
   const [hasCareerJobs, setHasCareerJobs] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
@@ -138,12 +149,16 @@ export function MasterPage() {
 
   const load = useCallback(async () => {
     try {
-      const [masterData, summaryData, profileData] = await Promise.all([
+      const [masterData, summaryData, profileData, materialsData] = await Promise.all([
         request<MasterRow | null>('/api/career/master'),
         request<{ jobs?: number; discoveredJobs?: number }>('/api/career/master/export?summary=1').catch(() => null),
         request<{ stored: { headline?: string; primaryDirectionKey?: string; preferredCities?: string[] } }>('/api/career/profile').catch(() => null),
+        request<MaterialsListResponse>('/api/career/materials?limit=200').catch(() => null),
       ]);
       setMaster(masterData ?? null);
+      if (materialsData?.items) {
+        setMaterials(materialsData.items);
+      }
       if (summaryData) {
         setHasCareerJobs((summaryData.jobs ?? 0) > 0 || (summaryData.discoveredJobs ?? 0) > 0);
       }
@@ -218,8 +233,102 @@ export function MasterPage() {
     }
   };
 
-  const change = (id: string, patch: Partial<Fact>, note: string) =>
-    save(master!.facts.map((fact) => (fact.id === id ? { ...fact, ...patch } : fact)), note);
+  const change = (id: string, patchData: Partial<Fact>, note: string) =>
+    save(master!.facts.map((fact) => (fact.id === id ? { ...fact, ...patchData } : fact)), note);
+
+  const toggleGroupMaterial = async (material: ReferenceMaterialView, groupName: string) => {
+    const exists = material.linkedGroups.includes(groupName);
+    const nextGroups = exists
+      ? material.linkedGroups.filter((g) => g !== groupName)
+      : [...material.linkedGroups, groupName];
+    try {
+      const updated = await patch<ReferenceMaterialView>(`/api/career/materials/${material.id}`, {
+        linkedGroups: nextGroups,
+      });
+      setMaterials((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      toast.success(exists ? `已取消关联「${material.title}」` : `已将「${material.title}」关联到该经历`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新素材绑定失败');
+    }
+  };
+
+  const toggleFactMaterial = async (material: ReferenceMaterialView, factId: string) => {
+    const exists = material.linkedFactIds.includes(factId);
+    const nextIds = exists
+      ? material.linkedFactIds.filter((id) => id !== factId)
+      : [...material.linkedFactIds, factId];
+    try {
+      const updated = await patch<ReferenceMaterialView>(`/api/career/materials/${material.id}`, {
+        linkedFactIds: nextIds,
+      });
+      setMaterials((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新要点绑定失败');
+    }
+  };
+
+  const updateMaterialPositioning = async (material: ReferenceMaterialView, positioning: MaterialPositioning) => {
+    try {
+      const updated = await patch<ReferenceMaterialView>(`/api/career/materials/${material.id}`, {
+        positioning,
+      });
+      setMaterials((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '切换素材定位失败');
+    }
+  };
+
+  const saveProvisionalBullet = async (section: string, group: string, text: string, defenseTip?: string) => {
+    if (!master) return;
+    setBusy(true);
+    try {
+      await post('/api/career/master/append', {
+        baseRevision: master.revision,
+        section,
+        group,
+        kind: 'bullet',
+        text,
+        provisional: true,
+        note: defenseTip ? `3档升维待核准 · ${defenseTip.slice(0, 60)}` : '3档升维待核准变体',
+      });
+      await load();
+      emitSummaryRefresh();
+      toast.success('已存为待核准变体（未覆盖原确认句）');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存待核准变体失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveProvisionalBatch = async (
+    section: string,
+    group: string,
+    updates: Array<{ id: string; text: string; defenseTip?: string }>,
+  ) => {
+    if (!master || updates.length === 0) return;
+    setBusy(true);
+    try {
+      await post('/api/career/master/append', {
+        baseRevision: master.revision,
+        items: updates.map((u) => ({
+          section,
+          group,
+          kind: 'bullet',
+          text: u.text,
+          provisional: true,
+          note: u.defenseTip ? `3档升维待核准 · ${u.defenseTip.slice(0, 60)}` : '3档升维待核准变体',
+        })),
+      });
+      await load();
+      emitSummaryRefresh();
+      toast.success(`已存入 ${updates.length} 条待核准变体（未覆盖原确认句）`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '批量保存待核准变体失败');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const previewFiles = async (list: FileList | null) => {
     if (!list || list.length === 0) return;
@@ -287,7 +396,10 @@ export function MasterPage() {
     let provisional = 0;
     try {
       for (const item of queue) {
-        const activeFacts = item.facts.filter((f) => !f._excluded).map(({ _excluded: _ignored, ...rest }) => rest);
+        const activeFacts = item.facts.filter((f) => !f._excluded).map(({ _excluded, ...rest }) => {
+          void _excluded;
+          return rest;
+        });
         const result = item.edited
           ? await post<ImportResult>('/api/career/master/import', {
               name: item.name,
@@ -339,6 +451,11 @@ export function MasterPage() {
 
   const visible = useMemo(() => (master?.facts ?? []).filter((fact) => !fact.archived), [master]);
   const hidden = useMemo(() => (master?.facts ?? []).filter((fact) => fact.archived), [master]);
+  const visibleBulletIds = useMemo(
+    () => visible.filter((f) => f.kind === 'bullet' && f.section !== '基本信息').map((f) => f.id),
+    [visible],
+  );
+  const dragSelect = useDragMultiSelect(visibleBulletIds);
   const openConflicts = master?.conflicts.filter((conflict) => !conflict.chosenFactId) ?? [];
   const settled = master?.conflicts.filter((conflict) => conflict.chosenFactId) ?? [];
 
@@ -355,6 +472,67 @@ export function MasterPage() {
   if (!loaded) {
     return <MasterSkeleton />;
   }
+
+  const batchConfirmFacts = async (confirmed: boolean) => {
+    if (!master || dragSelect.selectedIds.length === 0) return;
+    const targetSet = new Set(dragSelect.selectedIds);
+    await save(
+      master.facts.map((f) => (targetSet.has(f.id) ? { ...f, confirmed, provisional: false } : f)),
+      `${confirmed ? '批量确认' : '批量标为待核实'} ${targetSet.size} 条`,
+    );
+    dragSelect.clear();
+  };
+
+  const batchHideFacts = async () => {
+    if (!master || dragSelect.selectedIds.length === 0) return;
+    const ids = [...dragSelect.selectedIds];
+    const targetSet = new Set(ids);
+    await save(
+      master.facts.map((f) => (targetSet.has(f.id) ? { ...f, archived: true } : f)),
+      `批量隐藏 ${ids.length} 条`,
+      true,
+    );
+    dragSelect.clear();
+    toast(`已批量隐藏 ${ids.length} 条要点`, {
+      action: {
+        label: '撤销',
+        onClick: async () => {
+          const latest = await request<MasterRow | null>('/api/career/master').catch(() => null);
+          if (!latest) return;
+          await put('/api/career/master', {
+            baseRevision: latest.revision,
+            facts: latest.facts.map((item) => (targetSet.has(item.id) ? { ...item, archived: false } : item)),
+            note: `撤销批量隐藏 ${ids.length} 条`,
+          });
+          await load();
+          emitSummaryRefresh();
+          toast.success(`已恢复显示 ${ids.length} 条要点`);
+        },
+      },
+    });
+  };
+
+  const batchLinkMaterialToFacts = async (material: ReferenceMaterialView) => {
+    if (dragSelect.selectedIds.length === 0) return;
+    const targetIds = dragSelect.selectedIds;
+    const allAlready = targetIds.every((id) => material.linkedFactIds.includes(id));
+    const nextIds = allAlready
+      ? material.linkedFactIds.filter((id) => !targetIds.includes(id))
+      : Array.from(new Set([...material.linkedFactIds, ...targetIds]));
+    try {
+      const updated = await patch<ReferenceMaterialView>(`/api/career/materials/${material.id}`, {
+        linkedFactIds: nextIds,
+      });
+      setMaterials((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      toast.success(
+        allAlready
+          ? `已从「${material.title}」解绑所选 ${targetIds.length} 条要点`
+          : `已将「${material.title}」批量挂载到所选 ${targetIds.length} 条要点`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '批量关联素材失败');
+    }
+  };
 
   const allThreeStepsReady = visible.some((f) => f.confirmed) && profileConfigured && hasCareerJobs;
   const showImportSection = importPanelOpen || visible.length === 0 || queue.length > 0;
@@ -759,7 +937,105 @@ export function MasterPage() {
             </div>
           )}
 
-          <section className="space-y-6">
+          <section className={`space-y-6 ${dragSelect.isDragging ? 'select-none' : ''}`}>
+            {dragSelect.selectedIds.length > 0 && (
+              <div className="sticky top-2 z-20 space-y-2 rounded-xl border border-sky-300 bg-sky-50/95 p-3 text-xs shadow-sm backdrop-blur dark:border-sky-800 dark:bg-sky-950/90">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-sky-950 dark:text-sky-100">
+                      已选 {dragSelect.selectedIds.length} 条要点
+                    </span>
+                    <button
+                      type="button"
+                      onClick={dragSelect.selectAll}
+                      className="text-[11px] text-sky-700 hover:underline dark:text-sky-300"
+                    >
+                      全选({visibleBulletIds.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={dragSelect.invertSelection}
+                      className="text-[11px] text-sky-700 hover:underline dark:text-sky-300"
+                    >
+                      反选
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBatchMaterialOpen(false);
+                        dragSelect.clear();
+                      }}
+                      className="text-[11px] text-zinc-500 hover:underline"
+                    >
+                      清空(Esc)
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={busy}
+                      onClick={() => void batchConfirmFacts(true)}
+                    >
+                      批量确认
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => void batchConfirmFacts(false)}
+                    >
+                      批量标为待核实
+                    </Button>
+                    {materials.length > 0 && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={batchMaterialOpen ? 'secondary' : 'outline'}
+                        disabled={busy}
+                        onClick={() => setBatchMaterialOpen((v) => !v)}
+                      >
+                        <Paperclip className="mr-1 h-3 w-3" />
+                        批量挂素材
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      className="text-rose-700 hover:text-rose-800 dark:text-rose-300"
+                      disabled={busy}
+                      onClick={() => void batchHideFacts()}
+                    >
+                      批量隐藏
+                    </Button>
+                  </div>
+                </div>
+                {batchMaterialOpen && (
+                  <div className="flex flex-wrap gap-1.5 border-t border-sky-200/80 pt-2 dark:border-sky-800">
+                    {materials.slice(0, 30).map((m) => {
+                      const allBound = dragSelect.selectedIds.every((id) => m.linkedFactIds.includes(id));
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => void batchLinkMaterialToFacts(m)}
+                          className={`rounded-full border px-2 py-0.5 text-[11px] transition ${
+                            allBound
+                              ? 'border-sky-600 bg-sky-600 text-white'
+                              : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200'
+                          }`}
+                        >
+                          {MATERIAL_ROLE_BADGE[m.positioning].shortLabel} {m.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {activeSections.map((section) => {
               const sectionFacts = visible.filter((fact) => fact.section === section);
               const isBasic = section === '基本信息';
@@ -788,6 +1064,19 @@ export function MasterPage() {
                         <Plus className="mr-0.5 h-3 w-3" />
                         {isAdding ? '收起新增' : '新增'}
                       </Button>
+                      {(section === '工作经历' || section === '项目经历') && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          disabled={busy}
+                          onClick={() => setExpModalSection(section)}
+                          className="h-6 border-indigo-200 bg-indigo-50/70 px-2 text-[11px] text-indigo-800 hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-200"
+                        >
+                          <Sparkles className="mr-1 h-3 w-3" />
+                          素材生成经历
+                        </Button>
+                      )}
                     </div>
                     <span className="text-xs text-zinc-400">{sectionFacts.length} 条</span>
                   </div>
@@ -827,6 +1116,12 @@ export function MasterPage() {
                       expanded={expanded}
                       edit={edit}
                       highlightedFactId={highlightedFactId}
+                      materials={materials}
+                      onToggleFactMaterial={toggleFactMaterial}
+                      onSaveProvisional={saveProvisionalBullet}
+                      selectedFactIds={dragSelect.selectedSet}
+                      onToggleSelectFact={dragSelect.toggleOne}
+                      getDragRowProps={dragSelect.getRowProps}
                       onExpand={setExpanded}
                       onEdit={setEdit}
                       onSave={async (id, text) => {
@@ -864,6 +1159,16 @@ export function MasterPage() {
                         await save(nextFacts, `整段优化「${groupName.slice(0, 24)}」${updates.length} 条`);
                       }}
                       onMergePrevious={mergeBulletIntoPrevious}
+                      materials={materials}
+                      onToggleGroupMaterial={toggleGroupMaterial}
+                      onToggleFactMaterial={toggleFactMaterial}
+                      onUpdateMaterialPositioning={updateMaterialPositioning}
+                      onSaveProvisional={saveProvisionalBullet}
+                      onSaveProvisionalBatch={saveProvisionalBatch}
+                      selectedFactIds={dragSelect.selectedSet}
+                      onToggleSelectFact={dragSelect.toggleOne}
+                      onToggleSelectGroup={dragSelect.toggleGroup}
+                      getDragRowProps={dragSelect.getRowProps}
                       onAdded={async () => {
                         await load();
                         emitSummaryRefresh();
@@ -930,6 +1235,20 @@ export function MasterPage() {
         onDone={(msg) => {
           setMessage(msg);
           toast.success(msg);
+        }}
+      />
+
+      <MaterialExperienceModal
+        open={Boolean(expModalSection)}
+        onClose={() => setExpModalSection(null)}
+        mode="master"
+        masterRevision={master?.revision}
+        defaultSection={expModalSection ?? '项目经历'}
+        onCompleted={async (msg) => {
+          setMessage(msg);
+          toast.success(msg);
+          await load();
+          emitSummaryRefresh();
         }}
       />
     </div>
@@ -1090,6 +1409,15 @@ interface RowCommonProps {
   expanded: string | null;
   edit: { id: string; text: string } | null;
   highlightedFactId?: string | null;
+  materials?: ReferenceMaterialView[];
+  onToggleFactMaterial?: (material: ReferenceMaterialView, factId: string) => Promise<void>;
+  onSaveProvisional?: (section: string, group: string, text: string, defenseTip?: string) => Promise<void>;
+  selectedFactIds?: Set<string>;
+  onToggleSelectFact?: (id: string, shiftKey?: boolean) => void;
+  getDragRowProps?: (id: string) => {
+    onPointerDown: (e: React.PointerEvent) => void;
+    onPointerEnter: () => void;
+  };
   onExpand: (id: string | null) => void;
   onEdit: (edit: { id: string; text: string } | null) => void;
   onSave: (id: string, text: string) => Promise<void>;
@@ -1114,16 +1442,24 @@ function FlatFactList(props: { facts: Fact[] } & RowCommonProps) {
   if (props.facts.length === 0) return <p className="px-2 py-1 text-sm text-zinc-400">（暂无内容）</p>;
   return (
     <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200 bg-white dark:divide-zinc-900 dark:border-zinc-800 dark:bg-zinc-950">
-      {props.facts.map((fact, idx) => (
-        <div key={fact.id} className="px-3 py-2">
-          <FactRow
-            fact={fact}
-            bulletNumber={fact.kind === 'bullet' ? idx + 1 : undefined}
-            siblingBullets={props.facts.filter((f) => f.id !== fact.id && f.kind === 'bullet').map((f) => f.text)}
-            {...props}
-          />
-        </div>
-      ))}
+      {props.facts.map((fact, idx) => {
+        const isSel = Boolean(props.selectedFactIds?.has(fact.id));
+        const dragProps = fact.kind === 'bullet' && props.getDragRowProps ? props.getDragRowProps(fact.id) : {};
+        return (
+          <div
+            key={fact.id}
+            {...dragProps}
+            className={`px-3 py-2 transition-colors ${isSel ? 'bg-sky-50/80 dark:bg-sky-950/35' : ''}`}
+          >
+            <FactRow
+              fact={fact}
+              bulletNumber={fact.kind === 'bullet' ? idx + 1 : undefined}
+              siblingBullets={props.facts.filter((f) => f.id !== fact.id && f.kind === 'bullet').map((f) => f.text)}
+              {...props}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1141,8 +1477,13 @@ function ExperienceCardList(
     revision: number;
     busy: boolean;
     collapsedGroups: Record<string, boolean>;
+    materials: ReferenceMaterialView[];
     onToggleCollapse: (key: string) => void;
     onApplyBatch: (updates: Array<{ id: string; text: string }>, groupName: string) => Promise<void>;
+    onSaveProvisionalBatch: (section: string, group: string, updates: Array<{ id: string; text: string; defenseTip?: string }>) => Promise<void>;
+    onToggleSelectGroup?: (ids: string[]) => void;
+    onToggleGroupMaterial: (material: ReferenceMaterialView, groupName: string) => Promise<void>;
+    onUpdateMaterialPositioning: (material: ReferenceMaterialView, positioning: MaterialPositioning) => Promise<void>;
     onMergePrevious: (previous: Fact, current: Fact) => Promise<void>;
     onAdded: () => Promise<void>;
   } & RowCommonProps,
@@ -1173,12 +1514,23 @@ function ExperienceCardList(
           revision={props.revision}
           busy={props.busy}
           collapsed={Boolean(props.collapsedGroups[`${section}::${bucket.group}`])}
+          materials={props.materials}
           onToggleCollapse={() => props.onToggleCollapse(`${section}::${bucket.group}`)}
           expanded={props.expanded}
           edit={props.edit}
+          highlightedFactId={props.highlightedFactId}
           onExpand={props.onExpand}
           onEdit={props.onEdit}
           onSave={props.onSave}
+          onToggleFactMaterial={props.onToggleFactMaterial}
+          onSaveProvisional={props.onSaveProvisional}
+          onSaveProvisionalBatch={props.onSaveProvisionalBatch}
+          selectedFactIds={props.selectedFactIds}
+          onToggleSelectFact={props.onToggleSelectFact}
+          onToggleSelectGroup={props.onToggleSelectGroup}
+          getDragRowProps={props.getDragRowProps}
+          onToggleGroupMaterial={props.onToggleGroupMaterial}
+          onUpdateMaterialPositioning={props.onUpdateMaterialPositioning}
           onApplyBatch={(updates) => props.onApplyBatch(updates, bucket.group)}
           onMergePrevious={props.onMergePrevious}
           onAdded={props.onAdded}
@@ -1197,18 +1549,50 @@ function ExperienceCard(
     revision: number;
     busy: boolean;
     collapsed: boolean;
+    materials: ReferenceMaterialView[];
     onToggleCollapse: () => void;
     onApplyBatch: (updates: Array<{ id: string; text: string }>) => Promise<void>;
+    onSaveProvisionalBatch: (section: string, group: string, updates: Array<{ id: string; text: string; defenseTip?: string }>) => Promise<void>;
+    onToggleSelectGroup?: (ids: string[]) => void;
+    onToggleGroupMaterial: (material: ReferenceMaterialView, groupName: string) => Promise<void>;
+    onUpdateMaterialPositioning: (material: ReferenceMaterialView, positioning: MaterialPositioning) => Promise<void>;
     onMergePrevious: (previous: Fact, current: Fact) => Promise<void>;
     onAdded: () => Promise<void>;
   } & RowCommonProps,
 ) {
-  const { bucket, section, collapsed } = props;
+  const { bucket, section, collapsed, materials } = props;
   const [groupOptimizing, setGroupOptimizing] = useState(false);
+  const [linkingMaterials, setLinkingMaterials] = useState(false);
+  const [matFilter, setMatFilter] = useState('');
   const [addingBullet, setAddingBullet] = useState(false);
   const [newText, setNewText] = useState('');
   const [addBusy, setAddBusy] = useState(false);
   const [addError, setAddError] = useState('');
+
+  const boundGroupMaterials = useMemo(
+    () => materials.filter((m) => m.linkedGroups.includes(bucket.group)),
+    [materials, bucket.group],
+  );
+  const verifiedCount = boundGroupMaterials.filter((m) => m.positioning === 'verified_work').length;
+  const blueprintCount = boundGroupMaterials.filter(
+    (m) => m.positioning === 'domain_study' || m.positioning === 'portfolio_case',
+  ).length;
+  const filteredMaterials = useMemo(() => {
+    const q = matFilter.trim().toLowerCase();
+    const sorted = [...materials].sort((a, b) => {
+      const aBound = a.linkedGroups.includes(bucket.group) ? 0 : 1;
+      const bBound = b.linkedGroups.includes(bucket.group) ? 0 : 1;
+      if (aBound !== bBound) return aBound - bBound;
+      return b.valueScore - a.valueScore;
+    });
+    if (!q) return sorted;
+    return sorted.filter(
+      (m) =>
+        m.title.toLowerCase().includes(q) ||
+        m.sourceGroup.toLowerCase().includes(q) ||
+        m.summary.toLowerCase().includes(q),
+    );
+  }, [materials, bucket.group, matFilter]);
 
   const unconfirmedCount = [...bucket.headers, ...bucket.bullets].filter((f) => !f.confirmed || f.provisional).length;
 
@@ -1261,6 +1645,18 @@ function ExperienceCard(
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {bucket.bullets.length > 0 && props.onToggleSelectGroup && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="h-6 px-1.5 text-[11px] text-sky-700 hover:bg-sky-50 dark:text-sky-300"
+                onClick={() => props.onToggleSelectGroup?.(bucket.bullets.map((b) => b.id))}
+                title="一键选中或取消本段全部要点（也可在下方按住鼠标滑选）"
+              >
+                {bucket.bullets.every((b) => props.selectedFactIds?.has(b.id)) ? '取消本段' : '选本段'}
+              </Button>
+            )}
             <span className="rounded-full bg-zinc-200/80 px-2 py-0.5 text-[11px] font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
               {bucket.bullets.length} 条要点
             </span>
@@ -1269,6 +1665,26 @@ function ExperienceCard(
                 {unconfirmedCount} 待核
               </span>
             )}
+            <Button
+              type="button"
+              variant={linkingMaterials ? 'secondary' : 'outline'}
+              size="xs"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => {
+                if (collapsed) props.onToggleCollapse();
+                setLinkingMaterials((v) => !v);
+              }}
+              title="将项目原档或行业升维蓝本持久化绑定到本段经历"
+            >
+              <Paperclip className="mr-1 h-3 w-3" />
+              关联素材 ({boundGroupMaterials.length})
+              {boundGroupMaterials.length > 0 && (
+                <span className="ml-1 text-[10px] text-zinc-500">
+                  {verifiedCount > 0 ? `📘${verifiedCount}` : ''}
+                  {blueprintCount > 0 ? ` 📙${blueprintCount}` : ''}
+                </span>
+              )}
+            </Button>
             {bucket.bullets.length > 0 && (
               <Button
                 type="button"
@@ -1301,11 +1717,75 @@ function ExperienceCard(
         </div>
       </div>
 
+      {!collapsed && linkingMaterials && (
+        <div className="border-b border-zinc-200 bg-zinc-50/70 px-4 py-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-zinc-800 dark:text-zinc-200">
+              为「{bucket.group}」绑定关联素材（AI 优化与岗位精修时自动预挂载并按需切片）：
+            </span>
+            <input
+              type="text"
+              value={matFilter}
+              onChange={(e) => setMatFilter(e.target.value)}
+              placeholder="搜索素材标题或来源…"
+              className="h-6 w-48 rounded border border-zinc-200 bg-white px-2 text-[11px] dark:border-zinc-700 dark:bg-zinc-950"
+            />
+          </div>
+          {filteredMaterials.length === 0 ? (
+            <p className="mt-2 text-[11px] text-zinc-400">
+              暂无匹配素材。可前往「方向与素材」导入项目原档或行业参考资料。
+            </p>
+          ) : (
+            <div className="mt-2 max-h-52 space-y-1.5 overflow-y-auto pr-1">
+              {filteredMaterials.map((mat) => {
+                const isBound = mat.linkedGroups.includes(bucket.group);
+                return (
+                  <div
+                    key={mat.id}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 ${
+                      isBound
+                        ? 'border-sky-300 bg-sky-50/60 dark:border-sky-800 dark:bg-sky-950/30'
+                        : 'border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950'
+                    }`}
+                  >
+                    <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={isBound}
+                        onChange={() => void props.onToggleGroupMaterial(mat, bucket.group)}
+                      />
+                      <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">{mat.title}</span>
+                      <span className="shrink-0 text-[10px] text-zinc-400">{mat.sourceGroup}</span>
+                    </label>
+                    <select
+                      aria-label={`切换 ${mat.title} 角色定位`}
+                      value={mat.positioning}
+                      onChange={(e) =>
+                        void props.onUpdateMaterialPositioning(mat, e.target.value as MaterialPositioning)
+                      }
+                      className="h-6 rounded border border-zinc-200 bg-white px-1.5 text-[10px] text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                    >
+                      <option value="verified_work">{MATERIAL_ROLE_BADGE.verified_work.label}</option>
+                      <option value="domain_study">{MATERIAL_ROLE_BADGE.domain_study.label}</option>
+                      <option value="portfolio_case">{MATERIAL_ROLE_BADGE.portfolio_case.label}</option>
+                      <option value="unassigned">{MATERIAL_ROLE_BADGE.unassigned.label}</option>
+                    </select>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {!collapsed && groupOptimizing && bucket.bullets.length > 0 && (
         <ExperienceGroupOptimizer
           section={section}
           group={bucket.group}
           bullets={bucket.bullets.map((b) => ({ id: b.id, text: b.text }))}
+          defaultMaterialIds={boundGroupMaterials.map((m) => m.id)}
+          isMasterContext
+          onSaveProvisionalBatch={(updates) => props.onSaveProvisionalBatch(section, bucket.group, updates)}
           onApplyBatch={async (updates) => {
             await props.onApplyBatch(updates);
             setGroupOptimizing(false);
@@ -1316,25 +1796,39 @@ function ExperienceCard(
 
       {!collapsed && (
         <div className="divide-y divide-zinc-100 dark:divide-zinc-900">
-          {bucket.bullets.map((bullet, idx) => (
-            <div key={bullet.id} className="px-4 py-2.5 pl-6">
-              <FactRow
-                fact={bullet}
-                bulletNumber={idx + 1}
-                previousBullet={idx > 0 ? bucket.bullets[idx - 1] : undefined}
-                siblingBullets={bucket.bullets.filter((other) => other.id !== bullet.id).map((other) => other.text)}
-                onMergePrevious={props.onMergePrevious}
-                expanded={props.expanded}
-                edit={props.edit}
-                highlightedFactId={props.highlightedFactId}
-                onExpand={props.onExpand}
-                onEdit={props.onEdit}
-                onSave={props.onSave}
-                onToggleConfirm={props.onToggleConfirm}
-                onHide={props.onHide}
-              />
-            </div>
-          ))}
+          {bucket.bullets.map((bullet, idx) => {
+            const isSel = Boolean(props.selectedFactIds?.has(bullet.id));
+            const dragProps = props.getDragRowProps ? props.getDragRowProps(bullet.id) : {};
+            return (
+              <div
+                key={bullet.id}
+                {...dragProps}
+                className={`px-4 py-2.5 pl-6 transition-colors ${isSel ? 'bg-sky-50/80 dark:bg-sky-950/35' : ''}`}
+              >
+                <FactRow
+                  fact={bullet}
+                  bulletNumber={idx + 1}
+                  previousBullet={idx > 0 ? bucket.bullets[idx - 1] : undefined}
+                  siblingBullets={bucket.bullets.filter((other) => other.id !== bullet.id).map((other) => other.text)}
+                  onMergePrevious={props.onMergePrevious}
+                  expanded={props.expanded}
+                  edit={props.edit}
+                  highlightedFactId={props.highlightedFactId}
+                  materials={props.materials}
+                  onToggleFactMaterial={props.onToggleFactMaterial}
+                  onSaveProvisional={props.onSaveProvisional}
+                  selectedFactIds={props.selectedFactIds}
+                  onToggleSelectFact={props.onToggleSelectFact}
+                  getDragRowProps={props.getDragRowProps}
+                  onExpand={props.onExpand}
+                  onEdit={props.onEdit}
+                  onSave={props.onSave}
+                  onToggleConfirm={props.onToggleConfirm}
+                  onHide={props.onHide}
+                />
+              </div>
+            );
+          })}
           {bucket.bullets.length === 0 && !addingBullet && (
             <p className="px-6 py-2.5 text-xs text-zinc-400">这段经历下暂无要点，可点右上角「+ 添要点」补充。</p>
           )}
@@ -1369,6 +1863,11 @@ function FactRow({
   bulletNumber,
   previousBullet,
   siblingBullets = [],
+  materials = [],
+  onToggleFactMaterial,
+  onSaveProvisional,
+  selectedFactIds,
+  onToggleSelectFact,
   expanded,
   edit,
   highlightedFactId,
@@ -1387,6 +1886,21 @@ function FactRow({
 } & RowCommonProps) {
   const [saving, setSaving] = useState(false);
   const [optimizing, setOptimizing] = useState(false);
+  const [linkingFactMat, setLinkingFactMat] = useState(false);
+  const boundFactMaterials = useMemo(
+    () =>
+      materials.filter(
+        (m) =>
+          m.linkedFactIds.includes(fact.id) ||
+          m.linkedFactId === fact.id ||
+          m.linkedGroups.includes(fact.group),
+      ),
+    [materials, fact.id, fact.group],
+  );
+  const explicitFactOnlyCount = useMemo(
+    () => materials.filter((m) => m.linkedFactIds.includes(fact.id) || m.linkedFactId === fact.id).length,
+    [materials, fact.id],
+  );
   const open = expanded === fact.id;
   const editing = edit?.id === fact.id;
   const isHighlighted = Boolean(highlightedFactId && highlightedFactId === fact.id);
@@ -1439,9 +1953,17 @@ function FactRow({
           {optimizing && (
             <ExperienceOptimizer
               text={edit!.text}
+              factId={fact.id}
               section={fact.section}
               group={fact.group}
               siblingBullets={siblingBullets}
+              defaultMaterialIds={boundFactMaterials.map((m) => m.id)}
+              isMasterContext
+              onSaveProvisional={
+                onSaveProvisional
+                  ? (optimized, meta) => onSaveProvisional(fact.section, fact.group, optimized, meta?.defenseTip)
+                  : undefined
+              }
               onApply={(optimized) => {
                 onEdit({ id: fact.id, text: optimized });
                 setOptimizing(false);
@@ -1453,6 +1975,21 @@ function FactRow({
       ) : (
         <div>
           <div className="flex items-start gap-2.5">
+            {fact.kind === 'bullet' && onToggleSelectFact && (
+              <input
+                type="checkbox"
+                data-drag-select="true"
+                title="勾选、Shift 连选或按住鼠标上下滑选批量操作"
+                aria-label={`选择要点：${fact.text.slice(0, 16)}`}
+                className="mt-1.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-indigo-600"
+                checked={Boolean(selectedFactIds?.has(fact.id))}
+                onChange={() => {}}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSelectFact(fact.id, e.shiftKey);
+                }}
+              />
+            )}
             {bulletNumber !== undefined && (
               <span className="mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-[11px] font-semibold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
                 {bulletNumber}
@@ -1473,6 +2010,18 @@ function FactRow({
             </div>
             <div className="flex shrink-0 items-center gap-1">
               <StatusBadge fact={fact} />
+              {fact.kind === 'bullet' && materials.length > 0 && onToggleFactMaterial && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="h-6 px-1.5 text-[10px] text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300"
+                  title="为本条要点追加专属素材"
+                  onClick={() => setLinkingFactMat((v) => !v)}
+                >
+                  <Paperclip className="mr-0.5 h-3 w-3" />
+                  {explicitFactOnlyCount > 0 ? `专属(${explicitFactOnlyCount})` : '挂素材'}
+                </Button>
+              )}
               {fact.kind === 'bullet' && (
                 <Button
                   variant="ghost"
@@ -1512,12 +2061,56 @@ function FactRow({
               </DropdownMenu>
             </div>
           </div>
+          {linkingFactMat && onToggleFactMaterial && (
+            <div className="mt-2 rounded-lg border border-zinc-200 bg-zinc-50/70 p-2 text-[11px] dark:border-zinc-800 dark:bg-zinc-900/50">
+              <div className="mb-1 flex items-center justify-between text-zinc-600 dark:text-zinc-300">
+                <span>勾选本条要点的专属关联素材（整段已关联的素材自动生效）：</span>
+                <button type="button" onClick={() => setLinkingFactMat(false)} className="text-zinc-400 hover:text-zinc-700">
+                  收起
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {materials.slice(0, 30).map((m) => {
+                  const isFactBound = m.linkedFactIds.includes(fact.id) || m.linkedFactId === fact.id;
+                  const isGroupBound = m.linkedGroups.includes(fact.group);
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => void onToggleFactMaterial(m, fact.id)}
+                      className={`rounded-full border px-2 py-0.5 text-[10px] transition ${
+                        isFactBound
+                          ? 'border-sky-600 bg-sky-600 text-white'
+                          : isGroupBound
+                            ? 'border-sky-300 bg-sky-50 text-sky-800 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200'
+                            : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300'
+                      }`}
+                    >
+                      {MATERIAL_ROLE_BADGE[m.positioning].shortLabel} {m.title}
+                      {isGroupBound && !isFactBound ? ' (整段已绑)' : ''}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           {optimizing && (
             <ExperienceOptimizer
               text={fact.text}
+              factId={fact.id}
               section={fact.section}
               group={fact.group}
               siblingBullets={siblingBullets}
+              defaultMaterialIds={boundFactMaterials.map((m) => m.id)}
+              isMasterContext
+              onSaveProvisional={
+                onSaveProvisional
+                  ? async (optimized, meta) => {
+                      await onSaveProvisional(fact.section, fact.group, optimized, meta?.defenseTip);
+                      setOptimizing(false);
+                    }
+                  : undefined
+              }
               onApply={async (optimized) => {
                 await onSave(fact.id, optimized);
                 setOptimizing(false);

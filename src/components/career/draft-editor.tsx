@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Download,
@@ -10,6 +11,7 @@ import {
   GripVertical,
   MessageSquareText,
   Pencil,
+  Plus,
   RotateCcw,
   Search,
   Sparkles,
@@ -19,20 +21,16 @@ import { toast } from 'sonner';
 import { Link, useRouter } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
 import { InterviewerPicker } from '@/components/interview/interviewer-picker';
 import { ResumePreview } from '@/components/preview/resume-preview';
 import { getPresetInterviewer } from '@/lib/interview/interviewers';
 import type { InterviewerConfig } from '@/types/interview';
 import type { Resume } from '@/types/resume';
+import { ConfirmActionDialog } from './confirm-action-dialog';
+import { RewriteDepthSelector } from './experience-optimizer';
 import { Notice } from './notice';
 import { Sources } from './sources';
 import { FileCheckPanel } from './file-check-panel';
@@ -40,13 +38,17 @@ import { ProposalCard } from './proposal-card';
 import { ProvisionalModal, type UnconfirmedItem } from './provisional-modal';
 import { ContextPickerDrawer } from './context-picker-drawer';
 import { MaterialDetailDrawer } from './material-detail-drawer';
+import { MaterialExperienceModal } from './material-experience-modal';
 import { QuickApplyModal } from './quick-apply-modal';
 import { emitSummaryRefresh, useDirtyForm } from './use-dirty-guard';
+import { useDragMultiSelect } from './use-drag-select';
 import { ALL_TEMPLATES, TEMPLATE_GROUPS, templateLabel } from '@/lib/career/templates';
 import { detectCrossSectionDuplicates } from '@/lib/career/duplicate-check';
 import { downloadDraftResume, downloadFinal, formatTime, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
+import { MATERIAL_ROLE_BADGE, type MaterialPositioning, type MaterialsListResponse, type ReferenceMaterialView } from '@/lib/career/materials-types';
+import { REWRITE_DEPTH_PRESETS } from '@/lib/career/optimizer/pm-rubric';
 import type { InvestigatePrepareResult, InvestigateRunResult, PromptPackView } from '@/lib/career/optimizer/types';
-import type { Draft, Evidence, Fact, Overrides, Pick, ProposalStyle, Requirement, RewriteProposal } from '@/lib/career/types';
+import type { Draft, Evidence, Fact, Overrides, Pick, ProposalStyle, Requirement, RewriteDepth, RewriteProposal } from '@/lib/career/types';
 
 export interface DraftView extends Draft {
   editedInEditor: boolean;
@@ -64,6 +66,7 @@ export interface FinalView {
   title: string;
   pageCount: number;
   pdfFileName?: string;
+  stretchCount?: number;
   createdAt: string;
 }
 
@@ -122,12 +125,24 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   const [expandedReq, setExpandedReq] = useState<string | null>(null);
   const [showAllProposals, setShowAllProposals] = useState(false);
   const [deepReviewSingle, setDeepReviewSingle] = useState(false);
+  const [rewriteMenuFactId, setRewriteMenuFactId] = useState<string | null>(null);
+  const [singleRewriteStyle, setSingleRewriteStyle] = useState<Exclude<ProposalStyle, 'batch' | 'skill_fusion' | 'investigate'>>('jd');
+  const [singleRewriteDepth, setSingleRewriteDepth] = useState<RewriteDepth>('faithful');
+  const [batchRewriteDepth, setBatchRewriteDepth] = useState<RewriteDepth>('faithful');
+  const [investigateDepth, setInvestigateDepth] = useState<RewriteDepth>('faithful');
+  const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
+  const [batchTargetFactIds, setBatchTargetFactIds] = useState<string[] | null>(null);
+  const [expModalOpen, setExpModalOpen] = useState(false);
+  const [expModalMaterialIds, setExpModalMaterialIds] = useState<string[]>([]);
+  const [newDraftConfirmOpen, setNewDraftConfirmOpen] = useState(false);
+  const [newDraftUseAi, setNewDraftUseAi] = useState(false);
 
   // Prompt pack & context mounting state
   const [promptPacks, setPromptPacks] = useState<PromptPackView[]>([]);
   const [promptPackId, setPromptPackId] = useState<string>('');
   const [contextFactIds, setContextFactIds] = useState<string[]>([]);
   const [materialIds, setMaterialIds] = useState<string[]>([]);
+  const [linkedMaterials, setLinkedMaterials] = useState<ReferenceMaterialView[]>([]);
   const [includeGlobalSkeleton, setIncludeGlobalSkeleton] = useState(true);
   const appliedInitialCtxRef = useRef<string | null>(null);
 
@@ -147,6 +162,9 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   const [selectedExportSections, setSelectedExportSections] = useState<string[]>([]);
   const [provisionalModalOpen, setProvisionalModalOpen] = useState(false);
   const [provisionalItems, setProvisionalItems] = useState<UnconfirmedItem[]>([]);
+  const [unfilledPlaceholders, setUnfilledPlaceholders] = useState<
+    Array<{ factId?: string; group?: string; text: string; placeholders: string[] }>
+  >([]);
   const [dismissedDupNotice, setDismissedDupNotice] = useState(false);
   const [applyDefaultFinalId, setApplyDefaultFinalId] = useState<string | null>(null);
 
@@ -226,11 +244,15 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           `已自动挂载发现岗位推荐的提示词方案${initCtx.materialIds?.length ? `与 ${initCtx.materialIds.length} 份关联参考素材` : ''}（素材仅作思路参考，不直接写为实绩）。`,
         );
       }
-      const [loadedResume, allFinals] = await Promise.all([
+      const [loadedResume, allFinals, loadedMats] = await Promise.all([
         request<Resume>(`/api/resume/${loadedDraft.resumeId}`).catch(() => null),
         request<FinalView[]>('/api/career/finals'),
+        request<MaterialsListResponse>('/api/career/materials?limit=200').catch(() => null),
       ]);
       setResume(loadedResume);
+      if (loadedMats?.items) {
+        setLinkedMaterials(loadedMats.items);
+      }
       if (loadedResume) {
         setSelectedExportSections((prev) =>
           prev.length === 0
@@ -363,7 +385,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     }
   };
 
-  const createNewDraftVersion = async () => {
+  const createNewDraftVersion = async (allowAi = false) => {
     if (!draft) return;
     if (onRegenerate) {
       onRegenerate();
@@ -372,7 +394,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     setCreatingVersion(true);
     setError('');
     try {
-      const useAi = hasModel();
+      const useAi = allowAi && hasModel();
       const created = await post<{ draft: { id: string } }>(
         `/api/career/jobs/${draft.jobId}/drafts`,
         {
@@ -420,6 +442,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     if (!draft) return;
     setBusy(true);
     setError('');
+    setUnfilledPlaceholders([]);
     try {
       const res = await fetch(`/api/career/drafts/${draftId}/final`, {
         method: 'POST',
@@ -433,14 +456,22 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
       });
       const body = await res.json();
       if (!res.ok) {
+        if (body?.code === 'PLACEHOLDER_UNFILLED' && Array.isArray(body?.unfilledPlaceholders)) {
+          setUnfilledPlaceholders(body.unfilledPlaceholders);
+          setError(body?.error || '草稿正文中仍有待手工核填的数字占位符，请先替换后再定稿。');
+          await load();
+          return;
+        }
         if (body?.code === 'PROVISIONAL_CONFIRM_REQUIRED' && Array.isArray(body?.unconfirmedItems)) {
           setProvisionalItems(body.unconfirmedItems);
           setProvisionalModalOpen(true);
+          await load();
           return;
         }
         throw new Error(body?.error || '定稿失败');
       }
       setProvisionalModalOpen(false);
+      setUnfilledPlaceholders([]);
       const okMsg = `已定稿为第 ${body.version} 版，PDF 共 ${body.pageCount} 页。`;
       setNotice(okMsg);
       toast.success(okMsg);
@@ -453,7 +484,25 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     }
   };
 
-  const generateProposals = async (mode: 'batch' | 'single', factId?: string, style?: Exclude<ProposalStyle, 'batch' | 'skill_fusion' | 'investigate'>) => {
+  const linkedMaterialIdsForFact = (fact?: Fact) => {
+    if (!fact) return [];
+    return linkedMaterials
+      .filter(
+        (m) =>
+          m.linkedGroups.includes(fact.group) ||
+          m.linkedFactIds.includes(fact.id) ||
+          m.linkedFactId === fact.id,
+      )
+      .map((m) => m.id);
+  };
+
+  const generateProposals = async (
+    mode: 'batch' | 'single',
+    factId?: string,
+    style?: Exclude<ProposalStyle, 'batch' | 'skill_fusion' | 'investigate'>,
+    depthOverride?: RewriteDepth,
+    factIdsOverride?: string[] | null,
+  ) => {
     if (!draft) return;
     if (!hasModel()) {
       setError('请先点击右上角设置图标配置 AI 模型密钥，再生成改写提案。');
@@ -463,16 +512,26 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     setError('');
     setNotice('');
     try {
+      const targetFact = factId ? allLeftFacts.find((f) => f.id === factId) : undefined;
+      const mergedMaterialIds = Array.from(
+        new Set([...materialIds, ...(mode === 'single' ? linkedMaterialIdsForFact(targetFact) : [])]),
+      );
+      const rewriteDepth =
+        depthOverride ?? (mode === 'single' ? singleRewriteDepth : batchRewriteDepth);
       const res = await post<{ draft: DraftView; note: string }>(
         `/api/career/drafts/${draftId}/proposals`,
         {
           mode,
           factId,
+          ...(mode === 'batch' && factIdsOverride && factIdsOverride.length > 0
+            ? { factIds: factIdsOverride }
+            : {}),
           style,
+          rewriteDepth,
           ...(mode === 'single' && deepReviewSingle ? { deepReview: true } : {}),
           ...(promptPackId ? { promptPackId } : {}),
           contextFactIds,
-          materialIds,
+          materialIds: mergedMaterialIds,
           includeGlobalSkeleton,
         },
         modelHeaders(),
@@ -544,6 +603,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
       setInvestigatePrep(res.prep);
       setInvestigateFactIds(res.prep.personalCandidates.slice(0, 4).map((c) => c.factId));
       setInvestigateMatIds(res.prep.materialCandidates.map((m) => m.id));
+      setInvestigateDepth(res.prep.recommendedDepth ?? 'faithful');
     } catch (err) {
       setError(err instanceof Error ? err.message : '查证准备失败');
     } finally {
@@ -551,7 +611,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     }
   };
 
-  const runInvestigateReq = async () => {
+  const runInvestigateReq = async (depthOverride?: RewriteDepth) => {
     if (!investigateReqId) return;
     if (!hasModel()) {
       setError('请先点击右上角设置图标配置 AI 模型密钥，再发起按岗查证。');
@@ -569,6 +629,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           ...(promptPackId ? { promptPackId } : {}),
           manualFactIds: investigateFactIds,
           manualMaterialIds: investigateMatIds,
+          rewriteDepth: depthOverride ?? investigateDepth,
           deepReview: deepReviewSingle,
         },
         modelHeaders(),
@@ -604,6 +665,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           ...(promptPackId ? { promptPackId } : {}),
           manualFactIds: investigateFactIds,
           manualMaterialIds: investigateMatIds,
+          rewriteDepth: investigateDepth,
           deepReview: deepReviewSingle,
           targetFactId: c.targetFactId,
           clarificationGroup: c.group,
@@ -685,10 +747,31 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     return m;
   }, [draft?.picks]);
 
+  const allLeftFacts = useMemo(() => {
+    if (!draft) return [];
+    const seen = new Set(draft.facts.map((f) => f.id));
+    const addedFacts: Fact[] = (draft.overrides?.added ?? [])
+      .filter((item) => !seen.has(item.id))
+      .map((item) => ({
+        id: item.id,
+        section: item.section,
+        group: item.group,
+        kind: item.kind ?? 'bullet',
+        text: item.text,
+        block: item.group,
+        tags: [],
+        confirmed: true,
+        delivery: 'unknown',
+        numbers: [],
+        sources: [{ file: item.sourceLabel || '手工新增', location: '本稿编辑' }],
+      }));
+    return [...draft.facts, ...addedFacts];
+  }, [draft]);
+
   const factSections = useMemo(() => {
     if (!draft) return [];
     const q = search.trim().toLowerCase();
-    const bullets = draft.facts.filter((f) => {
+    const bullets = allLeftFacts.filter((f) => {
       if (f.kind !== 'bullet' || f.section === '求职意向') return false;
       if (q && !f.text.toLowerCase().includes(q) && !f.group.toLowerCase().includes(q)) return false;
       const picked = pickedMap.has(f.id);
@@ -706,12 +789,26 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
     return [...bySection.entries()].map(
       ([sectionName, grpMap]) => [sectionName, [...grpMap.entries()]] as const,
     );
-  }, [draft, search, leftFilter, pickedMap]);
+  }, [draft, allLeftFacts, search, leftFilter, pickedMap]);
+
+  const visibleLeftFactIds = useMemo(
+    () => factSections.flatMap(([, groups]) => groups.flatMap(([, list]) => list.map((f) => f.id))),
+    [factSections],
+  );
+  const dragSelect = useDragMultiSelect(visibleLeftFactIds);
+
+  const stretchByFactId = useMemo(() => {
+    const m = new Map<string, NonNullable<Overrides['stretchLedger']>[number]>();
+    for (const item of draft?.overrides?.stretchLedger ?? []) {
+      m.set(item.factId, item);
+    }
+    return m;
+  }, [draft?.overrides?.stretchLedger]);
 
   if (error && !draft) return <Notice tone="error">{error}</Notice>;
   if (!draft) return <p className="py-6 text-sm text-zinc-500">正在读取工作台…</p>;
 
-  const factOf = (id: string) => draft.facts.find((fact) => fact.id === id);
+  const factOf = (id: string) => allLeftFacts.find((fact) => fact.id === id);
   const proposals: RewriteProposal[] = draft.overrides?.proposals ?? [];
   const pendingProposals = proposals.filter((p) => p.status === 'pending');
   const shownProposals = showAllProposals ? proposals : pendingProposals;
@@ -729,6 +826,41 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
   return (
     <div className="space-y-4">
       {error && <Notice tone="error">{error}</Notice>}
+      {unfilledPlaceholders.length > 0 && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50/90 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+          <div className="font-semibold">定稿已拦截：草稿正文中仍有 {unfilledPlaceholders.length} 处待核填占位符</div>
+          <p className="mt-0.5 text-[11px] opacity-85">
+            请将下方的 `[建议核填量级: ...]` 替换为自己掌握的真实或合理范围数字后再点定稿：
+          </p>
+          <div className="mt-2 space-y-1.5">
+            {unfilledPlaceholders.map((item, idx) => (
+              <div key={idx} className="flex flex-wrap items-center justify-between gap-2 rounded bg-white/80 px-2.5 py-1.5 dark:bg-zinc-900">
+                <div className="min-w-0 flex-1">
+                  {item.group && <span className="mr-1.5 font-medium text-amber-800 dark:text-amber-300">[{item.group}]</span>}
+                  <span className="font-medium text-rose-700 dark:text-rose-300">{item.placeholders.join('、')}</span>
+                  <p className="truncate text-[11px] text-zinc-600 dark:text-zinc-400">{item.text}</p>
+                </div>
+                {item.factId && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      const pick = draft.picks.find((p) => p.factId === item.factId);
+                      const fact = draft.facts.find((f) => f.id === item.factId);
+                      setEditText(pick?.text ?? fact?.text ?? item.text);
+                      setEditing(item.factId!);
+                      setUnfilledPlaceholders([]);
+                    }}
+                  >
+                    去修改填数
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {notice && <Notice tone="ok">{notice}</Notice>}
 
       {/* Top sub-header */}
@@ -773,11 +905,30 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
             variant="outline"
             size="sm"
             disabled={busy || creatingVersion}
-            onClick={() => void createNewDraftVersion()}
+            onClick={() => {
+              if (onRegenerate) {
+                onRegenerate();
+                return;
+              }
+              setNewDraftUseAi(false);
+              setNewDraftConfirmOpen(true);
+            }}
           >
             {creatingVersion ? '生成中…' : onRegenerate ? '重新生成' : '新建草稿版本'}
           </Button>
-          <Button variant="outline" size="sm" onClick={() => void generateProposals('batch')} disabled={busy}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              if (!hasModel()) {
+                setError('请先点击右上角设置图标配置 AI 模型密钥，再生成改写提案。');
+                return;
+              }
+              setBatchTargetFactIds(null);
+              setBatchConfirmOpen(true);
+            }}
+            disabled={busy}
+          >
             <Sparkles className="mr-1.5 h-3.5 w-3.5" />
             批量生成改写提案
           </Button>
@@ -895,11 +1046,27 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           className="flex min-w-0 flex-col rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950 lg:max-h-[78vh]"
         >
           <div className="border-b border-zinc-200 p-3 dark:border-zinc-800">
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
               <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">母简历素材库</h3>
-              <span className="text-xs text-zinc-500">
-                已选 {draft.picks.filter((p) => factOf(p.factId)?.kind === 'bullet').length} 句
-              </span>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  className="h-6 px-2 text-[11px] border-indigo-200 bg-indigo-50/70 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-200"
+                  disabled={busy}
+                  onClick={() => {
+                    setExpModalMaterialIds(materialIds);
+                    setExpModalOpen(true);
+                  }}
+                >
+                  <Plus className="mr-0.5 h-3 w-3" />
+                  素材生成经历
+                </Button>
+                <span className="text-xs text-zinc-500">
+                  已选 {draft.picks.filter((p) => factOf(p.factId)?.kind === 'bullet').length} 句
+                </span>
+              </div>
             </div>
             <div className="relative">
               <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-400" />
@@ -910,31 +1077,130 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                 className="h-8 pl-8 text-xs"
               />
             </div>
-            <div className="mt-2 flex gap-1">
-              {(
-                [
-                  ['all', '全部'],
-                  ['picked', '已选'],
-                  ['unpicked', '未选'],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setLeftFilter(key)}
-                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                    leftFilter === key
-                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                      : 'bg-zinc-100 text-zinc-600 hover:text-zinc-900 dark:bg-zinc-800 dark:text-zinc-400'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex gap-1">
+                {(
+                  [
+                    ['all', '全部'],
+                    ['picked', '已选'],
+                    ['unpicked', '未选'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setLeftFilter(key)}
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                      leftFilter === key
+                        ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
+                        : 'bg-zinc-100 text-zinc-600 hover:text-zinc-900 dark:bg-zinc-800 dark:text-zinc-400'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <span className="text-[10px] text-zinc-400">支持勾选、Shift 连选或鼠标按住拖选</span>
             </div>
+
+            {dragSelect.selectedIds.length > 0 && (
+              <div className="mt-2 space-y-1.5 rounded-lg border border-sky-300 bg-sky-50/90 p-2 text-[11px] dark:border-sky-800 dark:bg-sky-950/60">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="font-semibold text-sky-900 dark:text-sky-100">
+                    批量操作：已选 {dragSelect.selectedIds.length} 条
+                  </span>
+                  <div className="flex items-center gap-1.5 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={dragSelect.selectAll}
+                      className="text-sky-700 hover:underline dark:text-sky-300"
+                    >
+                      全选({visibleLeftFactIds.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={dragSelect.invertSelection}
+                      className="text-sky-700 hover:underline dark:text-sky-300"
+                    >
+                      反选
+                    </button>
+                    <button
+                      type="button"
+                      onClick={dragSelect.clear}
+                      className="text-zinc-500 hover:underline"
+                    >
+                      清空(Esc)
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="h-6 bg-white px-2 text-[11px] dark:bg-zinc-950"
+                    disabled={busy}
+                    onClick={() => {
+                      const ids = dragSelect.selectedIds;
+                      void revise({ pinned: ids, unremoved: ids }, `已批量入稿 ${ids.length} 条`);
+                    }}
+                  >
+                    批量入稿
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="h-6 bg-white px-2 text-[11px] dark:bg-zinc-950"
+                    disabled={busy}
+                    onClick={() => {
+                      const ids = dragSelect.selectedIds;
+                      void revise({ removed: ids }, `已批量移出 ${ids.length} 条`);
+                    }}
+                  >
+                    批量移出
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={busy}
+                    onClick={() => {
+                      if (!hasModel()) {
+                        setError('请先点击右上角设置图标配置 AI 模型密钥，再生成改写提案。');
+                        return;
+                      }
+                      setBatchTargetFactIds(dragSelect.selectedIds);
+                      setBatchConfirmOpen(true);
+                    }}
+                  >
+                    <Sparkles className="mr-1 h-3 w-3" />
+                    批量 AI 改写
+                  </Button>
+                  {dragSelect.selectedIds.some((id) => {
+                    const p = pickedMap.get(id);
+                    return Boolean(p && p.text !== p.original);
+                  }) && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11px]"
+                      disabled={busy}
+                      onClick={() => {
+                        const ids = dragSelect.selectedIds;
+                        void revise({ restore: ids }, `已批量还原 ${ids.length} 条原文`);
+                      }}
+                    >
+                      批量还原
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
-          <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
+          <div className={`flex-1 space-y-2 overflow-y-auto p-2.5 ${dragSelect.isDragging ? 'select-none' : ''}`}>
             {factSections.map(([sectionName, sectionGroups]) => {
               const allSectionFacts = sectionGroups.flatMap(([, list]) => list);
               const selectedCount = allSectionFacts.filter((f) => pickedMap.has(f.id)).length;
@@ -957,41 +1223,104 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                   </button>
                   {!collapsed && (
                     <div className="space-y-2 border-t border-zinc-100 p-2 dark:border-zinc-800">
-                      {sectionGroups.map(([groupName, sectionFacts]) => (
+                      {sectionGroups.map(([groupName, sectionFacts]) => {
+                        const grpIds = sectionFacts.map((f) => f.id);
+                        const grpAllSelected = grpIds.length > 0 && grpIds.every((id) => dragSelect.selectedSet.has(id));
+                        return (
                         <div key={groupName} className="rounded-md border border-zinc-100 bg-zinc-50/40 dark:border-zinc-800/80 dark:bg-zinc-900/30">
-                          <div className="border-b border-zinc-100 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:border-zinc-800 dark:text-zinc-300">
-                            {groupName}
+                          <div className="flex items-center justify-between gap-1 border-b border-zinc-100 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:border-zinc-800 dark:text-zinc-300">
+                            <span className="truncate">{groupName}</span>
+                            <button
+                              type="button"
+                              onClick={() => dragSelect.toggleGroup(grpIds)}
+                              className="shrink-0 rounded px-1 py-0.2 text-[10px] font-normal text-sky-700 hover:bg-sky-100 dark:text-sky-300 dark:hover:bg-sky-950"
+                            >
+                              {grpAllSelected ? '取消本组' : '选本组'}
+                            </button>
                           </div>
                           <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
                             {sectionFacts.map((fact) => {
                               const pick = pickedMap.get(fact.id);
+                              const stretchEntry = stretchByFactId.get(fact.id);
+                              const autoLinkedIds = linkedMaterialIdsForFact(fact);
                               const checked = Boolean(pick);
+                              const batchSelected = dragSelect.selectedSet.has(fact.id);
+                              const isMaterialGenerated = fact.sources.some((s) => s.file === '公司素材新生成经历');
                               const displayText = pick?.text ?? fact.text;
                               const isEdited = Boolean(pick && pick.text !== pick.original);
                               const isSavingToggle = Boolean(pendingFactIds[fact.id]);
                               return (
-                                <div key={fact.id} className="space-y-1 p-2 text-xs hover:bg-zinc-50/70 dark:hover:bg-zinc-900/50">
-                                  <div className="flex items-start gap-2">
+                                <div
+                                  key={fact.id}
+                                  {...dragSelect.getRowProps(fact.id)}
+                                  className={`space-y-1 p-2 text-xs transition-colors ${
+                                    batchSelected
+                                      ? 'bg-sky-50/85 ring-1 ring-inset ring-sky-200 dark:bg-sky-950/35 dark:ring-sky-900'
+                                      : 'hover:bg-zinc-50/70 dark:hover:bg-zinc-900/50'
+                                  }`}
+                                >
+                                  <div className="flex items-start gap-1.5">
                                     <input
                                       type="checkbox"
-                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-600"
-                                      checked={checked}
-                                      disabled={busy}
-                                      onChange={() => toggleFactOptimistic(fact, checked)}
+                                      data-drag-select="true"
+                                      title="勾选或按住鼠标拖选批量操作"
+                                      aria-label={`多选：${fact.text.slice(0, 16)}`}
+                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-indigo-600"
+                                      checked={batchSelected}
+                                      onChange={() => {}}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        dragSelect.toggleOne(fact.id, e.shiftKey);
+                                      }}
                                     />
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => toggleFactOptimistic(fact, checked)}
+                                      title={checked ? '点击移出本稿' : '点击选入本稿'}
+                                      className={`mt-0.5 shrink-0 rounded px-1 py-0.2 text-[10px] font-medium transition ${
+                                        checked
+                                          ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200 dark:bg-emerald-950 dark:text-emerald-200'
+                                          : 'bg-zinc-100 text-zinc-500 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-400'
+                                      }`}
+                                    >
+                                      {checked ? '已入稿' : '未入稿'}
+                                    </button>
                                     <div className="min-w-0 flex-1">
                                       <div className="flex flex-wrap items-center gap-1 text-[11px] text-zinc-400">
                                         {isSavingToggle && (
                                           <span className="text-[10px] text-sky-600">同步中…</span>
                                         )}
-                                        {(!fact.confirmed || fact.provisional) && (
-                                          <span className="rounded bg-red-100 px-1 text-[10px] text-red-700 dark:bg-red-950 dark:text-red-300">
-                                            待核准
+                                        {isMaterialGenerated && (
+                                          <span className="rounded bg-indigo-100 px-1 text-[10px] text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
+                                            素材新造
                                           </span>
                                         )}
+                                    {!fact.confirmed || fact.provisional ? (
+                                      <span className="rounded bg-red-100 px-1 text-[10px] text-red-700 dark:bg-red-950 dark:text-red-300">
+                                        待核准
+                                      </span>
+                                    ) : null}
                                         {isEdited && (
                                           <span className="rounded bg-sky-100 px-1 text-[10px] text-sky-700 dark:bg-sky-950 dark:text-sky-300">
                                             已改写
+                                          </span>
+                                        )}
+                                        {stretchEntry && (
+                                          <span
+                                            title={stretchEntry.defenseTip || stretchEntry.elaboratedPoints.join('；')}
+                                            className={`rounded px-1 text-[10px] font-medium ${
+                                              stretchEntry.depth === 'elevate'
+                                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                                : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300'
+                                            }`}
+                                          >
+                                            {stretchEntry.depth === 'elevate' ? '3档升维' : '2档扩写'}
+                                          </span>
+                                        )}
+                                        {autoLinkedIds.length > 0 && (
+                                          <span className="rounded bg-zinc-100 px-1 text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                                            挂{autoLinkedIds.length}素材
                                           </span>
                                         )}
                                       </div>
@@ -1043,43 +1372,89 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                                     还原
                                   </Button>
                                 )}
-                                <DropdownMenu>
-                                  <DropdownMenuTrigger asChild>
+                                <Popover
+                                  open={rewriteMenuFactId === fact.id}
+                                  onOpenChange={(open) => setRewriteMenuFactId(open ? fact.id : null)}
+                                >
+                                  <PopoverTrigger asChild>
                                     <Button size="xs" variant="ghost" className="h-6 px-1.5 text-[11px] text-sky-700 dark:text-sky-300" disabled={busy}>
                                       <Wand2 className="mr-1 h-3 w-3" />
                                       AI改写
                                     </Button>
-                                  </DropdownMenuTrigger>
-                                  <DropdownMenuContent align="start" className="w-56">
-                                    <DropdownMenuLabel className="text-[11px]">生成改写提案卡（先审后用）</DropdownMenuLabel>
-                                    <div
-                                      className="flex cursor-pointer items-center gap-1.5 border-b border-zinc-100 px-2 py-1.5 text-[11px] text-amber-800 dark:border-zinc-800 dark:text-amber-300"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setDeepReviewSingle((v) => !v);
-                                      }}
+                                  </PopoverTrigger>
+                                  <PopoverContent align="start" className="w-72 p-2.5">
+                                    <div className="mb-1.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-200">
+                                      生成改写提案卡（选好力度与风格后再点生成）
+                                    </div>
+                                    <div className="mb-2 rounded border border-zinc-200 bg-zinc-50/70 p-1.5 dark:border-zinc-800 dark:bg-zinc-900/60">
+                                      <RewriteDepthSelector
+                                        compact
+                                        value={singleRewriteDepth}
+                                        onChange={setSingleRewriteDepth}
+                                        disabled={busy}
+                                      />
+                                      <p className="mt-1 text-[10px] text-zinc-500">
+                                        {REWRITE_DEPTH_PRESETS[singleRewriteDepth].hint}
+                                        {autoLinkedIds.length > 0 ? ` · 已自动预挂载 ${autoLinkedIds.length} 份关联素材` : ''}
+                                      </p>
+                                    </div>
+                                    <label
+                                      className="mb-1.5 flex cursor-pointer items-center gap-1.5 rounded border border-amber-200/80 bg-amber-50/70 px-2 py-1 text-[11px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200"
+                                      title="开启后会先起草，再由招聘官模型挑刺并二轮精修（多 1 次调用）"
                                     >
                                       <input
                                         type="checkbox"
                                         checked={deepReviewSingle}
                                         onChange={(e) => setDeepReviewSingle(e.target.checked)}
                                       />
-                                      <span>开启招聘官双轮审稿</span>
+                                      <span>开启招聘官双轮审稿（2 步精修）</span>
+                                    </label>
+                                    <div className="space-y-1">
+                                      {REWRITE_STYLES.map((item) => {
+                                        const selected = singleRewriteStyle === item.style;
+                                        return (
+                                          <button
+                                            key={item.style}
+                                            type="button"
+                                            onClick={() => setSingleRewriteStyle(item.style)}
+                                            className={`flex w-full items-start justify-between gap-2 rounded-md border px-2 py-1.5 text-left transition ${
+                                              selected
+                                                ? 'border-sky-500 bg-sky-50 text-sky-950 dark:border-sky-700 dark:bg-sky-950/40 dark:text-sky-100'
+                                                : 'border-transparent hover:bg-zinc-100 dark:hover:bg-zinc-800/70'
+                                            }`}
+                                          >
+                                            <div>
+                                              <div className="text-xs font-medium">{item.label}</div>
+                                              <div className="text-[10px] text-zinc-500 dark:text-zinc-400">{item.hint}</div>
+                                            </div>
+                                            {selected && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />}
+                                          </button>
+                                        );
+                                      })}
                                     </div>
-                                    {REWRITE_STYLES.map((item) => (
-                                      <DropdownMenuItem
-                                        key={item.style}
-                                        className="cursor-pointer"
-                                        onClick={() => void generateProposals('single', fact.id, item.style)}
+                                    <div className="mt-2 flex items-center justify-end gap-1.5 border-t border-zinc-100 pt-2 dark:border-zinc-800">
+                                      <Button
+                                        type="button"
+                                        size="xs"
+                                        variant="ghost"
+                                        onClick={() => setRewriteMenuFactId(null)}
                                       >
-                                        <div>
-                                          <div className="text-xs font-medium">{item.label}</div>
-                                          <div className="text-[10px] text-zinc-500">{item.hint}</div>
-                                        </div>
-                                      </DropdownMenuItem>
-                                    ))}
-                                  </DropdownMenuContent>
-                                </DropdownMenu>
+                                        取消
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        size="xs"
+                                        disabled={busy}
+                                        onClick={() => {
+                                          setRewriteMenuFactId(null);
+                                          void generateProposals('single', fact.id, singleRewriteStyle);
+                                        }}
+                                      >
+                                        确认生成提案
+                                      </Button>
+                                    </div>
+                                  </PopoverContent>
+                                </Popover>
                                 <Button
                                   size="xs"
                                   variant="ghost"
@@ -1109,7 +1484,8 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                       })}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1202,14 +1578,43 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                     <p className="mt-1.5 font-medium text-zinc-900 dark:text-zinc-100">{req.text}</p>
                     {investigateReqId === req.id && investigatePrep && (
                       <div className="mt-2 space-y-2 rounded-lg border border-sky-200 bg-sky-50/40 p-2.5 text-[11px] dark:border-sky-900 dark:bg-sky-950/20">
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <span className="font-semibold text-sky-900 dark:text-sky-200">
-                            本次用料（双库分开召回{investigatePrep.expandedTerms.length > 0 ? ` · 反查术语：${investigatePrep.expandedTerms.slice(0, 4).join('、')}` : ''}）
-                          </span>
-                          <Button size="xs" disabled={investigating} onClick={() => void runInvestigateReq()}>
-                            <Sparkles className="mr-1 h-3 w-3" />
-                            {investigating ? '查证中…' : '开始查证并出提案'}
-                          </Button>
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="font-semibold text-sky-900 dark:text-sky-200">
+                              本次用料（双库分开召回{investigatePrep.expandedTerms.length > 0 ? ` · 反查术语：${investigatePrep.expandedTerms.slice(0, 4).join('、')}` : ''}）
+                            </span>
+                            <Button size="xs" disabled={investigating} onClick={() => void runInvestigateReq()}>
+                              <Sparkles className="mr-1 h-3 w-3" />
+                              {investigating ? '查证中…' : '开始查证并出提案'}
+                            </Button>
+                          </div>
+                          {investigatePrep.depthRecommendationReason && (
+                            <div className="rounded border border-sky-200/80 bg-white/90 px-2 py-1.5 dark:border-sky-800 dark:bg-zinc-950">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[10px] text-sky-800 dark:text-sky-200">
+                                  智能开档建议：{investigatePrep.depthRecommendationReason}
+                                </span>
+                                {investigateDepth !== investigatePrep.recommendedDepth && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setInvestigateDepth(investigatePrep.recommendedDepth ?? 'faithful')}
+                                    className="rounded border border-sky-300 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 hover:bg-sky-100"
+                                  >
+                                    切回推荐档位
+                                  </button>
+                                )}
+                              </div>
+                              <div className="mt-1">
+                                <RewriteDepthSelector
+                                  compact
+                                  value={investigateDepth}
+                                  recommendedDepth={investigatePrep.recommendedDepth}
+                                  onChange={setInvestigateDepth}
+                                  disabled={investigating}
+                                />
+                              </div>
+                            </div>
+                          )}
                         </div>
 
                         <div className="grid grid-cols-1 gap-2">
@@ -1274,12 +1679,12 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                                         className="mt-0.5"
                                       />
                                       <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
-                                        <div className="min-w-0 truncate">
-                                          <span className="rounded bg-zinc-100 px-1 text-[9px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                                            {m.positioning}
-                                          </span>
-                                          <span className="ml-1 font-medium text-zinc-800 dark:text-zinc-200">{m.title}</span>
-                                        </div>
+                                          <div className="min-w-0 truncate">
+                                            <span className="rounded bg-zinc-100 px-1 text-[9px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                                              {(MATERIAL_ROLE_BADGE[m.positioning as MaterialPositioning] ?? MATERIAL_ROLE_BADGE.unassigned).shortLabel}
+                                            </span>
+                                            <span className="ml-1 font-medium text-zinc-800 dark:text-zinc-200">{m.title}</span>
+                                          </div>
                                         <button
                                           type="button"
                                           onClick={(e) => {
@@ -1354,6 +1759,21 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                           <div className="space-y-1.5 rounded-md border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-950">
                             <p className="font-medium text-amber-800 dark:text-amber-300">{investigateResult.note}</p>
                             <div className="flex flex-wrap gap-2">
+                              <Button
+                                size="xs"
+                                onClick={() => {
+                                  const recIds =
+                                    investigateResult.recommendedMaterialIds &&
+                                    investigateResult.recommendedMaterialIds.length > 0
+                                      ? investigateResult.recommendedMaterialIds
+                                      : investigateMatIds;
+                                  setExpModalMaterialIds(recIds);
+                                  setExpModalOpen(true);
+                                }}
+                              >
+                                <Sparkles className="mr-1 h-3 w-3" />
+                                基于公司素材直接生成新经历
+                              </Button>
                               <Button size="xs" variant="outline" onClick={() => router.push('/career/growth')}>
                                 去技能成长补学
                               </Button>
@@ -1451,6 +1871,7 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                     busy={busy}
                     onDecide={decideProposal}
                     onPracticeSentence={(text, group, section) => void practiceSentence(text, group, section)}
+                    onInspectMaterial={(id) => setInspectMaterialId(id)}
                   />
                 ))
               )}
@@ -1652,7 +2073,10 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
                     >
                       记入投递台账
                     </Button>
-                    <InterviewStarter finalId={item.id} />
+                    <InterviewStarter
+                      finalId={item.id}
+                      stretchCount={item.stretchCount ?? draft.overrides?.stretchLedger?.length ?? 0}
+                    />
                   </div>
                 ))}
               </div>
@@ -1690,15 +2114,97 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           defaultFinalId={applyDefaultFinalId}
         />
       )}
+
+      <MaterialExperienceModal
+        open={expModalOpen}
+        onClose={() => setExpModalOpen(false)}
+        mode="draft"
+        draftId={draft.id}
+        draftRevision={latestRevisionRef.current || draft.revision}
+        masterRevision={draft.latestMasterRevision ?? draft.masterRevision}
+        jobLabel={`${draft.company} · ${draft.jobTitle}`}
+        defaultMaterialIds={expModalMaterialIds}
+        onCompleted={async (msg) => {
+          await load();
+          emitSummaryRefresh();
+          setNotice(msg);
+          toast.success(msg);
+        }}
+      />
+
+      <ConfirmActionDialog
+        open={batchConfirmOpen}
+        onOpenChange={(next) => {
+          setBatchConfirmOpen(next);
+          if (!next) setBatchTargetFactIds(null);
+        }}
+        title="确认批量生成 AI 改写提案"
+        description={`将对${
+          batchTargetFactIds && batchTargetFactIds.length > 0
+            ? `你多选指定的 ${batchTargetFactIds.length} 条`
+            : `当前草稿已选的 ${draft.picks.filter((p) => factOf(p.factId)?.kind === 'bullet').length} 条`
+        }经历要点批量调用 AI 模型生成改写提案${
+          promptPackId
+            ? `（方案：${promptPacks.find((p) => p.id === promptPackId)?.name ?? '自定义'}）`
+            : ''
+        }${
+          contextFactIds.length + materialIds.length > 0
+            ? `，并携带已挂载的 ${contextFactIds.length + materialIds.length} 项上下文用料`
+            : ''
+        }。所有建议均会先以提案卡展示，确认后再入稿。`}
+        confirmText="确认批量生成"
+        busy={busy}
+        onConfirm={() => {
+          const targets = batchTargetFactIds;
+          setBatchConfirmOpen(false);
+          setBatchTargetFactIds(null);
+          void generateProposals('batch', undefined, undefined, undefined, targets);
+        }}
+      >
+        <div className="mt-2 rounded-md border border-zinc-200 bg-zinc-50/70 p-2 dark:border-zinc-800 dark:bg-zinc-900/60">
+          <RewriteDepthSelector
+            value={batchRewriteDepth}
+            onChange={setBatchRewriteDepth}
+            disabled={busy}
+          />
+        </div>
+      </ConfirmActionDialog>
+
+      <ConfirmActionDialog
+        open={newDraftConfirmOpen}
+        onOpenChange={setNewDraftConfirmOpen}
+        title="新建草稿版本"
+        description="将基于最新母简历重新选段并新建一版岗位草稿。默认仅使用本地规则匹配（不消耗 AI 额度）；如需同时由 AI 生成改写建议，请在下方勾选。"
+        confirmText="确认新建版本"
+        busy={creatingVersion}
+        onConfirm={() => {
+          setNewDraftConfirmOpen(false);
+          void createNewDraftVersion(newDraftUseAi);
+        }}
+      >
+        <label className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            disabled={!hasModel()}
+            checked={newDraftUseAi && hasModel()}
+            onChange={(e) => setNewDraftUseAi(e.target.checked)}
+          />
+          <span>
+            同时让 AI 模型生成改写建议（会消耗模型额度）
+            {!hasModel() ? ' — 尚未配置模型密钥' : ''}
+          </span>
+        </label>
+      </ConfirmActionDialog>
     </div>
   );
 }
 
 /** Practice from a final: the interviewer reads the résumé exactly as it was sent. */
-export function InterviewStarter({ finalId }: { finalId: string }) {
+export function InterviewStarter({ finalId, stretchCount = 0 }: { finalId: string; stretchCount?: number }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<InterviewerConfig[]>([]);
+  const [focusStretch, setFocusStretch] = useState(true);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -1707,7 +2213,10 @@ export function InterviewStarter({ finalId }: { finalId: string }) {
     setError('');
     try {
       const interviewers: InterviewerConfig[] = selected;
-      const { sessionId } = await post<{ sessionId: string }>(`/api/career/finals/${finalId}/interview`, { interviewers });
+      const { sessionId } = await post<{ sessionId: string }>(`/api/career/finals/${finalId}/interview`, {
+        interviewers,
+        focusStretch,
+      });
       router.push(`/interview/${sessionId}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : '无法开始面试');
@@ -1726,6 +2235,18 @@ export function InterviewStarter({ finalId }: { finalId: string }) {
   return (
     <div className="w-full rounded-md border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-950">
       <p className="mb-2 text-xs text-zinc-500">面试官读到的简历和岗位描述，就是这一版定稿时的内容。</p>
+      {stretchCount > 0 && (
+        <label className="mb-2 flex cursor-pointer items-center gap-2 rounded border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+          <input
+            type="checkbox"
+            checked={focusStretch}
+            onChange={(e) => setFocusStretch(e.target.checked)}
+          />
+          <span className="font-medium">
+            专练扩写与升维项（防穿帮压力面 · {stretchCount} 处接缝重点连环追问）
+          </span>
+        </label>
+      )}
       <InterviewerPicker selected={selected} onChange={setSelected} />
       {error && (
         <div className="mt-2">

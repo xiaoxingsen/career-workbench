@@ -260,6 +260,8 @@ export const careerReferenceMaterials = sqliteTable('career_reference_materials'
     .default('unassigned'),
   linkedSkillId: text('linked_skill_id').references(() => careerSkillsGrowth.id, { onDelete: 'set null' }),
   linkedFactId: text('linked_fact_id').notNull().default(''),
+  linkedGroups: text('linked_groups', { mode: 'json' }).notNull().default([]),
+  linkedFactIds: text('linked_fact_ids', { mode: 'json' }).notNull().default([]),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });

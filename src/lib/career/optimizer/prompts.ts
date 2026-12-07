@@ -10,6 +10,7 @@ import {
   DEFAULT_STAGE_PROMPTS,
   DEFAULT_WRITING_GUARD,
   EVIDENCE_ATTRIBUTION_RULES,
+  REWRITE_DEPTH_PRESETS,
   matchTrackDictionaries,
 } from './pm-rubric';
 import type {
@@ -22,7 +23,7 @@ import type {
   PromptWritingGuard,
   ResumeSkeleton,
 } from './types';
-import type { DraftClarification, Fact, Requirement } from '../types';
+import type { DraftClarification, Fact, Requirement, RewriteDepth } from '../types';
 
 function cleanStringArray(raw: unknown, fallback: string[]): string[] {
   if (!Array.isArray(raw)) return [...fallback];
@@ -48,7 +49,7 @@ function parseStages(raw: unknown): PromptPackStages {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const obj = raw as Record<string, unknown>;
   const out: PromptPackStages = {};
-  for (const key of ['select', 'clarify', 'rewrite', 'review'] as const) {
+  for (const key of ['select', 'clarify', 'rewrite', 'review', 'depthFaithful', 'depthEnrich', 'depthElevate'] as const) {
     if (typeof obj[key] === 'string' && obj[key].trim()) {
       out[key] = obj[key].trim();
     }
@@ -108,6 +109,9 @@ export function toEffectivePromptPack(pack: PromptPackView): EffectivePromptPack
       clarify: pack.stages.clarify?.trim() || DEFAULT_STAGE_PROMPTS.clarify,
       rewrite: pack.stages.rewrite?.trim() || DEFAULT_STAGE_PROMPTS.rewrite,
       review: pack.stages.review?.trim() || DEFAULT_STAGE_PROMPTS.review,
+      depthFaithful: pack.stages.depthFaithful?.trim() || DEFAULT_STAGE_PROMPTS.depthFaithful,
+      depthEnrich: pack.stages.depthEnrich?.trim() || DEFAULT_STAGE_PROMPTS.depthEnrich,
+      depthElevate: pack.stages.depthElevate?.trim() || DEFAULT_STAGE_PROMPTS.depthElevate,
     },
   };
 }
@@ -395,9 +399,30 @@ export async function importPromptPacks(
   return { imported, skipped };
 }
 
-export function buildWritingGuardPrompt(guard: PromptWritingGuard): string {
+export function buildWritingGuardPrompt(guard: PromptWritingGuard, rewriteDepth: RewriteDepth = 'faithful'): string {
   const banned = guard.bannedWords.slice(0, 40).join('、');
   const verbs = guard.preferredVerbs.slice(0, 24).join('、');
+  if (rewriteDepth === 'elevate') {
+    return [
+      '去 AI 味与升维底线约束（必须严格遵守）：',
+      banned ? `1. 禁用高频 AI 套话与空洞大词：${banned}。` : '',
+      verbs ? `2. 优先使用实干具体动词（写出具体处理对象、机制规则与人工闸门）：${verbs}。` : '',
+      '3. 严禁暗中塞入任何原句/原档之外的伪造结果数字或他司蓝本数字！若为支撑闭环需量化区间，必须使用显式占位符 `[建议核填量级: XX%]` 并列入 elaboratedPoints。',
+      '4. 允许嫁接蓝本高阶产品机制，但不得将原型/试点伪装成大规模生产战绩，必须同步在 defenseTip 说明圆场口径与真实底线。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (rewriteDepth === 'enrich') {
+    return [
+      '去 AI 味与素材扩写约束（必须严格遵守）：',
+      banned ? `1. 禁用高频 AI 套话与空洞大词：${banned}。` : '',
+      verbs ? `2. 优先使用实干具体动词：${verbs}。` : '',
+      '3. 允许从「📘 项目原档（verified_work）」补齐业务卡点、规则边界、异常处理与验收过程，并从「📙 升维蓝本」借用标准术语；但严禁把参与/协助改为主导，严禁拔高交付阶段，严禁编造或引入外部数字。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
   return [
     '去 AI 味与真实性约束（必须严格遵守）：',
     banned ? `1. 禁用高频 AI 套话与空洞大词：${banned}。` : '',
@@ -446,26 +471,44 @@ function formatSkeletonBlock(skeleton?: ResumeSkeleton): string {
   ].join('\n');
 }
 
-function formatMaterialsBlock(materials: ContextMaterialItem[]): string {
+export function resolveDepthPolicyText(pack: EffectivePromptPack, rewriteDepth: RewriteDepth = 'faithful'): string {
+  if (rewriteDepth === 'enrich') return pack.effectiveStages.depthEnrich;
+  if (rewriteDepth === 'elevate') return pack.effectiveStages.depthElevate;
+  return pack.effectiveStages.depthFaithful;
+}
+
+export function formatMaterialsBlock(materials: ContextMaterialItem[], rewriteDepth: RewriteDepth = 'faithful'): string {
   if (materials.length === 0) return '';
-  const body = materials.map((m) =>
-    [
-      `[materialId=${m.id}] 《${m.title}》 | 定位=${m.positioning} | 权限=${m.permissionLabel}`,
+  const body = materials.map((m) => {
+    const roleTag =
+      m.positioning === 'verified_work'
+        ? '📘项目原档'
+        : m.positioning === 'domain_study' || m.positioning === 'portfolio_case'
+          ? '📙升维蓝本'
+          : '📄未定性素材';
+    return [
+      `[materialId=${m.id}] [${roleTag}] 《${m.title}》 | 定位=${m.positioning} | 权限=${m.permissionLabel}`,
       m.summary ? `摘要：${m.summary}` : '',
       m.learningNotes ? `个人笔记：${m.learningNotes}` : '',
-      m.contentSnippet ? `参考片段：${m.contentSnippet}` : '',
+      m.contentSnippet ? `高相关切片内容：${m.contentSnippet}` : '',
     ]
       .filter(Boolean)
-      .join('\n'),
-  );
+      .join('\n');
+  });
+  const policyHeader =
+    rewriteDepth === 'elevate'
+      ? '（以下为关联项目材料：请以「📘项目原档」为真实骨架，把「📙升维蓝本」中的高阶产品机制/规则闭环自然嫁接到当前经历；严禁暗中塞入蓝本中的具体数字，缺量化请输出 `[建议核填量级: XX%]` 并在 defenseTip 交代真实底线与应答口径！）'
+      : rewriteDepth === 'enrich'
+        ? '（以下为关联项目材料：允许从「📘项目原档 (verified_work)」提取漏写的业务卡点、规则边界、异常处理与验收过程补全句子；「📙升维蓝本」仅限借用行业术语与表述角度，严禁引入外部数字或拔高本人角色！）'
+        : '（以下为关联项目材料：1档原貌精修仅允许用「📘项目原档」校准专有名词，其余定位仅限术语参考，严禁补充未提及动作或外部数字！）';
   return [
-    '<company_reference_materials>',
-    '（以下为参考素材库数据：仅 positioning=verified_work 可补全本人参与事实；其余定位仅限借鉴行业术语、业务视角或起草专题/作品集，严禁将其中任何数字或成果当成本人上线业绩！）',
+    '<linked_project_materials>',
+    policyHeader,
     ...body,
-    '</company_reference_materials>',
+    '</linked_project_materials>',
   ]
     .join('\n\n')
-    .slice(0, 2200);
+    .slice(0, 4500);
 }
 
 function wrapUntrustedJdBlock(jdText?: string): string {
@@ -492,9 +535,11 @@ export function assembleRewritePrompt(input: {
   jobLabel?: string;
   customInstruction?: string;
   styleHint?: string;
+  rewriteDepth?: RewriteDepth;
   retryRisks?: string[];
 }): string {
   const { pack } = input;
+  const rewriteDepth: RewriteDepth = input.rewriteDepth ?? 'faithful';
   const personalSources: Array<{ sourceKind: string; sourceId: string; group: string; text: string }> = [
     {
       sourceKind: 'master_fact',
@@ -535,37 +580,62 @@ export function assembleRewritePrompt(input: {
       ? `赛道证据与口径界限（${matchedTracks[0].label}）：${matchedTracks[0].attributionBoundary}`
       : '';
 
+  const depthPreset = REWRITE_DEPTH_PRESETS[rewriteDepth];
+  const depthPolicyBlock = [
+    '<rewrite_depth_policy>',
+    `当前润色力度：${depthPreset.label}`,
+    resolveDepthPolicyText(pack, rewriteDepth),
+    '</rewrite_depth_policy>',
+  ].join('\n');
+
+  const jsonShape: Record<string, unknown> = {
+    text: '优化后的完整句子',
+    reason: '一句话说明修改点',
+    interviewQuestion: '面试官针对该句最可能追问的1个具体问题',
+    unresolved: ['如有未能从材料证实的条件可写在这里，没有则空数组'],
+    ...(rewriteDepth === 'enrich' || rewriteDepth === 'elevate'
+      ? {
+          elaboratedPoints: [
+            rewriteDepth === 'elevate'
+              ? '说明嫁接/重构了哪项机制或标出了哪个 [建议核填量级: XX%] 占位符'
+              : '说明从原档/素材补齐了哪项业务卡点或规则细节',
+          ],
+        }
+      : {}),
+    ...(rewriteDepth === 'elevate'
+      ? {
+          defenseTip: '圆场底牌：说明本句对应哪份素材依据、真实工作底线是什么、面试被深挖时如何自然应答',
+        }
+      : {}),
+    claims: [
+      {
+        text: '建议句中的关键主张短句',
+        actor: 'candidate',
+        evidenceRefs: [
+          {
+            sourceKind: 'master_fact',
+            sourceId: input.targetFact.id,
+            label: input.targetFact.group,
+            excerpt: '对应原文中的短片段',
+          },
+        ],
+      },
+    ],
+  };
+
   const parts = [
     input.jobLabel ? `你在协助求职者针对「${input.jobLabel}」优化简历句子。` : '你在协助求职者打磨简历条目。',
-    `当前提示词方案「${pack.name}」改写要求：\n${pack.effectiveStages.rewrite}`,
-    input.styleHint ? `补充风格偏好：${input.styleHint}` : '',
+    depthPolicyBlock,
+    `当前提示词方案「${pack.name}」表达指导：\n${pack.effectiveStages.rewrite}`,
+    input.styleHint ? `补充表达风格偏好（与润色力度正交）：${input.styleHint}` : '',
     input.customInstruction?.trim() ? `求职者本次额外要求：${input.customInstruction.trim().slice(0, 400)}` : '',
     buildDirectionBlock(input.direction),
     trackBoundaryBlock,
-    buildWritingGuardPrompt(pack.writingGuard),
+    buildWritingGuardPrompt(pack.writingGuard, rewriteDepth),
     retryBlock,
     '输出格式要求（只输出一个合法 JSON 对象，不要任何多余解释）：',
-    JSON.stringify({
-      text: '优化后的完整句子',
-      reason: '一句话说明修改点',
-      interviewQuestion: '面试官针对该句最可能追问的1个具体问题',
-      unresolved: ['如有未能从材料证实的条件可写在这里，没有则空数组'],
-      claims: [
-        {
-          text: '建议句中的关键主张短句',
-          actor: 'candidate',
-          evidenceRefs: [
-            {
-              sourceKind: 'master_fact',
-              sourceId: input.targetFact.id,
-              label: input.targetFact.group,
-              excerpt: '对应原文中的短片段',
-            },
-          ],
-        },
-      ],
-    }),
-    '注意：claims 中每条 evidenceRefs.sourceId 必须严格选自下方 <personal_evidence> 或 <company_reference_materials> 中给出的 id；actor="candidate" 的主张必须至少有 1 条来自 master_fact / clarification / verified_work。',
+    JSON.stringify(jsonShape),
+    '注意：claims 中每条 evidenceRefs.sourceId 必须严格选自下方 <personal_evidence> 或 <linked_project_materials> 中给出的 id；actor="candidate" 的主张应有 master_fact / clarification / verified_work 依据。',
     '',
     wrapUntrustedJdBlock(input.jdText),
     formatSkeletonBlock(pack.options.includeGlobalSkeleton ? input.skeleton : undefined),
@@ -576,10 +646,10 @@ export function assembleRewritePrompt(input: {
     '<personal_evidence>',
     JSON.stringify(personalSources, null, 1).slice(0, 1800),
     '</personal_evidence>',
-    formatMaterialsBlock(input.materials ?? []),
+    formatMaterialsBlock(input.materials ?? [], rewriteDepth),
   ];
 
-  return parts.filter(Boolean).join('\n\n').slice(0, 6800);
+  return parts.filter(Boolean).join('\n\n').slice(0, 10800);
 }
 
 export function assembleReviewPrompt(input: {
@@ -592,25 +662,50 @@ export function assembleReviewPrompt(input: {
   jdText?: string;
   jobLabel?: string;
   materials?: ContextMaterialItem[];
+  rewriteDepth?: RewriteDepth;
 }): string {
+  const rewriteDepth: RewriteDepth = input.rewriteDepth ?? 'faithful';
+  const depthSpecificReview =
+    rewriteDepth === 'elevate'
+      ? [
+          '【3档·升维重构专项审稿要求 — 请勿机械删回原句】',
+          '1. 重点核查嫁接的高阶机制（规则引擎/评测集/状态机/人工闸门）在业务上是否逻辑自洽、有行业真实感；',
+          '2. 重点清理 AI 八股套话（赋能/闭环/抓手等）和生硬照搬 JD 词句；',
+          '3. 严查是否暗中塞入了无来源假数字或蓝本数字——若存在必要量化区间且无真实数据，必须改为显式 `[建议核填量级: XX%]` 占位符；',
+          '4. 补强圆场底牌（defenseTip）与面试防穿帮追问，不要把合规的升维结构退回成 1 档干瘪原句。',
+        ].join('\n')
+      : rewriteDepth === 'enrich'
+        ? [
+            '【2档·素材扩写专项审稿要求 — 请勿机械删回原句】',
+            '1. 重点核查从📘项目原档补齐的业务卡点、规则边界、异常处理与验收细节是否流畅自然、不和同段其他要点重复；',
+            '2. 清理 AI 套话，确认未拔高参与/主导角色边界、未虚构结果数字；',
+            '3. 保留来自原档的有价值细节，只修剪啰嗦套话。',
+          ].join('\n')
+        : input.pack.effectiveStages.review;
+
+  const jsonShape =
+    rewriteDepth === 'elevate'
+      ? '{"critique":"审稿意见","text":"修正后终稿","reason":"修订说明","interviewQuestion":"面试官最可能追问的一个尖锐问题","elaboratedPoints":["补充或保留的升维点"],"defenseTip":"更新后的圆场应答口径"}'
+      : '{"critique":"审稿意见","text":"修正后终稿","reason":"修订说明","interviewQuestion":"面试官最可能追问的一个问题"}';
+
   return [
     input.jobLabel ? `你是一位严格审阅「${input.jobLabel}」简历改写的招聘官兼审稿人（Reviewer）。` : '你是一位严格审阅简历改写的招聘官兼审稿人（Reviewer）。',
-    input.pack.effectiveStages.review,
+    depthSpecificReview,
     buildDirectionBlock(input.direction),
-    buildWritingGuardPrompt(input.pack.writingGuard),
+    buildWritingGuardPrompt(input.pack.writingGuard, rewriteDepth),
     '请先给出 1-2 句犀利审稿批评，再给出修正后的终稿及面试防穿帮追问。只输出一个 JSON 对象：',
-    '{"critique":"审稿意见","text":"修正后终稿","reason":"修订说明","interviewQuestion":"面试官最可能追问的一个问题"}',
+    jsonShape,
     '',
     wrapUntrustedJdBlock(input.jdText),
     formatSkeletonBlock(input.pack.options.includeGlobalSkeleton ? input.skeleton : undefined),
     `原句事实：${input.original}`,
     `初稿改写：${input.draftText}`,
     input.siblingBullets.length > 0 ? `同段其他要点：\n${input.siblingBullets.slice(0, 6).join('\n')}` : '',
-    formatMaterialsBlock(input.materials ?? []),
+    formatMaterialsBlock(input.materials ?? [], rewriteDepth),
   ]
     .filter(Boolean)
     .join('\n\n')
-    .slice(0, 6500);
+    .slice(0, 9800);
 }
 
 export function assembleInvestigateSelectPrompt(input: {

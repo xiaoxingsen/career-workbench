@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { generateText } from 'ai';
 import { getModel, extractAIConfig, AIConfigError } from '@/lib/ai/provider';
 import { resolveUser, getUserIdFromRequest } from '@/lib/auth/helpers';
+import { stripMetricPlaceholders } from '@/lib/career/optimizer/pm-rubric';
 import { resumeRepository } from '@/lib/db/repositories/resume.repository';
 import { coverLetterInputSchema } from '@/lib/ai/cover-letter-schema';
 
@@ -92,7 +93,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const resumeContext = JSON.stringify(resume.sections);
+    const resumeContext = stripMetricPlaceholders(JSON.stringify(resume.sections));
     const aiConfig = extractAIConfig(request);
     const model = getModel(aiConfig);
 
@@ -109,7 +110,11 @@ ${jobDescription}
 Based on this resume and job description, write a tailored cover letter. Use the TITLE:/---CONTENT--- format specified in the system prompt.`,
     });
 
-    const coverLetterData: CoverLetterOutput = parseCoverLetter(result.text);
+    const parsedLetter: CoverLetterOutput = parseCoverLetter(result.text);
+    const coverLetterData: CoverLetterOutput = {
+      title: stripMetricPlaceholders(parsedLetter.title),
+      content: stripMetricPlaceholders(parsedLetter.content),
+    };
 
     return NextResponse.json(coverLetterData);
   } catch (error) {

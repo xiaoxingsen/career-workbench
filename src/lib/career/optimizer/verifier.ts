@@ -1,7 +1,8 @@
 import { inspectRewriteRisks } from '../model';
 import { extractNumbers, normalize } from '../text';
+import { findMetricPlaceholders, stripMetricPlaceholders } from './pm-rubric';
 import type { ContextMaterialItem } from './types';
-import type { DraftClarification, Fact, ProposalClaim, ProposalRiskCode, ProposalRiskFlag } from '../types';
+import type { DraftClarification, Fact, ProposalClaim, ProposalRiskCode, ProposalRiskFlag, RewriteDepth } from '../types';
 
 export const SEVERE_RISK_CODES = new Set<ProposalRiskCode>([
   'external_metric_leak',
@@ -16,6 +17,7 @@ export interface VerifyHonestyInput {
   suggested: string;
   jdText?: string;
   isSkillFusion?: boolean;
+  rewriteDepth?: RewriteDepth;
   personalFacts?: Fact[];
   clarifications?: DraftClarification[];
   materials?: ContextMaterialItem[];
@@ -23,13 +25,17 @@ export interface VerifyHonestyInput {
 }
 
 /**
- * Code-enforced honesty & attribution firewall:
- * 1. Runs all 9 existing `inspectRewriteRisks` checks (numbers, negations, scope, delivery, role, ownership, topic, skill fusion, verbatim JD copy).
- * 2. Detects `external_metric_leak`: flags numbers introduced from non-verified company reference materials that do not exist in any authorized personal source.
- * 3. Detects `ungrounded_claim`: validates every claim's `evidenceRefs.sourceId`, ensures `actor === 'candidate'` has at least one personal/verified source, and verifies excerpt existence.
+ * Code-enforced honesty & attribution firewall calibrated by `rewriteDepth`:
+ * - `faithful`: strict original parity + auto-retry eligible severe flags.
+ * - `enrich`: allows scope/detail elaboration backed by `verified_work`, still flags role/delivery escalation & unbacked numbers as review cues.
+ * - `elevate`: allows mechanism grafting from blueprints, requires explicit `[建议核填...]` placeholders instead of hidden fake numbers, and guards against `external_metric_leak`.
  */
 export function verifyProposalHonesty(input: VerifyHonestyInput): ProposalRiskFlag[] {
-  const baseFlags = inspectRewriteRisks(input.original, input.suggested, {
+  const depth: RewriteDepth = input.rewriteDepth ?? 'faithful';
+  const placeholders = findMetricPlaceholders(input.suggested);
+  const cleanedForNumCheck = placeholders.length > 0 ? stripMetricPlaceholders(input.suggested) : input.suggested;
+
+  const baseFlags = inspectRewriteRisks(input.original, cleanedForNumCheck, {
     isSkillFusion: input.isSkillFusion,
     jdText: input.jdText,
   });
@@ -62,21 +68,32 @@ export function verifyProposalHonesty(input: VerifyHonestyInput): ProposalRiskFl
     }
   }
 
-  // If the user explicitly provided clarifications or verified_work context that explains a new number,
-  // keep `number_changed` only when the number is NOT in personal sources at all.
   const personalNums = new Set(personalSourceTexts.flatMap((t) => extractNumbers(t)));
   const externalNums = new Set(externalTexts.flatMap((t) => extractNumbers(t)));
-  const suggestedNums = extractNumbers(input.suggested);
+  const suggestedNums = extractNumbers(cleanedForNumCheck);
 
   const flags: ProposalRiskFlag[] = baseFlags.filter((flag) => {
+    if (depth === 'elevate' && (flag.code === 'scope_changed' || flag.code === 'topic_drift')) {
+      return false;
+    }
+    if (depth === 'enrich' && flag.code === 'scope_changed' && verifiedMaterialIds.size > 0) {
+      return false;
+    }
     if (flag.code !== 'number_changed') return true;
     const hasClarificationOrExtra = (input.clarifications?.length ?? 0) > 0 || verifiedMaterialIds.size > 0;
     if (!hasClarificationOrExtra) return true;
-    // Only clear `number_changed` if every suggested number exists in authorized personal sources
     return suggestedNums.some((n) => !personalNums.has(n));
   });
 
-  // 2. External metric leak detection
+  if (placeholders.length > 0) {
+    flags.push({
+      code: 'placeholder_unfilled',
+      label: '含待核填量化占位符',
+      detail: `定稿前请根据真实量级手工核填或删除占位符：${placeholders.join('、')}`,
+    });
+  }
+
+  // 2. External metric leak detection (strict in all depths: never silently steal blueprint numbers)
   const leakedNums = suggestedNums.filter((n) => !personalNums.has(n) && externalNums.has(n));
   if (leakedNums.length > 0) {
     flags.push({
@@ -86,24 +103,26 @@ export function verifyProposalHonesty(input: VerifyHonestyInput): ProposalRiskFl
     });
   }
 
-  // 3. Claim-level provenance verification
+  // 3. Claim-level provenance verification (strict in faithful/enrich; elevate permits blueprint mechanism claims when backed by materials)
   if (input.claims && input.claims.length > 0) {
     const claimProblems: string[] = [];
     for (const claim of input.claims) {
       if (!claim.evidenceRefs || claim.evidenceRefs.length === 0) {
-        if (claim.actor === 'candidate') {
+        if (claim.actor === 'candidate' && depth === 'faithful') {
           claimProblems.push(`个人主张「${claim.text.slice(0, 24)}」缺少证据引用`);
         }
         continue;
       }
 
       let hasPersonalBacking = false;
+      let hasAnyValidSource = false;
       for (const ref of claim.evidenceRefs) {
         const sourceText = personalSourceMap.get(ref.sourceId);
         if (!sourceText) {
           claimProblems.push(`引用了未授权或不存在的来源 ID（${ref.sourceId}）`);
           continue;
         }
+        hasAnyValidSource = true;
         if (
           ref.sourceKind === 'master_fact' ||
           ref.sourceKind === 'clarification' ||
@@ -111,7 +130,7 @@ export function verifyProposalHonesty(input: VerifyHonestyInput): ProposalRiskFl
         ) {
           hasPersonalBacking = true;
         }
-        if (ref.excerpt && ref.excerpt.trim().length >= 4) {
+        if (depth === 'faithful' && ref.excerpt && ref.excerpt.trim().length >= 4) {
           const normSource = normalize(sourceText);
           const normExcerpt = normalize(ref.excerpt).slice(0, 24);
           if (normExcerpt.length >= 4 && !normSource.includes(normExcerpt)) {
@@ -120,7 +139,7 @@ export function verifyProposalHonesty(input: VerifyHonestyInput): ProposalRiskFl
         }
       }
 
-      if (claim.actor === 'candidate' && !hasPersonalBacking) {
+      if (claim.actor === 'candidate' && !hasPersonalBacking && (depth === 'faithful' || !hasAnyValidSource)) {
         const onlyExternal = claim.evidenceRefs.every((r) => externalMaterialIds.has(r.sourceId));
         claimProblems.push(
           onlyExternal

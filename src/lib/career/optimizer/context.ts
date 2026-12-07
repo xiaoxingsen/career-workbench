@@ -1,15 +1,15 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { extname, resolve } from 'node:path';
+import { extname, isAbsolute, resolve } from 'node:path';
 import { eq } from 'drizzle-orm';
 import { db, dbReady } from '@/lib/db';
 import { careerReferenceMaterials } from '@/lib/db/schema-career';
 import { conceptsOf } from '../lexicon';
-import { recommendMaterialsForTarget } from '../materials';
+import { listMaterialsLinkedToTarget, recommendMaterialsForTarget } from '../materials';
 import { MATERIAL_POSITIONING_META, type MaterialPositioning } from '../materials-types';
 import { normalize, similarity } from '../text';
 import { matchTrackDictionaries } from './pm-rubric';
 import type { ContextMaterialItem, PersonalCandidateItem, ResumeSkeleton } from './types';
-import type { Draft, Fact, Requirement } from '../types';
+import type { Draft, Fact, Requirement, RewriteDepth } from '../types';
 
 const POSITIONING_PERMISSION_MAP: Record<MaterialPositioning, string> = {
   verified_work: '本人已核实参与：可补全本人真实动作与口径，仍须人工确认后采纳',
@@ -59,52 +59,205 @@ export function buildResumeSkeleton(facts: Fact[], excludeGroup?: string): Resum
   };
 }
 
-function tryReadLocalSnippet(relPath: string, currentSnippet: string): string {
-  if (currentSnippet.trim().length >= 80 || !relPath.trim()) return currentSnippet.trim().slice(0, 420);
-  const ext = extname(relPath).toLowerCase();
-  if (ext !== '.md' && ext !== '.txt') return currentSnippet.trim().slice(0, 420);
+function readFullLocalMaterialText(relPath: string): string {
+  const trimmed = relPath.trim();
+  if (!trimmed) return '';
+  const ext = extname(trimmed).toLowerCase();
+  if (ext !== '.md' && ext !== '.txt') return '';
   try {
-    const abs = resolve(process.cwd(), relPath);
+    const abs = isAbsolute(trimmed) ? trimmed : resolve(process.cwd(), trimmed);
     if (existsSync(abs)) {
-      return readFileSync(abs, 'utf-8').replace(/\s+/g, ' ').trim().slice(0, 420);
+      return readFileSync(abs, 'utf-8').slice(0, 60000);
     }
   } catch {
     // ignore unreachable local files
   }
-  return currentSnippet.trim().slice(0, 420);
+  return '';
+}
+
+function splitMarkdownParagraphs(raw: string): string[] {
+  const normalized = raw.replace(/\r\n/g, '\n').trim();
+  if (!normalized) return [];
+  const lines = normalized.split('\n');
+  const blocks: string[] = [];
+  let buf: string[] = [];
+  let activeHeading = '';
+
+  const flush = () => {
+    const body = buf.join(' ').replace(/\s+/g, ' ').trim();
+    if (body.length >= 16) {
+      blocks.push(activeHeading && !body.startsWith(activeHeading) ? `${activeHeading}：${body}` : body);
+    }
+    buf = [];
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const headingMatch = /^#{1,4}\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      flush();
+      activeHeading = headingMatch[1].trim();
+      continue;
+    }
+    if (!trimmed) {
+      flush();
+      continue;
+    }
+    buf.push(trimmed);
+  }
+  flush();
+
+  if (blocks.length === 0) {
+    return [normalized.replace(/\s+/g, ' ').slice(0, 1400)];
+  }
+  return blocks;
+}
+
+/**
+ * Extracts up to `maxChars` (default 1400) of the most relevant sections from a local
+ * `.md/.txt` file (or stored snippet/notes fallback) scored against `queryText`.
+ */
+export function extractRelevantMaterialSnippet(input: {
+  relPath?: string;
+  currentSnippet?: string;
+  summary?: string;
+  learningNotes?: string;
+  queryText?: string;
+  maxChars?: number;
+}): string {
+  const maxChars = Math.max(200, Math.min(2400, input.maxChars ?? 1400));
+  const localFull = input.relPath ? readFullLocalMaterialText(input.relPath) : '';
+  const fallbackPool = [input.currentSnippet?.trim(), input.summary?.trim(), input.learningNotes?.trim()]
+    .filter(Boolean)
+    .join('\n\n');
+  const sourceText = localFull || fallbackPool;
+  if (!sourceText) return '';
+
+  const paragraphs = splitMarkdownParagraphs(sourceText);
+  if (paragraphs.length <= 1 || !input.queryText?.trim()) {
+    return paragraphs.join('\n').slice(0, maxChars);
+  }
+
+  const query = input.queryText.trim();
+  const queryNorm = normalize(query);
+  const queryConcepts = conceptsOf(query);
+  const queryTokens = new Set<string>();
+  for (const c of queryConcepts) queryTokens.add(normalize(c));
+  for (const tok of query.match(/[A-Za-z][A-Za-z0-9_-]{1,20}/g) ?? []) {
+    queryTokens.add(tok.toLowerCase());
+  }
+  for (const seg of query.split(/[\s、，,。；;：:（）()【】「」|/]+/)) {
+    const s = seg.trim();
+    if (/^[\u4e00-\u9fff]{2,8}$/.test(s) && !TERM_STOPWORDS.has(s)) {
+      queryTokens.add(normalize(s));
+    }
+  }
+
+  const scored = paragraphs.map((p, idx) => {
+    const pNorm = normalize(p);
+    let score = 0;
+    for (const tok of queryTokens) {
+      if (tok && pNorm.includes(tok)) {
+        score += tok.length >= 4 ? 14 : 9;
+      }
+    }
+    const sim = similarity(queryNorm, pNorm);
+    if (sim > 0.05) score += Math.round(sim * 40);
+    // Slight preference for substantive paragraphs with rules/numbers/metrics
+    if (/\d+|规则|校验|异常|兜底|验收|口径|流程|评测/.test(p)) score += 3;
+    return { idx, p, score };
+  });
+
+  const hasMatches = scored.some((s) => s.score > 3);
+  const picked = (hasMatches ? [...scored].sort((a, b) => b.score - a.score) : scored)
+    .slice(0, 4)
+    .sort((a, b) => a.idx - b.idx);
+
+  const selected: string[] = [];
+  let total = 0;
+  for (const item of picked) {
+    if (total + item.p.length > maxChars && selected.length > 0) break;
+    selected.push(item.p.slice(0, maxChars - total));
+    total += item.p.length + 1;
+    if (total >= maxChars) break;
+  }
+  return selected.join('\n').slice(0, maxChars);
 }
 
 export async function loadSelectedMaterials(
   userId: string,
   materialIds: string[] = [],
-  maxCount = 4,
+  maxCount = 6,
+  options: {
+    queryText?: string;
+    autoLinkGroup?: string;
+    autoLinkFactId?: string;
+  } = {},
 ): Promise<ContextMaterialItem[]> {
-  if (materialIds.length === 0) return [];
   await dbReady;
+  const linkedRows =
+    options.autoLinkGroup || options.autoLinkFactId
+      ? await listMaterialsLinkedToTarget(userId, {
+          group: options.autoLinkGroup,
+          factId: options.autoLinkFactId,
+        })
+      : [];
+
+  if (materialIds.length === 0 && linkedRows.length === 0) return [];
+
   const rows = (await db
     .select()
     .from(careerReferenceMaterials)
     .where(eq(careerReferenceMaterials.userId, userId))) as Array<Record<string, unknown>>;
 
-  const wanted = new Set(materialIds);
+  const rowById = new Map<string, Record<string, unknown>>(rows.map((r) => [String(r.id), r]));
+  const orderedIds: Array<{ id: string; matchedBy: ContextMaterialItem['matchedBy'] }> = [];
+  const seen = new Set<string>();
+
+  for (const id of materialIds) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    orderedIds.push({ id, matchedBy: 'manual' });
+  }
+  const targetFactId = options.autoLinkFactId?.trim() ?? '';
+  for (const linked of linkedRows) {
+    if (seen.has(linked.id)) continue;
+    seen.add(linked.id);
+    const isFactHit = Boolean(targetFactId && (linked.linkedFactIds.includes(targetFactId) || linked.linkedFactId === targetFactId));
+    orderedIds.push({ id: linked.id, matchedBy: isFactHit ? 'linked_fact' : 'linked_group' });
+  }
+
   const out: ContextMaterialItem[] = [];
-  for (const row of rows) {
-    const id = String(row.id);
-    if (!wanted.has(id)) continue;
+  for (const entry of orderedIds) {
+    const row = rowById.get(entry.id);
+    if (!row) continue;
     const pos = (String(row.positioning ?? 'unassigned') as MaterialPositioning) || 'unassigned';
     const rawSnippet = String(row.contentSnippet ?? '');
+    const summary = String(row.summary ?? '').slice(0, 360);
+    const learningNotes = String(row.learningNotes ?? '').slice(0, 360);
+    const relPath = String(row.relPath ?? '');
     out.push({
-      id,
+      id: entry.id,
       title: String(row.title ?? ''),
       category: String(row.category ?? ''),
       sourceGroup: String(row.sourceGroup ?? ''),
       positioning: pos,
       permissionLabel: formatMaterialPermission(pos),
-      summary: String(row.summary ?? '').slice(0, 260),
-      learningNotes: String(row.learningNotes ?? '').slice(0, 260),
-      contentSnippet: tryReadLocalSnippet(String(row.relPath ?? ''), rawSnippet),
+      summary,
+      learningNotes,
+      relPath,
+      contentSnippet: extractRelevantMaterialSnippet({
+        relPath,
+        currentSnippet: rawSnippet,
+        summary,
+        learningNotes,
+        queryText: options.queryText,
+        maxChars: 1400,
+      }),
       domains: Array.isArray(row.domains) ? row.domains.map(String) : [],
-      matchedBy: 'manual',
+      linkedGroups: Array.isArray(row.linkedGroups) ? row.linkedGroups.map(String) : [],
+      linkedFactIds: Array.isArray(row.linkedFactIds) ? row.linkedFactIds.map(String) : [],
+      matchedBy: entry.matchedBy,
     });
     if (out.length >= maxCount) break;
   }
@@ -174,8 +327,10 @@ export async function prepareInvestigationContext(
   materialCandidates: ContextMaterialItem[];
   expandedTerms: string[];
   skeleton: ResumeSkeleton;
+  recommendedDepth: RewriteDepth;
+  depthRecommendationReason: string;
 }> {
-  const maxMaterials = Math.max(1, Math.min(6, options.maxMaterials ?? 4));
+  const maxMaterials = Math.max(1, Math.min(6, options.maxMaterials ?? 5));
   const poolFacts = (options.masterFacts && options.masterFacts.length > 0 ? options.masterFacts : draft.facts).filter(
     (f) => f.kind === 'bullet' && (f.confirmed || f.provisional) && !f.archived && !['求职意向', '补充说明'].includes(f.section),
   );
@@ -183,26 +338,39 @@ export async function prepareInvestigationContext(
   const reqConcepts = new Set(requirement.concepts ?? []);
   for (const c of conceptsOf(requirement.text)) reqConcepts.add(c);
 
-  // 1. Company reference materials (separate ranking)
+  // 1. Company reference materials (linked materials + JD recommendation)
   let materialCandidates: ContextMaterialItem[] = [];
   if (options.manualMaterialIds && options.manualMaterialIds.length > 0) {
-    materialCandidates = await loadSelectedMaterials(userId, options.manualMaterialIds, maxMaterials);
+    materialCandidates = await loadSelectedMaterials(userId, options.manualMaterialIds, maxMaterials, {
+      queryText: requirement.text,
+    });
   } else {
     const rec = await recommendMaterialsForTarget(userId, {
       directionId: options.directionId,
       jobId: draft.jobId,
-      limit: maxMaterials + 2,
+      limit: maxMaterials + 4,
     });
+    const draftGroups = Array.from(new Set(poolFacts.map((f) => normalize(f.group)).filter(Boolean)));
     const reqLower = normalize(requirement.text);
     const scoredMats = rec.recommendations
       .map((r) => {
         const m = r.material;
-        const text = normalize(`${m.title} ${m.summary} ${m.learningNotes} ${m.domains.join(' ')}`);
+        const snippet = extractRelevantMaterialSnippet({
+          relPath: m.relPath,
+          currentSnippet: m.contentSnippet,
+          summary: m.summary,
+          learningNotes: m.learningNotes,
+          queryText: requirement.text,
+          maxChars: 1400,
+        });
+        const text = normalize(`${m.title} ${m.summary} ${m.learningNotes} ${m.domains.join(' ')} ${snippet}`);
         let reqScore = r.matchScore;
         for (const c of reqConcepts) {
           if (text.includes(normalize(c))) reqScore += 18;
         }
         if (similarity(reqLower, text) > 0.12) reqScore += 15;
+        const isLinkedGroup = m.linkedGroups.some((g) => draftGroups.includes(normalize(g)));
+        if (isLinkedGroup) reqScore += 16;
         const pos = m.positioning || 'unassigned';
         return {
           item: {
@@ -212,13 +380,16 @@ export async function prepareInvestigationContext(
             sourceGroup: m.sourceGroup,
             positioning: pos,
             permissionLabel: `${MATERIAL_POSITIONING_META[pos === 'unassigned' ? 'domain_study' : pos]?.label ?? '参考素材'}：${formatMaterialPermission(pos)}`,
-            summary: m.summary.slice(0, 260),
-            learningNotes: m.learningNotes.slice(0, 260),
-            contentSnippet: tryReadLocalSnippet(m.relPath, m.contentSnippet),
+            summary: m.summary.slice(0, 320),
+            learningNotes: m.learningNotes.slice(0, 320),
+            relPath: m.relPath,
+            contentSnippet: snippet,
             domains: m.domains,
-            matchedBy: 'jd_recommend' as const,
+            linkedGroups: m.linkedGroups,
+            linkedFactIds: m.linkedFactIds,
+            matchedBy: isLinkedGroup ? ('linked_group' as const) : ('jd_recommend' as const),
             matchScore: Math.min(100, reqScore),
-            matchReasons: r.matchReasons,
+            matchReasons: isLinkedGroup ? ['已绑定母简历经历组', ...r.matchReasons] : r.matchReasons,
           },
           reqScore,
         };
@@ -297,10 +468,37 @@ export async function prepareInvestigationContext(
     return b.score - a.score;
   });
 
+  // 4. Recommend rewrite depth based on direct master hit vs verified_work vs study blueprint hit
+  const directMasterHit = personalCandidates.some((c) => c.matchReasons.some((r) => r.startsWith('直接命中要求')));
+  const materialMatchesReq = (m: ContextMaterialItem) => {
+    const mNorm = normalize(`${m.title} ${m.summary} ${m.learningNotes} ${m.contentSnippet} ${m.domains.join(' ')}`);
+    return [...reqConcepts].some((c) => mNorm.includes(normalize(c))) || similarity(normalize(requirement.text), mNorm) >= 0.12;
+  };
+  const verifiedWorkHit = materialCandidates.find((m) => m.positioning === 'verified_work' && materialMatchesReq(m));
+  const blueprintHit = materialCandidates.find(
+    (m) => (m.positioning === 'domain_study' || m.positioning === 'portfolio_case') && materialMatchesReq(m),
+  );
+
+  let recommendedDepth: RewriteDepth = 'faithful';
+  let depthRecommendationReason = '母简历原句已直接命中要求，建议先用【1档·原貌精修】微调表达。';
+
+  if (!directMasterHit && verifiedWorkHit) {
+    recommendedDepth = 'enrich';
+    depthRecommendationReason = `母简历原句未直接写出细节，但📘原档《${verifiedWorkHit.title}》含相关证据，推荐用【2档·素材扩写】还原过程细节。`;
+  } else if (!directMasterHit && blueprintHit) {
+    recommendedDepth = 'elevate';
+    depthRecommendationReason = `母简历存在冲刺缺口，但📙蓝本《${blueprintHit.title}》命中目标要求，可借该蓝本用【3档·升维重构】嫁接机制（含圆场底牌）。`;
+  } else if (directMasterHit && verifiedWorkHit) {
+    recommendedDepth = 'enrich';
+    depthRecommendationReason = `原句已命中，且📘原档《${verifiedWorkHit.title}》可补齐业务边界细节，可选【2档·素材扩写】。`;
+  }
+
   return {
     personalCandidates: personalCandidates.slice(0, 14),
     materialCandidates,
     expandedTerms,
     skeleton: buildResumeSkeleton(options.masterFacts && options.masterFacts.length > 0 ? options.masterFacts : draft.facts),
+    recommendedDepth,
+    depthRecommendationReason,
   };
 }

@@ -12,7 +12,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const body = (await request.json().catch(() => ({}))) as {
       mode?: 'batch' | 'single' | 'skill_fusion';
       factId?: string;
+      factIds?: string[];
       style?: 'clear' | 'quantify' | 'star' | 'jd';
+      rewriteDepth?: 'faithful' | 'enrich' | 'elevate';
       deepReview?: boolean;
       skillName?: string;
       learnedText?: string;
@@ -33,7 +35,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       {
         mode: body.mode ?? 'batch',
         factId: body.factId,
+        factIds: Array.isArray(body.factIds) ? body.factIds.map(String) : undefined,
         style: body.style,
+        rewriteDepth:
+          body.rewriteDepth === 'enrich' || body.rewriteDepth === 'elevate' ? body.rewriteDepth : undefined,
         deepReview: typeof body.deepReview === 'boolean' ? body.deepReview : undefined,
         skillName: body.skillName,
         learnedText: body.learnedText,

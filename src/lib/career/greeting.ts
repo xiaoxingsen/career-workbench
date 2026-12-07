@@ -10,6 +10,7 @@ import { getDiscoverySettings } from './discovery';
 import { getCareerProfile } from './matching/profile';
 import { eligibleFacts } from './master';
 import { DE_AI_WRITING_RULES } from './model';
+import { stripMetricPlaceholders } from './optimizer/pm-rubric';
 import { conceptsOf } from './lexicon';
 import type { Fact, Requirement } from './types';
 
@@ -85,7 +86,7 @@ export async function generateJobGreeting(
       bullets = picks
         .map((p) => {
           const base = draftFacts.find((f) => f.id === p.factId);
-          return base ? { ...base, text: p.text } : null;
+          return base ? { ...base, text: stripMetricPlaceholders(p.text) } : null;
         })
         .filter((f): f is Fact => Boolean(f && f.kind === 'bullet'));
     }
@@ -152,6 +153,7 @@ export async function generateJobGreeting(
     greeting = buildLocalGreeting(company, title, jd, requirements, bullets);
     mode = 'local';
   }
+  greeting = stripMetricPlaceholders(greeting);
 
   await db
     .update(careerDiscoveredJobs)

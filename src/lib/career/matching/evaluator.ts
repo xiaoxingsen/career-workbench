@@ -302,6 +302,8 @@ export async function loadScoringContext(
     positioning: (r.positioning as ReferenceMaterialView['positioning']) ?? 'unassigned',
     linkedSkillId: typeof r.linkedSkillId === 'string' ? r.linkedSkillId : null,
     linkedFactId: String(r.linkedFactId ?? ''),
+    linkedGroups: Array.isArray(r.linkedGroups) ? r.linkedGroups.map(String) : [],
+    linkedFactIds: Array.isArray(r.linkedFactIds) ? r.linkedFactIds.map(String) : [],
     createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : '',
     updatedAt: r.updatedAt instanceof Date ? r.updatedAt.toISOString() : '',
   }));

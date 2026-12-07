@@ -191,11 +191,16 @@ const materialPotentialScorer: DimensionScorer = {
         let pts = overlap.length * 8 + missingHits.length * 14 + Math.round((m.valueScore ?? 50) * 0.25);
         if (m.status === 'learning' || m.status === 'shortlisted') pts += 10;
         if (m.positioning === 'portfolio_case' || m.positioning === 'domain_study') pts += 8;
+        if (m.positioning === 'verified_work') pts += 10;
         const reasonParts: string[] = [];
         if (missingHits.length) reasonParts.push(`可补缺口 ${missingHits.slice(0, 2).join('、')}`);
         else if (overlap.length) reasonParts.push(`领域/概念重叠 ${overlap.slice(0, 2).join('、')}`);
-        if (m.positioning === 'portfolio_case') reasonParts.push('作品集案例参考');
-        else if (m.positioning === 'domain_study') reasonParts.push('行业研报/资料');
+        if (m.positioning === 'verified_work') reasonParts.push('📘项目原档·可2档扩写');
+        else if (m.positioning === 'portfolio_case') reasonParts.push('📙升维蓝本·作品集案例');
+        else if (m.positioning === 'domain_study') reasonParts.push('📙升维蓝本·行业方案');
+        if (m.linkedGroups && m.linkedGroups.length > 0) {
+          reasonParts.push(`已绑「${m.linkedGroups[0]}」`);
+        }
         return {
           material: m,
           pts,

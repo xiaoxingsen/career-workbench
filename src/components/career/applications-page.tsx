@@ -1,12 +1,16 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, ChevronDown, ChevronRight, ExternalLink } from 'lucide-react';
 import { toast } from 'sonner';
 import { Link } from '@/i18n/routing';
 import { ConfirmActionDialog } from './confirm-action-dialog';
+import { MaterialDetailDrawer } from './material-detail-drawer';
 import { emitSummaryRefresh, useDirtyForm } from './use-dirty-guard';
 import { CardListSkeleton } from './workbench-skeletons';
 import { del, downloadFinal, patch, post, request } from '@/lib/career/client';
+import { MATERIAL_ROLE_BADGE, type MaterialPositioning } from '@/lib/career/materials-types';
+import { REWRITE_DEPTH_PRESETS } from '@/lib/career/optimizer/pm-rubric';
 import type {
   ApplicationDebrief,
   ApplicationFunnel,
@@ -588,6 +592,23 @@ function ApplicationCard({
   const [nextActionAt, setNextActionAt] = useState(item.debrief.nextActionAt ?? '');
   const [nextActionNote, setNextActionNote] = useState(item.debrief.nextActionNote ?? '');
   const [saving, setSaving] = useState(false);
+  const [defenseOpen, setDefenseOpen] = useState(false);
+  const [inspectMaterialId, setInspectMaterialId] = useState<string | null>(null);
+
+  const openLinkedMaterialFile = async (mat: { id: string; relPath?: string }) => {
+    const openApi = typeof window !== 'undefined' ? window.jade?.openMaterialFile : undefined;
+    if (mat.relPath && openApi) {
+      const baseDir =
+        typeof window !== 'undefined' ? window.localStorage.getItem('career_materials_base_dir') : null;
+      const res = await openApi({ relPath: mat.relPath, baseDir, mode: 'open' }).catch(() => null);
+      if (res?.ok) return;
+    }
+    setInspectMaterialId(mat.id);
+  };
+
+  const stretchLedger = item.stretchLedger ?? [];
+  const enrichCount = stretchLedger.filter((e) => e.depth === 'enrich').length;
+  const elevateCount = stretchLedger.filter((e) => e.depth === 'elevate').length;
 
   const hasExistingDebrief = Boolean(
     item.notes.trim() ||
@@ -810,6 +831,96 @@ function ApplicationCard({
           </button>
         </div>
       </div>
+
+      {stretchLedger.length > 0 && (
+        <div className="mt-3 rounded-lg border border-amber-200/80 bg-amber-50/40 p-3 text-xs dark:border-amber-900/60 dark:bg-amber-950/20">
+          <button
+            type="button"
+            onClick={() => setDefenseOpen((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 text-left font-semibold text-amber-950 dark:text-amber-100"
+          >
+            <span className="flex items-center gap-1.5">
+              {defenseOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+              <BookOpen className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
+              <span>
+                本版圆场底牌（共 {stretchLedger.length} 处：
+                {enrichCount > 0 ? ` 2档扩写 ${enrichCount} 处` : ''}
+                {elevateCount > 0 ? ` 3档升维 ${elevateCount} 处` : ''}）
+              </span>
+            </span>
+            <span className="text-[11px] font-normal text-amber-800 dark:text-amber-300">
+              {defenseOpen ? '收起面试前 3 分钟速览' : '展开面试前 3 分钟圆场速览'}
+            </span>
+          </button>
+
+          {defenseOpen && (
+            <div className="mt-2.5 space-y-2.5 border-t border-amber-200/70 pt-2.5 dark:border-amber-900/50">
+              {stretchLedger.map((entry, idx) => (
+                <div
+                  key={`${entry.factId}-${idx}`}
+                  className="space-y-1.5 rounded-md border border-border bg-background p-2.5"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        entry.depth === 'elevate'
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                          : 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300'
+                      }`}
+                    >
+                      {REWRITE_DEPTH_PRESETS[entry.depth].label}
+                    </span>
+                    <span className="font-medium text-foreground">{entry.group}</span>
+                  </div>
+                  <div className="rounded bg-muted/50 px-2 py-1 text-[11px] text-muted-foreground">
+                    <span className="font-medium text-foreground/80">真实底线原句：</span>
+                    {entry.original}
+                  </div>
+                  <div className="rounded bg-emerald-50/70 px-2 py-1 text-[11px] text-foreground dark:bg-emerald-950/30">
+                    <span className="font-medium text-emerald-700 dark:text-emerald-300">投递终稿句：</span>
+                    {entry.finalText}
+                  </div>
+                  {entry.elaboratedPoints && entry.elaboratedPoints.length > 0 && (
+                    <div className="text-[11px] text-sky-900 dark:text-sky-200">
+                      <span className="font-semibold">补全 / 嫁接点：</span>
+                      {entry.elaboratedPoints.join('；')}
+                    </div>
+                  )}
+                  {entry.defenseTip && (
+                    <div className="rounded border border-amber-200 bg-amber-50/70 px-2 py-1 text-[11px] text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                      <span className="font-semibold">圆场应答口径：</span>
+                      {entry.defenseTip}
+                    </div>
+                  )}
+                  {entry.usedMaterials && entry.usedMaterials.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {entry.usedMaterials.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => void openLinkedMaterialFile(m)}
+                          className="inline-flex items-center gap-1 rounded border border-border bg-muted/40 px-2 py-0.5 text-[10px] text-foreground hover:bg-accent"
+                          title={m.relPath ? `一键打开原文件：${m.relPath}` : '查看素材详情'}
+                        >
+                          <span>{(MATERIAL_ROLE_BADGE[m.positioning as MaterialPositioning] ?? MATERIAL_ROLE_BADGE.unassigned).shortLabel}</span>
+                          <span>{m.title}</span>
+                          <ExternalLink className="h-2.5 w-2.5 opacity-60" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      <MaterialDetailDrawer
+        open={Boolean(inspectMaterialId)}
+        materialId={inspectMaterialId}
+        onClose={() => setInspectMaterialId(null)}
+      />
 
       {!debriefOpen ? (
         <div className="mt-3 flex items-center justify-between border-t border-border/60 pt-2.5">

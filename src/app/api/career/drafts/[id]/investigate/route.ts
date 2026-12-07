@@ -15,6 +15,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       directionId?: string;
       manualFactIds?: string[];
       manualMaterialIds?: string[];
+      rewriteDepth?: 'faithful' | 'enrich' | 'elevate';
       deepReview?: boolean;
       targetFactId?: string;
       clarificationGroup?: string;
@@ -41,6 +42,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         directionId: body.directionId,
         manualFactIds: Array.isArray(body.manualFactIds) ? body.manualFactIds : undefined,
         manualMaterialIds: Array.isArray(body.manualMaterialIds) ? body.manualMaterialIds : undefined,
+        rewriteDepth:
+          body.rewriteDepth === 'enrich' || body.rewriteDepth === 'elevate' ? body.rewriteDepth : undefined,
         deepReview: typeof body.deepReview === 'boolean' ? body.deepReview : undefined,
         targetFactId: body.targetFactId,
         clarificationGroup: body.clarificationGroup,

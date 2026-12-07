@@ -1,11 +1,14 @@
 import type { MaterialPositioning } from '../materials-types';
-import type { DraftClarification, Fact, ProposalClaim, ProposalRiskFlag, Requirement } from '../types';
+import type { DraftClarification, Fact, ProposalClaim, ProposalRiskFlag, Requirement, RewriteDepth } from '../types';
 
 export interface PromptPackStages {
   select?: string;
   clarify?: string;
   rewrite?: string;
   review?: string;
+  depthFaithful?: string;
+  depthEnrich?: string;
+  depthElevate?: string;
 }
 
 export interface PromptWritingGuard {
@@ -51,8 +54,11 @@ export interface ContextMaterialItem {
   summary: string;
   learningNotes: string;
   contentSnippet: string;
+  relPath?: string;
   domains: string[];
-  matchedBy?: 'jd_recommend' | 'manual';
+  linkedGroups?: string[];
+  linkedFactIds?: string[];
+  matchedBy?: 'linked_fact' | 'linked_group' | 'jd_recommend' | 'manual';
   matchScore?: number;
   matchReasons?: string[];
 }
@@ -82,6 +88,8 @@ export interface InvestigatePrepareResult {
   expandedTerms: string[];
   clarifications: DraftClarification[];
   skeleton: ResumeSkeleton;
+  recommendedDepth?: RewriteDepth;
+  depthRecommendationReason?: string;
 }
 
 export type InvestigateRunResult =
@@ -89,6 +97,9 @@ export type InvestigateRunResult =
       status: 'proposal';
       proposalId: string;
       note: string;
+      rewriteDepth?: RewriteDepth;
+      elaboratedPoints?: string[];
+      defenseTip?: string;
       claims: ProposalClaim[];
       riskFlags: ProposalRiskFlag[];
       usedMaterials: Array<{ id: string; title: string; positioning: string }>;

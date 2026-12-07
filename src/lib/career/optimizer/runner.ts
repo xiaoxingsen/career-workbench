@@ -27,6 +27,7 @@ import type {
   ProposalRiskFlag,
   ProposalStyle,
   Requirement,
+  RewriteDepth,
   RewriteProposal,
 } from '../types';
 
@@ -70,6 +71,21 @@ function normalizeClaims(rawClaims: unknown): ProposalClaim[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+function normalizeElaboratedPoints(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items = raw
+    .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    .map((x) => x.trim().slice(0, 180))
+    .slice(0, 6);
+  return items.length > 0 ? items : undefined;
+}
+
+function normalizeDefenseTip(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().slice(0, 420);
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export interface FastOptimizeInput {
   userId: string;
   model?: LanguageModel;
@@ -85,6 +101,8 @@ export interface FastOptimizeInput {
   jobLabel?: string;
   style?: ProposalStyle;
   styleHint?: string;
+  rewriteDepth?: RewriteDepth;
+  autoLinkMaterials?: boolean;
   customInstruction?: string;
   deepReview?: boolean;
   includeGlobalSkeleton?: boolean;
@@ -97,9 +115,12 @@ export interface FastOptimizeResult {
   estimatedChars?: number;
   promptPackId: string;
   promptPackName: string;
+  rewriteDepth: RewriteDepth;
   original: string;
   suggested: string;
   reason: string;
+  elaboratedPoints?: string[];
+  defenseTip?: string;
   reviewerCritique?: string;
   interviewQuestion?: string;
   draftBeforeReview?: string;
@@ -111,6 +132,7 @@ export interface FastOptimizeResult {
 }
 
 export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOptimizeResult> {
+  const rewriteDepth: RewriteDepth = input.rewriteDepth ?? 'faithful';
   const pack: EffectivePromptPack = await resolveEffectivePromptPack(
     input.userId,
     input.promptPackId,
@@ -135,7 +157,14 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
   const materials: ContextMaterialItem[] = await loadSelectedMaterials(
     input.userId,
     input.materialIds ?? [],
-    effectivePack.options.maxMaterials,
+    Math.max(effectivePack.options.maxMaterials, 6),
+    input.autoLinkMaterials === false
+      ? { queryText: `${input.targetFact.text} ${input.jdText ?? ''}` }
+      : {
+          queryText: `${input.targetFact.text} ${input.jdText ?? ''}`,
+          autoLinkGroup: input.targetFact.group,
+          autoLinkFactId: input.targetFact.id,
+        },
   );
 
   const prompt = assembleRewritePrompt({
@@ -151,6 +180,7 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
     jobLabel: input.jobLabel,
     customInstruction: input.customInstruction,
     styleHint: input.styleHint,
+    rewriteDepth,
   });
 
   const usedMaterials = materials.map((m) => ({
@@ -165,6 +195,7 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
       estimatedChars: prompt.length,
       promptPackId: effectivePack.id,
       promptPackName: effectivePack.name,
+      rewriteDepth,
       original: input.targetFact.text,
       suggested: input.targetFact.text,
       reason: 'Prompt 预览模式（未消耗模型 Token）',
@@ -192,6 +223,8 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
     parsedFirst && typeof parsedFirst.reason === 'string' && parsedFirst.reason.trim()
       ? parsedFirst.reason.trim().slice(0, 260)
       : effectivePack.description || '已完成优化';
+  let elaboratedPoints = normalizeElaboratedPoints(parsedFirst?.elaboratedPoints);
+  let defenseTip = normalizeDefenseTip(parsedFirst?.defenseTip);
   let interviewQuestion =
     parsedFirst && typeof parsedFirst.interviewQuestion === 'string' && parsedFirst.interviewQuestion.trim()
       ? parsedFirst.interviewQuestion.trim().slice(0, 240)
@@ -216,6 +249,7 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
       jdText: input.jdText,
       jobLabel: input.jobLabel,
       materials,
+      rewriteDepth,
     });
     try {
       const rev = await generateText({
@@ -238,6 +272,8 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
         if (typeof parsedRev.interviewQuestion === 'string' && parsedRev.interviewQuestion.trim()) {
           interviewQuestion = parsedRev.interviewQuestion.trim().slice(0, 240);
         }
+        elaboratedPoints = normalizeElaboratedPoints(parsedRev.elaboratedPoints) ?? elaboratedPoints;
+        defenseTip = normalizeDefenseTip(parsedRev.defenseTip) ?? defenseTip;
       } else {
         reviewerCritique = '双轮审稿未完整返回，已保留初稿供你人工核对。';
       }
@@ -255,10 +291,13 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
     clarifications: input.clarifications,
     materials,
     claims,
+    rewriteDepth,
   });
 
   let retriedForRisk = false;
-  const allowAutoRetry = input.autoRetryOnSevereRisk ?? effectivePack.options.autoRetryOnSevereRisk;
+  // Never auto-retry/discard elaborated content in enrich or elevate depths
+  const allowAutoRetry =
+    rewriteDepth === 'faithful' && (input.autoRetryOnSevereRisk ?? effectivePack.options.autoRetryOnSevereRisk);
   if (allowAutoRetry && hasSevereRisk(riskFlags)) {
     const retryPrompt = assembleRewritePrompt({
       pack: effectivePack,
@@ -273,6 +312,7 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
       jobLabel: input.jobLabel,
       customInstruction: input.customInstruction,
       styleHint: input.styleHint,
+      rewriteDepth,
       retryRisks: riskFlags.map((f) => `${f.label}：${f.detail}`),
     });
     try {
@@ -293,6 +333,7 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
           clarifications: input.clarifications,
           materials,
           claims: nextClaims,
+          rewriteDepth,
         });
         suggested = nextSuggested;
         claims = nextClaims;
@@ -301,6 +342,8 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
         if (typeof parsedRetry.reason === 'string' && parsedRetry.reason.trim()) {
           reason = `${parsedRetry.reason.trim().slice(0, 220)}（已自动纠偏风控）`;
         }
+        elaboratedPoints = normalizeElaboratedPoints(parsedRetry.elaboratedPoints) ?? elaboratedPoints;
+        defenseTip = normalizeDefenseTip(parsedRetry.defenseTip) ?? defenseTip;
         if (typeof parsedRetry.interviewQuestion === 'string' && parsedRetry.interviewQuestion.trim()) {
           interviewQuestion = parsedRetry.interviewQuestion.trim().slice(0, 240);
         }
@@ -318,9 +361,12 @@ export async function runFastOptimize(input: FastOptimizeInput): Promise<FastOpt
   return {
     promptPackId: effectivePack.id,
     promptPackName: effectivePack.name,
+    rewriteDepth,
     original: input.targetFact.text,
     suggested,
     reason,
+    ...(elaboratedPoints ? { elaboratedPoints } : {}),
+    ...(defenseTip ? { defenseTip } : {}),
     ...(reviewerCritique ? { reviewerCritique } : {}),
     ...(interviewQuestion ? { interviewQuestion } : {}),
     ...(draftBeforeReview ? { draftBeforeReview } : {}),
@@ -357,6 +403,8 @@ export async function prepareInvestigate(
     expandedTerms: ctx.expandedTerms,
     clarifications: draft.overrides.clarifications ?? [],
     skeleton: ctx.skeleton,
+    recommendedDepth: ctx.recommendedDepth,
+    depthRecommendationReason: ctx.depthRecommendationReason,
   };
 }
 
@@ -370,6 +418,7 @@ export async function executeInvestigateRun(input: {
   promptPackId?: string;
   manualFactIds?: string[];
   manualMaterialIds?: string[];
+  rewriteDepth?: RewriteDepth;
   deepReview?: boolean;
   /** When answering a clarification, skip Step 2 selection and jump directly to Step 3 with this targetFactId & answer. */
   answeredClarification?: DraftClarification;
@@ -379,6 +428,7 @@ export async function executeInvestigateRun(input: {
   proposal?: RewriteProposal;
   usedMaterials: Array<{ id: string; title: string; positioning: string }>;
 }> {
+  const rewriteDepth: RewriteDepth = input.rewriteDepth ?? 'faithful';
   const pack = await resolveEffectivePromptPack(input.userId, input.promptPackId, input.direction?.key);
   const prep = await prepareInvestigationContext(input.userId, input.draft, input.requirement, {
     masterFacts: input.masterFacts,
@@ -405,104 +455,111 @@ export async function executeInvestigateRun(input: {
 
   if (!input.answeredClarification) {
     if (prep.personalCandidates.length === 0) {
-      return {
-        outcome: {
-          status: 'gap',
-          note: '个人母简历及补充材料中暂未找到对应经历（仅参考素材无法直接充当个人业绩）。',
-          missingConcepts: input.requirement.concepts.slice(0, 6),
-          suggestedAction: prep.materialCandidates.length > 0 ? 'draft_study' : 'learn_skill',
-          recommendedMaterialIds: prep.materialCandidates.map((m) => m.id),
-        },
-        usedMaterials,
-      };
-    }
+      const fallbackSkeleton =
+        rewriteDepth === 'elevate' && prep.materialCandidates.length > 0
+          ? allPoolFacts.find((f) => f.kind === 'bullet' && !['求职意向', '补充说明'].includes(f.section))
+          : undefined;
+      if (!fallbackSkeleton) {
+        return {
+          outcome: {
+            status: 'gap',
+            note: '个人母简历及补充材料中暂未找到对应经历（仅参考素材无法直接充当个人业绩）。',
+            missingConcepts: input.requirement.concepts.slice(0, 6),
+            suggestedAction: prep.materialCandidates.length > 0 ? 'draft_study' : 'learn_skill',
+            recommendedMaterialIds: prep.materialCandidates.map((m) => m.id),
+          },
+          usedMaterials,
+        };
+      }
+      targetFactId = fallbackSkeleton.id;
+    } else {
+      const selectPrompt = assembleInvestigateSelectPrompt({
+        pack,
+        requirement: input.requirement,
+        personalCandidates: prep.personalCandidates,
+        materialCandidates: prep.materialCandidates,
+        clarifications,
+        jobLabel: `${input.draft.company} · ${input.draft.jobTitle}`,
+        directionKey: input.direction?.key,
+      });
 
-    const selectPrompt = assembleInvestigateSelectPrompt({
-      pack,
-      requirement: input.requirement,
-      personalCandidates: prep.personalCandidates,
-      materialCandidates: prep.materialCandidates,
-      clarifications,
-      jobLabel: `${input.draft.company} · ${input.draft.jobTitle}`,
-      directionKey: input.direction?.key,
-    });
+      const selectRes = await generateText({
+        model: input.model,
+        prompt: selectPrompt,
+        abortSignal: AbortSignal.timeout(35000),
+      });
+      const decisionObj = parseJsonObject(selectRes.text);
+      const decision =
+        decisionObj?.decision === 'needs_clarify' || decisionObj?.decision === 'gap'
+          ? decisionObj.decision
+          : 'ready';
 
-    const selectRes = await generateText({
-      model: input.model,
-      prompt: selectPrompt,
-      abortSignal: AbortSignal.timeout(35000),
-    });
-    const decisionObj = parseJsonObject(selectRes.text);
-    const decision =
-      decisionObj?.decision === 'needs_clarify' || decisionObj?.decision === 'gap'
-        ? decisionObj.decision
-        : 'ready';
+      if (decision === 'gap' && !(rewriteDepth === 'elevate' && prep.materialCandidates.length > 0)) {
+        const missingConcepts = Array.isArray(decisionObj?.missingConcepts)
+          ? decisionObj.missingConcepts.filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 6)
+          : input.requirement.concepts.slice(0, 6);
+        return {
+          outcome: {
+            status: 'gap',
+            note:
+              typeof decisionObj?.note === 'string' && decisionObj.note.trim()
+                ? decisionObj.note.trim()
+                : '个人库中暂无足以支撑该条要求的真实经历依据，建议保留缺口或先到「技能成长」补足。',
+            missingConcepts,
+            suggestedAction: prep.materialCandidates.length > 0 ? 'draft_study' : 'learn_skill',
+            recommendedMaterialIds: prep.materialCandidates.map((m) => m.id),
+          },
+          usedMaterials,
+        };
+      }
 
-    if (decision === 'gap') {
-      const missingConcepts = Array.isArray(decisionObj?.missingConcepts)
-        ? decisionObj.missingConcepts.filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 6)
-        : input.requirement.concepts.slice(0, 6);
-      return {
-        outcome: {
-          status: 'gap',
-          note:
-            typeof decisionObj?.note === 'string' && decisionObj.note.trim()
-              ? decisionObj.note.trim()
-              : '个人库中暂无足以支撑该条要求的真实经历依据，建议保留缺口或先到「技能成长」补足。',
-          missingConcepts,
-          suggestedAction: prep.materialCandidates.length > 0 ? 'draft_study' : 'learn_skill',
-          recommendedMaterialIds: prep.materialCandidates.map((m) => m.id),
-        },
-        usedMaterials,
-      };
-    }
+      if (decision === 'needs_clarify' && typeof decisionObj?.question === 'string' && decisionObj.question.trim()) {
+        const chosenId =
+          typeof decisionObj.targetFactId === 'string' &&
+          prep.personalCandidates.some((c) => c.factId === decisionObj.targetFactId)
+            ? decisionObj.targetFactId
+            : prep.personalCandidates[0]?.factId;
+        const chosenCand = prep.personalCandidates.find((c) => c.factId === chosenId);
+        const suggestedMetrics = Array.isArray(decisionObj.suggestedMetrics)
+          ? decisionObj.suggestedMetrics.filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 4)
+          : undefined;
 
-    if (decision === 'needs_clarify' && typeof decisionObj?.question === 'string' && decisionObj.question.trim()) {
-      const chosenId =
-        typeof decisionObj.targetFactId === 'string' &&
-        prep.personalCandidates.some((c) => c.factId === decisionObj.targetFactId)
+        return {
+          outcome: {
+            status: 'needs_clarify',
+            note:
+              typeof decisionObj.note === 'string' && decisionObj.note.trim()
+                ? decisionObj.note.trim()
+                : '找到相关经历，但缺少 1 个决定写法的关键事实，请先核实确认。',
+            clarification: {
+              requirementId: input.requirement.id,
+              group:
+                typeof decisionObj.questionGroup === 'string' && decisionObj.questionGroup.trim()
+                  ? decisionObj.questionGroup.trim()
+                  : chosenCand?.group ?? '目标经历',
+              question: decisionObj.question.trim().slice(0, 260),
+              reason:
+                typeof decisionObj.questionReason === 'string' && decisionObj.questionReason.trim()
+                  ? decisionObj.questionReason.trim().slice(0, 200)
+                  : '该信息决定职责边界与交付阶段写法',
+              targetFactId: chosenId,
+              suggestedMetrics,
+            },
+          },
+          usedMaterials,
+        };
+      }
+
+      targetFactId =
+        typeof decisionObj?.targetFactId === 'string' &&
+        allPoolFacts.some((f) => f.id === decisionObj.targetFactId)
           ? decisionObj.targetFactId
           : prep.personalCandidates[0]?.factId;
-      const chosenCand = prep.personalCandidates.find((c) => c.factId === chosenId);
-      const suggestedMetrics = Array.isArray(decisionObj.suggestedMetrics)
-        ? decisionObj.suggestedMetrics.filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 4)
-        : undefined;
 
-      return {
-        outcome: {
-          status: 'needs_clarify',
-          note:
-            typeof decisionObj.note === 'string' && decisionObj.note.trim()
-              ? decisionObj.note.trim()
-              : '找到相关经历，但缺少 1 个决定写法的关键事实，请先核实确认。',
-          clarification: {
-            requirementId: input.requirement.id,
-            group:
-              typeof decisionObj.questionGroup === 'string' && decisionObj.questionGroup.trim()
-                ? decisionObj.questionGroup.trim()
-                : chosenCand?.group ?? '目标经历',
-            question: decisionObj.question.trim().slice(0, 260),
-            reason:
-              typeof decisionObj.questionReason === 'string' && decisionObj.questionReason.trim()
-                ? decisionObj.questionReason.trim().slice(0, 200)
-                : '该信息决定职责边界与交付阶段写法',
-            targetFactId: chosenId,
-            suggestedMetrics,
-          },
-        },
-        usedMaterials,
-      };
+      supportingFactIds = Array.isArray(decisionObj?.supportingFactIds)
+        ? decisionObj.supportingFactIds.filter((id): id is string => typeof id === 'string' && id !== targetFactId)
+        : [];
     }
-
-    targetFactId =
-      typeof decisionObj?.targetFactId === 'string' &&
-      allPoolFacts.some((f) => f.id === decisionObj.targetFactId)
-        ? decisionObj.targetFactId
-        : prep.personalCandidates[0]?.factId;
-
-    supportingFactIds = Array.isArray(decisionObj?.supportingFactIds)
-      ? decisionObj.supportingFactIds.filter((id): id is string => typeof id === 'string' && id !== targetFactId)
-      : [];
   }
 
   const targetFact =
@@ -539,6 +596,7 @@ export async function executeInvestigateRun(input: {
     direction: input.direction,
     jdText: input.requirement.text,
     jobLabel: `${input.draft.company} · ${input.draft.jobTitle}`,
+    rewriteDepth,
     deepReview: input.deepReview,
   });
 
@@ -547,11 +605,14 @@ export async function executeInvestigateRun(input: {
     factId: targetFact.id,
     requirementId: input.requirement.id,
     style: 'investigate',
+    rewriteDepth: fastOut.rewriteDepth,
     section: targetFact.section,
     group: targetFact.group,
     original: targetFact.text,
     suggested: fastOut.suggested,
     reason: fastOut.reason,
+    ...(fastOut.elaboratedPoints ? { elaboratedPoints: fastOut.elaboratedPoints } : {}),
+    ...(fastOut.defenseTip ? { defenseTip: fastOut.defenseTip } : {}),
     ...(fastOut.reviewerCritique ? { reviewerCritique: fastOut.reviewerCritique } : {}),
     ...(fastOut.interviewQuestion ? { interviewQuestion: fastOut.interviewQuestion } : {}),
     ...(fastOut.claims ? { claims: fastOut.claims } : {}),
@@ -567,9 +628,17 @@ export async function executeInvestigateRun(input: {
     outcome: {
       status: 'proposal',
       proposalId: proposal.id,
-      note: fastOut.retriedForRisk
-        ? '已基于查证证据生成提案，并完成风控自动纠偏，请人工核对后采纳'
-        : '已基于查证证据生成主张级改写提案，请核对依据后采纳',
+      rewriteDepth: fastOut.rewriteDepth,
+      note:
+        fastOut.rewriteDepth === 'elevate'
+          ? '已按【3档·升维重构】嫁接蓝本机制并生成圆场底牌，请核填任何占位符并牢记应答口径后采纳'
+          : fastOut.rewriteDepth === 'enrich'
+            ? '已按【2档·素材扩写】结合原档补全细节，请核对后采纳'
+            : fastOut.retriedForRisk
+              ? '已基于查证证据生成提案，并完成风控自动纠偏，请人工核对后采纳'
+              : '已基于查证证据生成主张级改写提案，请核对依据后采纳',
+      ...(fastOut.elaboratedPoints ? { elaboratedPoints: fastOut.elaboratedPoints } : {}),
+      ...(fastOut.defenseTip ? { defenseTip: fastOut.defenseTip } : {}),
       claims: fastOut.claims ?? [],
       riskFlags: fastOut.riskFlags,
       usedMaterials: fastOut.usedMaterials,

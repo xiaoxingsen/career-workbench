@@ -32,6 +32,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       learningNotes: typeof body.learningNotes === 'string' ? body.learningNotes : undefined,
       positioning: typeof body.positioning === 'string' ? (body.positioning as MaterialPositioning) : undefined,
       pmTracks: Array.isArray(body.pmTracks) ? body.pmTracks.map(String) : undefined,
+      linkedGroups: Array.isArray(body.linkedGroups) ? body.linkedGroups.map(String) : undefined,
+      linkedFactIds: Array.isArray(body.linkedFactIds) ? body.linkedFactIds.map(String) : undefined,
     });
     return NextResponse.json(updated);
   } catch (error) {

@@ -22,7 +22,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
             text: body.focusBullet.text.trim(),
           }
         : undefined;
-    return NextResponse.json(await service.startDraftInterview(userId, id, interviewers, focusBullet), { status: 201 });
+    const focusStretch = body.focusStretch !== false;
+    return NextResponse.json(await service.startDraftInterview(userId, id, interviewers, focusBullet, { focusStretch }), { status: 201 });
   } catch (error) {
     return failure(error);
   }

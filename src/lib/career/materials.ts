@@ -77,6 +77,10 @@ function rowToDirection(row: Record<string, unknown>): TargetDirectionView {
 function rowToMaterial(row: Record<string, unknown>): ReferenceMaterialView {
   const statusRaw = String(row.status ?? 'pool') as MaterialStatus;
   const posRaw = String(row.positioning ?? 'unassigned') as MaterialPositioning;
+  const legacyFactId = String(row.linkedFactId ?? '').trim();
+  const rawFactIds = cleanStringList(row.linkedFactIds);
+  const linkedFactIds =
+    legacyFactId && !rawFactIds.includes(legacyFactId) ? [legacyFactId, ...rawFactIds] : rawFactIds;
   return {
     id: String(row.id),
     externalId: String(row.externalId ?? ''),
@@ -95,7 +99,9 @@ function rowToMaterial(row: Record<string, unknown>): ReferenceMaterialView {
     learningNotes: String(row.learningNotes ?? ''),
     positioning: VALID_POSITIONINGS.has(posRaw) ? posRaw : 'unassigned',
     linkedSkillId: row.linkedSkillId ? String(row.linkedSkillId) : null,
-    linkedFactId: String(row.linkedFactId ?? ''),
+    linkedFactId: legacyFactId,
+    linkedGroups: cleanStringList(row.linkedGroups),
+    linkedFactIds,
     updatedAt: toIsoString(row.updatedAt),
   };
 }
@@ -116,7 +122,7 @@ export async function listTargetDirections(userId: string): Promise<TargetDirect
   }
 
   const now = new Date();
-  db.transaction((tx: any) => {
+  db.transaction((tx: { insert: typeof db.insert; update: typeof db.update }) => {
     for (const preset of BUILTIN_DIRECTION_PRESETS) {
       tx.insert(careerTargetDirections)
         .values({
@@ -365,7 +371,7 @@ export async function importReferenceMaterials(
   const CHUNK_SIZE = 400;
   for (let start = 0; start < rawItems.length; start += CHUNK_SIZE) {
     const chunk = rawItems.slice(start, start + CHUNK_SIZE);
-    db.transaction((tx: any) => {
+    db.transaction((tx: { insert: typeof db.insert; update: typeof db.update }) => {
       for (const raw of chunk) {
         const norm = normalizeRawMaterial(raw);
         if (!norm.title) {
@@ -571,6 +577,8 @@ export async function updateReferenceMaterial(
     learningNotes?: string;
     positioning?: MaterialPositioning;
     pmTracks?: string[];
+    linkedGroups?: string[];
+    linkedFactIds?: string[];
   },
 ): Promise<ReferenceMaterialView> {
   await dbReady;
@@ -588,6 +596,8 @@ export async function updateReferenceMaterial(
     throw Object.assign(new Error('无效的转化定位'), { status: 400 });
   }
 
+  const nextLinkedFactIds =
+    patch.linkedFactIds !== undefined ? cleanStringList(patch.linkedFactIds) : undefined;
   await db
     .update(careerReferenceMaterials)
     .set({
@@ -595,6 +605,13 @@ export async function updateReferenceMaterial(
       learningNotes: patch.learningNotes !== undefined ? patch.learningNotes : found.learningNotes,
       positioning: patch.positioning ?? found.positioning,
       pmTracks: patch.pmTracks !== undefined ? cleanStringList(patch.pmTracks) : found.pmTracks,
+      linkedGroups: patch.linkedGroups !== undefined ? cleanStringList(patch.linkedGroups) : found.linkedGroups,
+      ...(nextLinkedFactIds !== undefined
+        ? {
+            linkedFactIds: nextLinkedFactIds,
+            linkedFactId: nextLinkedFactIds[0] ?? '',
+          }
+        : {}),
       updatedAt: new Date(),
     })
     .where(and(eq(careerReferenceMaterials.id, id), eq(careerReferenceMaterials.userId, userId)));
@@ -605,6 +622,28 @@ export async function updateReferenceMaterial(
     .where(eq(careerReferenceMaterials.id, id))
     .limit(1)) as Array<Record<string, unknown>>;
   return rowToMaterial(updated);
+}
+
+/** Lists active materials explicitly bound to a master experience group and/or single factId. */
+export async function listMaterialsLinkedToTarget(
+  userId: string,
+  target: { group?: string; factId?: string },
+): Promise<ReferenceMaterialView[]> {
+  await dbReady;
+  const rows = (await db
+    .select()
+    .from(careerReferenceMaterials)
+    .where(eq(careerReferenceMaterials.userId, userId))) as Array<Record<string, unknown>>;
+  const all = rows.map(rowToMaterial).filter((m) => m.status !== 'archived');
+  const normGroup = target.group ? normalize(target.group) : '';
+  const targetFactId = target.factId?.trim() ?? '';
+  return all.filter((m) => {
+    const factMatch = Boolean(targetFactId && (m.linkedFactIds.includes(targetFactId) || m.linkedFactId === targetFactId));
+    const groupMatch = Boolean(
+      normGroup && m.linkedGroups.some((g) => normalize(g) === normGroup),
+    );
+    return factMatch || groupMatch;
+  });
 }
 
 export async function deleteReferenceMaterial(userId: string, id: string): Promise<void> {

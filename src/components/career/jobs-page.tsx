@@ -369,7 +369,7 @@ export function JobsPage() {
                             >
                               记入投递台账
                             </Button>
-                            <InterviewStarter finalId={item.id} />
+                            <InterviewStarter finalId={item.id} stretchCount={item.stretchCount ?? 0} />
                             <Button
                               variant="ghost"
                               size="xs"

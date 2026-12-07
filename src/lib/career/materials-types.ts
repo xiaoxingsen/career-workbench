@@ -118,6 +118,40 @@ export const MATERIAL_POSITIONING_META: Record<
   },
 };
 
+export const MATERIAL_ROLE_BADGE: Record<
+  MaterialPositioning,
+  { label: string; shortLabel: string; icon: string; badgeClass: string; desc: string }
+> = {
+  verified_work: {
+    label: '📘 项目原档',
+    shortLabel: '📘原档',
+    icon: '📘',
+    badgeClass: 'border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-900 dark:bg-sky-950/60 dark:text-sky-200',
+    desc: '本人亲历项目的底稿/周报/PRD/数据表（水下真实细节，可用于 2 档扩写）',
+  },
+  domain_study: {
+    label: '📙 升维蓝本',
+    shortLabel: '📙蓝本',
+    icon: '📙',
+    badgeClass: 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200',
+    desc: '公司内训/标杆方案/行业拆解（可借术语或在 3 档升维重构嫁接机制）',
+  },
+  portfolio_case: {
+    label: '📙 升维蓝本',
+    shortLabel: '📙蓝本',
+    icon: '📙',
+    badgeClass: 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200',
+    desc: '方案作品集蓝本（可借机制设计或在 3 档升维重构嫁接闭环）',
+  },
+  unassigned: {
+    label: '📄 未定性素材',
+    shortLabel: '📄待定',
+    icon: '📄',
+    badgeClass: 'border-zinc-200 bg-zinc-50 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300',
+    desc: '尚未指定为原档或蓝本，仅作背景参考词典',
+  },
+};
+
 export interface ReferenceMaterialView {
   id: string;
   externalId: string;
@@ -137,6 +171,8 @@ export interface ReferenceMaterialView {
   positioning: MaterialPositioning;
   linkedSkillId: string | null;
   linkedFactId: string;
+  linkedGroups: string[];
+  linkedFactIds: string[];
   updatedAt: string;
 }
 

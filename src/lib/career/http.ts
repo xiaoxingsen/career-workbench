@@ -15,13 +15,20 @@ export const unauthorized = () => NextResponse.json({ error: 'Unauthorized' }, {
 /** Errors carry their own status when they are about the request; everything else is a 400 with the reason. */
 export function failure(error: unknown) {
   if (error instanceof Error && 'status' in error && typeof (error as { status?: unknown }).status === 'number') {
-    const typed = error as Error & { status: number; serverRevision?: number; code?: string; unconfirmedItems?: unknown[] };
+    const typed = error as Error & {
+      status: number;
+      serverRevision?: number;
+      code?: string;
+      unconfirmedItems?: unknown[];
+      unfilledPlaceholders?: unknown[];
+    };
     return NextResponse.json(
       {
         error: typed.message,
         ...(typed.serverRevision !== undefined ? { serverRevision: typed.serverRevision } : {}),
         ...(typed.code !== undefined ? { code: typed.code } : {}),
         ...(typed.unconfirmedItems !== undefined ? { unconfirmedItems: typed.unconfirmedItems } : {}),
+        ...(typed.unfilledPlaceholders !== undefined ? { unfilledPlaceholders: typed.unfilledPlaceholders } : {}),
       },
       { status: typed.status },
     );

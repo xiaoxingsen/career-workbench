@@ -14,11 +14,13 @@ export async function POST(request: NextRequest) {
     if (!userId) return unauthorized();
     const body = (await request.json().catch(() => ({}))) as {
       baseRevision?: unknown;
-      items?: Array<{ section?: unknown; group?: unknown; text?: unknown; kind?: unknown }>;
+      items?: Array<{ section?: unknown; group?: unknown; text?: unknown; kind?: unknown; provisional?: unknown; note?: unknown }>;
       section?: unknown;
       group?: unknown;
       text?: unknown;
       kind?: unknown;
+      provisional?: unknown;
+      note?: unknown;
     };
 
     if (Array.isArray(body.items)) {
@@ -27,6 +29,8 @@ export async function POST(request: NextRequest) {
         group: typeof item?.group === 'string' ? item.group : undefined,
         text: String(item?.text ?? ''),
         kind: parseKind(item?.kind),
+        provisional: item?.provisional === true,
+        note: typeof item?.note === 'string' ? item.note : undefined,
       }));
       return NextResponse.json(
         await service.appendParagraphs(userId, {
@@ -44,6 +48,8 @@ export async function POST(request: NextRequest) {
         group: String(body.group ?? ''),
         text: String(body.text ?? ''),
         kind: parseKind(body.kind) ?? 'bullet',
+        provisional: body.provisional === true,
+        note: typeof body.note === 'string' ? body.note : undefined,
       }),
       { status: 201 },
     );

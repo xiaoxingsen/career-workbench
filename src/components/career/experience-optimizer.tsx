@@ -1,15 +1,71 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Sparkles, RefreshCw, Check, X, Plus, Layers, ShieldAlert, MessageSquareText, SlidersHorizontal, Download, Upload, Copy } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { hasModel, modelHeaders, post, request } from '@/lib/career/client';
-import { BUILTIN_DIRECTION_PRESETS, type TargetDirectionView } from '@/lib/career/materials-types';
+import { BUILTIN_DIRECTION_PRESETS, MATERIAL_ROLE_BADGE, type MaterialPositioning, type TargetDirectionView } from '@/lib/career/materials-types';
+import { REWRITE_DEPTH_PRESETS } from '@/lib/career/optimizer/pm-rubric';
 import type { PromptPackView } from '@/lib/career/optimizer/types';
-import type { Fact, ProposalRiskFlag } from '@/lib/career/types';
+import type { Fact, ProposalRiskFlag, RewriteDepth } from '@/lib/career/types';
 import { ContextPickerDrawer, type ContextPickerFactOption } from './context-picker-drawer';
+
+const DEPTH_KEYS: RewriteDepth[] = ['faithful', 'enrich', 'elevate'];
+
+export function RewriteDepthSelector(props: {
+  value: RewriteDepth;
+  onChange: (depth: RewriteDepth) => void;
+  disabled?: boolean;
+  compact?: boolean;
+  recommendedDepth?: RewriteDepth;
+}) {
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-[11px] font-medium text-zinc-600 dark:text-zinc-300">润色力度：</span>
+        {DEPTH_KEYS.map((key) => {
+          const preset = REWRITE_DEPTH_PRESETS[key];
+          const active = props.value === key;
+          const isRec = props.recommendedDepth === key;
+          const activeColor =
+            key === 'elevate'
+              ? 'border-amber-600 bg-amber-500 text-white'
+              : key === 'enrich'
+                ? 'border-sky-600 bg-sky-600 text-white'
+                : 'border-emerald-600 bg-emerald-600 text-white';
+          const idleColor =
+            key === 'elevate'
+              ? 'border-amber-200 bg-amber-50/70 text-amber-800 hover:bg-amber-100 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300'
+              : key === 'enrich'
+                ? 'border-sky-200 bg-sky-50/70 text-sky-800 hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-300'
+                : 'border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300';
+          return (
+            <button
+              key={key}
+              type="button"
+              disabled={props.disabled}
+              title={preset.hint}
+              onClick={() => props.onChange(key)}
+              className={`inline-flex items-center gap-1 rounded-full border font-medium transition ${
+                props.compact ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-[11px]'
+              } ${active ? activeColor : idleColor}`}
+            >
+              <span>{preset.label}</span>
+              {isRec && <span className="rounded bg-white/30 px-1 text-[9px]">推荐</span>}
+            </button>
+          );
+        })}
+      </div>
+      {!props.compact && (
+        <p className="text-[10px] text-zinc-500 dark:text-zinc-400">
+          {REWRITE_DEPTH_PRESETS[props.value].hint}
+        </p>
+      )}
+    </div>
+  );
+}
 
 export type OptimizeStyle = 'natural' | 'result' | 'star' | 'senior' | 'concise' | 'custom';
 
@@ -84,21 +140,63 @@ function loadCustomStyles(): CustomStyleStored[] {
   }
 }
 
+const EMPTY_CUSTOM_STYLES: CustomStyleStored[] = [];
+let customStylesCacheRaw: string | null = null;
+let customStylesCacheParsed: CustomStyleStored[] = EMPTY_CUSTOM_STYLES;
+let customStyleListeners: Array<() => void> = [];
+
+function emitCustomStylesChange() {
+  for (const listener of customStyleListeners) listener();
+}
+
+function subscribeCustomStyles(listener: () => void) {
+  customStyleListeners.push(listener);
+  return () => {
+    customStyleListeners = customStyleListeners.filter((l) => l !== listener);
+  };
+}
+
+function getCustomStylesSnapshot(): CustomStyleStored[] {
+  if (typeof window === 'undefined') return EMPTY_CUSTOM_STYLES;
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_STYLES_KEY);
+    if (raw === customStylesCacheRaw) return customStylesCacheParsed;
+    customStylesCacheRaw = raw;
+    customStylesCacheParsed = loadCustomStyles();
+    return customStylesCacheParsed;
+  } catch {
+    return EMPTY_CUSTOM_STYLES;
+  }
+}
+
 function saveCustomStyles(items: CustomStyleStored[]) {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(CUSTOM_STYLES_KEY, JSON.stringify(items.slice(0, 20)));
+    const next = items.slice(0, 20);
+    const json = JSON.stringify(next);
+    window.localStorage.setItem(CUSTOM_STYLES_KEY, json);
+    customStylesCacheRaw = json;
+    customStylesCacheParsed = next;
+    emitCustomStylesChange();
   } catch {
     // ignore storage quota errors
   }
 }
 
 function useOptimizeStyles() {
-  const [customStyles, setCustomStyles] = useState<CustomStyleStored[]>([]);
-
-  useEffect(() => {
-    setCustomStyles(loadCustomStyles());
-  }, []);
+  const customStyles = useSyncExternalStore(
+    subscribeCustomStyles,
+    getCustomStylesSnapshot,
+    () => EMPTY_CUSTOM_STYLES,
+  );
+  const setCustomStyles = useCallback(
+    (updater: CustomStyleStored[] | ((prev: CustomStyleStored[]) => CustomStyleStored[])) => {
+      const current = getCustomStylesSnapshot();
+      const next = typeof updater === 'function' ? updater(current) : updater;
+      saveCustomStyles(next);
+    },
+    [],
+  );
 
   const options: StyleOption[] = [
     ...BUILTIN_STYLES,
@@ -248,6 +346,9 @@ function useTargetDirections() {
 function OptimizeStyleBar(props: {
   options: StyleOption[];
   selectedOption: StyleOption;
+  rewriteDepth: RewriteDepth;
+  onChangeRewriteDepth: (depth: RewriteDepth) => void;
+  isMasterContext?: boolean;
   extraInstruction: string;
   directions: DirectionChoice[];
   directionId: string;
@@ -255,8 +356,8 @@ function OptimizeStyleBar(props: {
   loading: boolean;
   disabled: boolean;
   hasResult: boolean;
-  onSelect: (option: StyleOption) => void;
-  onSelectWithoutRun: (optionId: string) => void;
+  settingsChanged: boolean;
+  onSelect: (optionId: string) => void;
   onChangeExtra: (value: string) => void;
   onChangeDirection: (id: string) => void;
   onChangeDeepReview: (checked: boolean) => void;
@@ -271,20 +372,46 @@ function OptimizeStyleBar(props: {
   const [manageOpen, setManageOpen] = useState(false);
   const [newLabel, setNewLabel] = useState('');
   const [newInst, setNewInst] = useState('');
-  const [editLabel, setEditLabel] = useState('');
-  const [editInst, setEditInst] = useState('');
+  const [draftEdits, setDraftEdits] = useState<Record<string, { label: string; inst: string }>>({});
   const [ruleNotice, setRuleNotice] = useState('');
   const importRef = useRef<HTMLInputElement>(null);
 
   const selectedDir = props.directions.find((d) => d.id === props.directionId);
-
-  useEffect(() => {
-    setEditLabel(props.selectedOption.label);
-    setEditInst(props.selectedOption.promptText);
-  }, [props.selectedOption.id, props.selectedOption.label, props.selectedOption.promptText]);
+  const editLabel = draftEdits[props.selectedOption.id]?.label ?? props.selectedOption.label;
+  const editInst = draftEdits[props.selectedOption.id]?.inst ?? props.selectedOption.promptText;
+  const setEditLabel = (label: string) =>
+    setDraftEdits((prev) => ({
+      ...prev,
+      [props.selectedOption.id]: {
+        label,
+        inst: prev[props.selectedOption.id]?.inst ?? props.selectedOption.promptText,
+      },
+    }));
+  const setEditInst = (inst: string) =>
+    setDraftEdits((prev) => ({
+      ...prev,
+      [props.selectedOption.id]: {
+        label: prev[props.selectedOption.id]?.label ?? props.selectedOption.label,
+        inst,
+      },
+    }));
 
   return (
     <div className="mt-2 space-y-2">
+      {/* Orthogonal 3-Tier Depth Selector */}
+      <div className="rounded-lg border border-zinc-200/80 bg-white/90 px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-950/70">
+        <RewriteDepthSelector
+          value={props.rewriteDepth}
+          onChange={props.onChangeRewriteDepth}
+          disabled={props.loading || props.disabled}
+        />
+        {props.isMasterContext && props.rewriteDepth === 'elevate' && (
+          <p className="mt-1 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+            母简历真相源保护已开启：3档升维重构不可直接覆盖已确认原句，生成后仅可「存为待核准变体 (provisional)」或「复制去岗位草稿」。
+          </p>
+        )}
+      </div>
+
       {/* Archetype / Target Direction & Deep Review */}
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-sky-200/70 bg-white/80 px-2.5 py-1.5 dark:border-sky-900 dark:bg-zinc-950/60">
         <span className="text-[11px] font-medium text-zinc-600 dark:text-zinc-300">目标方向视角：</span>
@@ -332,7 +459,7 @@ function OptimizeStyleBar(props: {
               <button
                 type="button"
                 disabled={props.loading || props.disabled}
-                onClick={() => props.onSelect(item)}
+                onClick={() => props.onSelect(item.id)}
                 title={item.hint}
                 className={`border px-2.5 py-1 text-[11px] font-medium transition ${
                   item.isCustom ? 'rounded-l-full' : 'rounded-full'
@@ -383,12 +510,22 @@ function OptimizeStyleBar(props: {
         <Button
           type="button"
           size="xs"
-          variant="outline"
+          variant={!props.hasResult || props.settingsChanged ? 'default' : 'outline'}
           disabled={props.loading || props.disabled}
           onClick={props.onRunSelected}
         >
-          <RefreshCw className={`mr-1 h-3 w-3 ${props.loading ? 'animate-spin' : ''}`} />
-          {props.loading ? '生成中…' : props.hasResult ? '按当前设置重生成' : '开始优化'}
+          {props.hasResult ? (
+            <RefreshCw className={`mr-1 h-3 w-3 ${props.loading ? 'animate-spin' : ''}`} />
+          ) : (
+            <Sparkles className="mr-1 h-3 w-3" />
+          )}
+          {props.loading
+            ? '生成中…'
+            : !props.hasResult
+              ? '开始生成'
+              : props.settingsChanged
+                ? '按当前设置生成'
+                : '按当前设置重生成'}
         </Button>
       </div>
 
@@ -414,7 +551,7 @@ function OptimizeStyleBar(props: {
             onClick={() => {
               const id = props.onAddCustom(newLabel, newInst);
               if (id) {
-                props.onSelectWithoutRun(id);
+                props.onSelect(id);
                 setNewLabel('');
                 setNewInst('');
                 setAdding(false);
@@ -491,7 +628,7 @@ function OptimizeStyleBar(props: {
                 onClick={() => {
                   const id = props.onAddCustom(`${props.selectedOption.label}·改`, props.selectedOption.promptText);
                   if (id) {
-                    props.onSelectWithoutRun(id);
+                    props.onSelect(id);
                     setRuleNotice('已复制为自定义风格，可直接修改上方规则正文');
                   }
                 }}
@@ -513,6 +650,22 @@ function OptimizeStyleBar(props: {
           className="h-7 bg-white text-xs dark:bg-zinc-950"
         />
       </div>
+
+      {!props.loading && (
+        <p
+          className={`text-[11px] ${
+            props.hasResult && props.settingsChanged
+              ? 'text-amber-700 dark:text-amber-300'
+              : 'text-zinc-500 dark:text-zinc-400'
+          }`}
+        >
+          {props.hasResult && props.settingsChanged
+            ? '配置已调整，点击「按当前设置生成」后才会调用 AI（切换风格不会自动消耗额度）。'
+            : !props.hasResult
+              ? '切换风格与目标方向不会自动调用 AI，确认规则和补充要求后请点击「开始生成」。'
+              : '当前结果已按所选风格生成；如需调整风格或要求，改完后点击「按当前设置生成」。'}
+        </p>
+      )}
     </div>
   );
 }
@@ -521,7 +674,11 @@ interface OptimizeResponse {
   original: string;
   suggested: string;
   style: OptimizeStyle;
+  rewriteDepth?: RewriteDepth;
   reason: string;
+  elaboratedPoints?: string[];
+  defenseTip?: string;
+  usedMaterials?: Array<{ id: string; title: string; positioning: string }>;
   riskFlags: ProposalRiskFlag[];
   reviewerCritique?: string;
   interviewQuestion?: string;
@@ -572,18 +729,26 @@ function useMasterContextFactOptions(excludeText: string): ContextPickerFactOpti
 
 export function ExperienceOptimizer({
   text,
+  factId,
   section,
   group,
   siblingBullets = [],
   backgroundContext,
+  defaultMaterialIds,
+  isMasterContext = false,
+  onSaveProvisional,
   onApply,
   onClose,
 }: {
   text: string;
+  factId?: string;
   section?: string;
   group?: string;
   siblingBullets?: string[];
   backgroundContext?: string;
+  defaultMaterialIds?: string[];
+  isMasterContext?: boolean;
+  onSaveProvisional?: (optimizedText: string, meta?: { defenseTip?: string }) => void | Promise<void>;
   onApply: (optimizedText: string) => void | Promise<void>;
   onClose: () => void;
 }) {
@@ -592,30 +757,48 @@ export function ExperienceOptimizer({
   const promptPacks = usePromptPacksList();
   const availableFacts = useMasterContextFactOptions(text);
   const [selectedId, setSelectedId] = useState<string>('natural');
+  const [rewriteDepth, setRewriteDepth] = useState<RewriteDepth>('faithful');
   const [promptPackId, setPromptPackId] = useState<string>('');
   const [directionId, setDirectionId] = useState<string>('');
   const [deepReview, setDeepReview] = useState(false);
   const [extraInstruction, setExtraInstruction] = useState('');
   const [includeContext, setIncludeContext] = useState(true);
   const [contextFactIds, setContextFactIds] = useState<string[]>([]);
-  const [materialIds, setMaterialIds] = useState<string[]>([]);
+  const [materialIds, setMaterialIds] = useState<string[]>(() => defaultMaterialIds ?? []);
   const [includeGlobalSkeleton, setIncludeGlobalSkeleton] = useState(true);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [copiedNotice, setCopiedNotice] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<OptimizeResponse | null>(null);
+  const [lastRunSignature, setLastRunSignature] = useState<string>('');
 
   const selectedOption = options.find((item) => item.id === selectedId) ?? options[0];
+  const currentSignature = JSON.stringify({
+    selectedId: selectedOption.id,
+    rewriteDepth,
+    directionId,
+    deepReview,
+    extraInstruction: extraInstruction.trim(),
+    promptPackId,
+    includeContext,
+    contextFactIds,
+    materialIds,
+    includeGlobalSkeleton,
+  });
+  const settingsChanged = Boolean(result && lastRunSignature && lastRunSignature !== currentSignature);
 
   function buildPayload(option: StyleOption, previewPromptOnly = false) {
     const combinedCustom = [option.instruction?.trim(), extraInstruction.trim()].filter(Boolean).join('；');
     const dir = directions.find((d) => d.id === directionId);
     return {
       mode: 'single',
+      ...(factId ? { factId } : {}),
       text,
       section,
       group,
       style: option.style,
+      rewriteDepth,
       deepReview,
       ...(promptPackId ? { promptPackId } : {}),
       ...(dir ? { direction: { key: dir.key, name: dir.name, focusKeywords: dir.focusKeywords, prioritySkills: dir.prioritySkills, pitchHint: dir.pitchHint } } : {}),
@@ -641,6 +824,18 @@ export function ExperienceOptimizer({
     setSelectedId(option.id);
     setLoading(true);
     setError('');
+    const runSignature = JSON.stringify({
+      selectedId: option.id,
+      rewriteDepth,
+      directionId,
+      deepReview,
+      extraInstruction: extraInstruction.trim(),
+      promptPackId,
+      includeContext,
+      contextFactIds,
+      materialIds,
+      includeGlobalSkeleton,
+    });
     try {
       const res = await post<OptimizeResponse>(
         '/api/career/master/optimize',
@@ -648,6 +843,7 @@ export function ExperienceOptimizer({
         modelHeaders(),
       );
       setResult(res);
+      setLastRunSignature(runSignature);
     } catch (err) {
       setError(err instanceof Error ? err.message : '优化失败，请检查模型设置');
     } finally {
@@ -729,6 +925,9 @@ export function ExperienceOptimizer({
       <OptimizeStyleBar
         options={options}
         selectedOption={selectedOption}
+        rewriteDepth={rewriteDepth}
+        onChangeRewriteDepth={setRewriteDepth}
+        isMasterContext={isMasterContext}
         extraInstruction={extraInstruction}
         directions={directions}
         directionId={directionId}
@@ -736,8 +935,8 @@ export function ExperienceOptimizer({
         loading={loading}
         disabled={applying}
         hasResult={Boolean(result)}
-        onSelect={(option) => void run(option)}
-        onSelectWithoutRun={setSelectedId}
+        settingsChanged={settingsChanged}
+        onSelect={setSelectedId}
         onChangeExtra={setExtraInstruction}
         onChangeDirection={setDirectionId}
         onChangeDeepReview={setDeepReview}
@@ -757,6 +956,28 @@ export function ExperienceOptimizer({
 
       {result && (
         <div className="mt-2.5 space-y-2 rounded-lg border border-zinc-200 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-950">
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+            <span
+              className={`rounded px-1.5 py-0.5 font-medium ${
+                (result.rewriteDepth ?? rewriteDepth) === 'elevate'
+                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                  : (result.rewriteDepth ?? rewriteDepth) === 'enrich'
+                    ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                    : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+              }`}
+            >
+              {REWRITE_DEPTH_PRESETS[result.rewriteDepth ?? rewriteDepth].label}
+            </span>
+            {result.usedMaterials?.map((m) => (
+              <span
+                key={m.id}
+                className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+              >
+                {(MATERIAL_ROLE_BADGE[m.positioning as MaterialPositioning] ?? MATERIAL_ROLE_BADGE.unassigned).shortLabel} {m.title}
+              </span>
+            ))}
+          </div>
+
           {result.reviewerCritique && (
             <div className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
               <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -769,6 +990,24 @@ export function ExperienceOptimizer({
 
           <div className="text-[11px] text-zinc-500">{result.reason}</div>
           <p className="leading-5 text-zinc-900 dark:text-zinc-100">{result.suggested}</p>
+
+          {result.elaboratedPoints && result.elaboratedPoints.length > 0 && (
+            <div className="rounded-md bg-sky-50/60 px-2.5 py-1.5 text-[11px] text-sky-900 dark:bg-sky-950/30 dark:text-sky-200">
+              <span className="font-semibold">本次补全 / 嫁接要点：</span>
+              <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+                {result.elaboratedPoints.map((pt, i) => (
+                  <li key={i}>{pt}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {result.defenseTip && (
+            <div className="rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+              <span className="font-semibold">圆场底牌（防穿帮口径）：</span>
+              {result.defenseTip}
+            </div>
+          )}
 
           {result.draftBeforeReview && result.draftBeforeReview !== result.suggested && (
             <details className="text-[11px] text-zinc-400">
@@ -793,7 +1032,11 @@ export function ExperienceOptimizer({
                 <span
                   key={flag.code}
                   title={flag.detail}
-                  className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-300"
+                  className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                    flag.code === 'placeholder_unfilled'
+                      ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-300'
+                      : 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-300'
+                  }`}
                 >
                   {flag.label}
                 </span>
@@ -801,26 +1044,67 @@ export function ExperienceOptimizer({
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-2 pt-1">
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
             <Button type="button" size="xs" variant="ghost" onClick={onClose} disabled={applying}>
               取消
             </Button>
-            <Button
-              type="button"
-              size="xs"
-              disabled={applying}
-              onClick={async () => {
-                setApplying(true);
-                try {
-                  await onApply(result.suggested);
-                } finally {
-                  setApplying(false);
-                }
-              }}
-            >
-              <Check className="mr-1 h-3 w-3" />
-              {applying ? '保存中…' : '采用这句话'}
-            </Button>
+            {isMasterContext && (result.rewriteDepth ?? rewriteDepth) === 'elevate' ? (
+              <>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={applying}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(result.suggested);
+                      setCopiedNotice(true);
+                      setTimeout(() => setCopiedNotice(false), 2000);
+                    } catch {
+                      // fallback ignored
+                    }
+                  }}
+                >
+                  <Copy className="mr-1 h-3 w-3" />
+                  {copiedNotice ? '已复制文案' : '仅复制文案（去岗位草稿用）'}
+                </Button>
+                {onSaveProvisional && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={applying}
+                    onClick={async () => {
+                      setApplying(true);
+                      try {
+                        await onSaveProvisional(result.suggested, { defenseTip: result.defenseTip });
+                      } finally {
+                        setApplying(false);
+                      }
+                    }}
+                  >
+                    <Check className="mr-1 h-3 w-3" />
+                    {applying ? '保存中…' : '存为待核准变体 (provisional)'}
+                  </Button>
+                )}
+              </>
+            ) : (
+              <Button
+                type="button"
+                size="xs"
+                disabled={applying}
+                onClick={async () => {
+                  setApplying(true);
+                  try {
+                    await onApply(result.suggested);
+                  } finally {
+                    setApplying(false);
+                  }
+                }}
+              >
+                <Check className="mr-1 h-3 w-3" />
+                {applying ? '保存中…' : '采用这句话'}
+              </Button>
+            )}
           </div>
         </div>
       )}
@@ -831,8 +1115,10 @@ export function ExperienceOptimizer({
 interface GroupOptimizeResponse {
   group: string;
   style: OptimizeStyle;
+  rewriteDepth?: RewriteDepth;
   summary: string;
   reviewerCritique?: string;
+  usedMaterials?: Array<{ id: string; title: string; positioning: string }>;
   items: Array<{
     id: string;
     original: string;
@@ -841,6 +1127,8 @@ interface GroupOptimizeResponse {
     riskFlags: ProposalRiskFlag[];
     changed: boolean;
     interviewQuestion?: string;
+    elaboratedPoints?: string[];
+    defenseTip?: string;
   }>;
 }
 
@@ -848,28 +1136,82 @@ export function ExperienceGroupOptimizer({
   section,
   group,
   bullets,
+  defaultMaterialIds,
+  isMasterContext = false,
+  onSaveProvisionalBatch,
   onApplyBatch,
   onClose,
 }: {
   section: string;
   group: string;
   bullets: Array<{ id: string; text: string }>;
+  defaultMaterialIds?: string[];
+  isMasterContext?: boolean;
+  onSaveProvisionalBatch?: (updates: Array<{ id: string; text: string; defenseTip?: string }>) => Promise<void>;
   onApplyBatch: (updates: Array<{ id: string; text: string }>) => Promise<void>;
   onClose: () => void;
 }) {
   const { options, addCustomStyle, updateCustomStyle, removeCustomStyle, exportStylesJson, importStylesJson } = useOptimizeStyles();
   const directions = useTargetDirections();
+  const promptPacks = usePromptPacksList();
+  const availableFacts = useMasterContextFactOptions('');
   const [selectedId, setSelectedId] = useState<string>('natural');
+  const [rewriteDepth, setRewriteDepth] = useState<RewriteDepth>('faithful');
+  const [promptPackId, setPromptPackId] = useState<string>('');
   const [directionId, setDirectionId] = useState<string>('');
   const [deepReview, setDeepReview] = useState(false);
   const [extraInstruction, setExtraInstruction] = useState('');
+  const [contextFactIds, setContextFactIds] = useState<string[]>([]);
+  const [materialIds, setMaterialIds] = useState<string[]>(() => defaultMaterialIds ?? []);
+  const [includeGlobalSkeleton, setIncludeGlobalSkeleton] = useState(true);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [copiedNotice, setCopiedNotice] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<GroupOptimizeResponse | null>(null);
+  const [lastRunSignature, setLastRunSignature] = useState<string>('');
   const [checked, setChecked] = useState<Record<string, boolean>>({});
 
   const selectedOption = options.find((item) => item.id === selectedId) ?? options[0];
+  const currentSignature = JSON.stringify({
+    selectedId: selectedOption.id,
+    rewriteDepth,
+    promptPackId,
+    directionId,
+    deepReview,
+    extraInstruction: extraInstruction.trim(),
+    materialIds,
+  });
+  const settingsChanged = Boolean(result && lastRunSignature && lastRunSignature !== currentSignature);
+
+  function buildGroupPayload(option: StyleOption, previewPromptOnly = false) {
+    const combinedCustom = [option.instruction?.trim(), extraInstruction.trim()].filter(Boolean).join('；');
+    const dir = directions.find((d) => d.id === directionId);
+    return {
+      mode: 'group',
+      section,
+      group,
+      bullets,
+      style: option.style,
+      rewriteDepth,
+      deepReview,
+      ...(promptPackId ? { promptPackId } : {}),
+      materialIds,
+      ...(dir
+        ? {
+            direction: {
+              key: dir.key,
+              name: dir.name,
+              focusKeywords: dir.focusKeywords,
+              prioritySkills: dir.prioritySkills,
+              pitchHint: dir.pitchHint,
+            },
+          }
+        : {}),
+      ...(combinedCustom ? { customInstruction: combinedCustom } : {}),
+      previewPromptOnly,
+    };
+  }
 
   async function run(option: StyleOption = selectedOption) {
     if (bullets.length === 0) {
@@ -883,24 +1225,23 @@ export function ExperienceGroupOptimizer({
     setSelectedId(option.id);
     setLoading(true);
     setError('');
-    const combinedCustom = [option.instruction?.trim(), extraInstruction.trim()].filter(Boolean).join('；');
-    const dir = directions.find((d) => d.id === directionId);
+    const runSignature = JSON.stringify({
+      selectedId: option.id,
+      rewriteDepth,
+      promptPackId,
+      directionId,
+      deepReview,
+      extraInstruction: extraInstruction.trim(),
+      materialIds,
+    });
     try {
       const res = await post<GroupOptimizeResponse>(
         '/api/career/master/optimize',
-        {
-          mode: 'group',
-          section,
-          group,
-          bullets,
-          style: option.style,
-          deepReview,
-          ...(dir ? { direction: { name: dir.name, focusKeywords: dir.focusKeywords, prioritySkills: dir.prioritySkills, pitchHint: dir.pitchHint } } : {}),
-          ...(combinedCustom ? { customInstruction: combinedCustom } : {}),
-        },
+        buildGroupPayload(option, false),
         modelHeaders(),
       );
       setResult(res);
+      setLastRunSignature(runSignature);
       const nextChecked: Record<string, boolean> = {};
       for (const item of res.items) {
         if (item.changed) nextChecked[item.id] = true;
@@ -913,16 +1254,45 @@ export function ExperienceGroupOptimizer({
     }
   }
 
+  async function previewGroupPrompt() {
+    if (bullets.length === 0) return null;
+    try {
+      return await post<{ previewPrompt?: string; estimatedChars?: number; promptPackName?: string }>(
+        '/api/career/master/optimize',
+        buildGroupPayload(selectedOption, true),
+        modelHeaders(),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Prompt 预览生成失败');
+      return null;
+    }
+  }
+
   const pickedUpdates = (result?.items ?? [])
     .filter((item) => item.changed && checked[item.id])
-    .map((item) => ({ id: item.id, text: item.suggested }));
+    .map((item) => ({ id: item.id, text: item.suggested, defenseTip: item.defenseTip }));
 
   return (
     <div className="border-b border-sky-200 bg-sky-50/45 p-3 text-xs dark:border-sky-900 dark:bg-sky-950/20">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 font-medium text-sky-900 dark:text-sky-200">
+        <div className="flex flex-wrap items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
           <Layers className="h-3.5 w-3.5" />
           <span>整段经历 AI 协同优化（通读全部 {bullets.length} 条要点，去重分工）</span>
+          {promptPacks.length > 0 && (
+            <select
+              value={promptPackId}
+              onChange={(e) => setPromptPackId(e.target.value)}
+              disabled={loading || applying}
+              className="h-6 rounded border border-sky-200 bg-white px-1.5 text-[11px] font-normal text-zinc-700 dark:border-sky-800 dark:bg-zinc-900 dark:text-zinc-200"
+            >
+              <option value="">提示词方案：跟随默认</option>
+              {promptPacks.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}{p.isDefault ? '（默认）' : ''}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
         <button
           type="button"
@@ -934,9 +1304,26 @@ export function ExperienceGroupOptimizer({
         </button>
       </div>
 
+      <div className="mt-2">
+        <ContextPickerDrawer
+          compact
+          availableFacts={availableFacts}
+          selectedFactIds={contextFactIds}
+          onChangeFactIds={setContextFactIds}
+          selectedMaterialIds={materialIds}
+          onChangeMaterialIds={setMaterialIds}
+          includeGlobalSkeleton={includeGlobalSkeleton}
+          onChangeIncludeGlobalSkeleton={setIncludeGlobalSkeleton}
+          onPreviewPrompt={previewGroupPrompt}
+        />
+      </div>
+
       <OptimizeStyleBar
         options={options}
         selectedOption={selectedOption}
+        rewriteDepth={rewriteDepth}
+        onChangeRewriteDepth={setRewriteDepth}
+        isMasterContext={isMasterContext}
         extraInstruction={extraInstruction}
         directions={directions}
         directionId={directionId}
@@ -944,8 +1331,8 @@ export function ExperienceGroupOptimizer({
         loading={loading}
         disabled={applying}
         hasResult={Boolean(result)}
-        onSelect={(option) => void run(option)}
-        onSelectWithoutRun={setSelectedId}
+        settingsChanged={settingsChanged}
+        onSelect={setSelectedId}
         onChangeExtra={setExtraInstruction}
         onChangeDirection={setDirectionId}
         onChangeDeepReview={setDeepReview}
@@ -975,9 +1362,32 @@ export function ExperienceGroupOptimizer({
             </div>
           )}
 
-          <div className="rounded-lg border border-sky-200/80 bg-white px-3 py-2 text-[11px] text-sky-900 dark:border-sky-900 dark:bg-zinc-950 dark:text-sky-200">
-            <span className="font-medium">整段分工思路：</span>
-            {result.summary}
+          <div className="space-y-1.5 rounded-lg border border-sky-200/80 bg-white px-3 py-2 text-[11px] text-sky-900 dark:border-sky-900 dark:bg-zinc-950 dark:text-sky-200">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  (result.rewriteDepth ?? rewriteDepth) === 'elevate'
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                    : (result.rewriteDepth ?? rewriteDepth) === 'enrich'
+                      ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                      : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                }`}
+              >
+                {REWRITE_DEPTH_PRESETS[result.rewriteDepth ?? rewriteDepth].label}
+              </span>
+              {result.usedMaterials?.map((m) => (
+                <span
+                  key={m.id}
+                  className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-[10px] text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                >
+                  {(MATERIAL_ROLE_BADGE[m.positioning as MaterialPositioning] ?? MATERIAL_ROLE_BADGE.unassigned).shortLabel} {m.title}
+                </span>
+              ))}
+            </div>
+            <div>
+              <span className="font-medium">整段分工思路：</span>
+              {result.summary}
+            </div>
           </div>
 
           <div className="space-y-2">
@@ -1010,6 +1420,18 @@ export function ExperienceGroupOptimizer({
                     ) : (
                       <p className="leading-5 text-zinc-600 dark:text-zinc-400">{item.original}</p>
                     )}
+                    {item.elaboratedPoints && item.elaboratedPoints.length > 0 && (
+                      <div className="rounded bg-sky-50/70 px-2 py-1 text-[11px] text-sky-900 dark:bg-sky-950/30 dark:text-sky-200">
+                        <span className="font-medium">补全/嫁接：</span>
+                        {item.elaboratedPoints.join('；')}
+                      </div>
+                    )}
+                    {item.defenseTip && (
+                      <div className="rounded border border-amber-200 bg-amber-50/70 px-2 py-1 text-[11px] text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                        <span className="font-medium">圆场底牌：</span>
+                        {item.defenseTip}
+                      </div>
+                    )}
                     {item.interviewQuestion && (
                       <p className="text-[11px] text-sky-800 dark:text-sky-300">
                         面试追问：{item.interviewQuestion}
@@ -1021,7 +1443,11 @@ export function ExperienceGroupOptimizer({
                           <span
                             key={flag.code}
                             title={flag.detail}
-                            className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-300"
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                              flag.code === 'placeholder_unfilled'
+                                ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-300'
+                                : 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-300'
+                            }`}
                           >
                             {flag.label}
                           </span>
@@ -1038,22 +1464,63 @@ export function ExperienceGroupOptimizer({
             <Button type="button" size="xs" variant="ghost" onClick={onClose} disabled={applying}>
               取消
             </Button>
-            <Button
-              type="button"
-              size="xs"
-              disabled={applying || pickedUpdates.length === 0}
-              onClick={async () => {
-                setApplying(true);
-                try {
-                  await onApplyBatch(pickedUpdates);
-                } finally {
-                  setApplying(false);
-                }
-              }}
-            >
-              <Check className="mr-1 h-3 w-3" />
-              {applying ? '保存中…' : `采用已勾选的 ${pickedUpdates.length} 条`}
-            </Button>
+            {isMasterContext && (result.rewriteDepth ?? rewriteDepth) === 'elevate' ? (
+              <>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={applying || pickedUpdates.length === 0}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(pickedUpdates.map((u) => u.text).join('\n'));
+                      setCopiedNotice(true);
+                      setTimeout(() => setCopiedNotice(false), 2000);
+                    } catch {
+                      // fallback ignored
+                    }
+                  }}
+                >
+                  <Copy className="mr-1 h-3 w-3" />
+                  {copiedNotice ? '已复制所选文案' : `仅复制所选 ${pickedUpdates.length} 条`}
+                </Button>
+                {onSaveProvisionalBatch && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={applying || pickedUpdates.length === 0}
+                    onClick={async () => {
+                      setApplying(true);
+                      try {
+                        await onSaveProvisionalBatch(pickedUpdates);
+                      } finally {
+                        setApplying(false);
+                      }
+                    }}
+                  >
+                    <Check className="mr-1 h-3 w-3" />
+                    {applying ? '保存中…' : `存为 ${pickedUpdates.length} 条待核准变体`}
+                  </Button>
+                )}
+              </>
+            ) : (
+              <Button
+                type="button"
+                size="xs"
+                disabled={applying || pickedUpdates.length === 0}
+                onClick={async () => {
+                  setApplying(true);
+                  try {
+                    await onApplyBatch(pickedUpdates.map(({ id, text }) => ({ id, text })));
+                  } finally {
+                    setApplying(false);
+                  }
+                }}
+              >
+                <Check className="mr-1 h-3 w-3" />
+                {applying ? '保存中…' : `采用已勾选的 ${pickedUpdates.length} 条`}
+              </Button>
+            )}
           </div>
         </div>
       )}

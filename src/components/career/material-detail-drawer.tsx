@@ -1,15 +1,20 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { BookOpen, CheckCircle2, ExternalLink, FileText, FolderOpen, X } from 'lucide-react';
+import { BookOpen, CheckCircle2, ExternalLink, FileText, FolderOpen, Sparkles, X } from 'lucide-react';
 import { Link } from '@/i18n/routing';
-import { hasModel, modelHeaders, patch, post, request } from '@/lib/career/client';
+import { MaterialExperienceModal } from './material-experience-modal';
+import { emitSummaryRefresh } from './use-dirty-guard';
+import { patch, post, request } from '@/lib/career/client';
 import {
   MATERIAL_POSITIONING_META,
+  MATERIAL_ROLE_BADGE,
   MATERIAL_STATUS_META,
+  type MaterialPositioning,
   type MaterialStatus,
   type ReferenceMaterialView,
 } from '@/lib/career/materials-types';
+import type { Fact } from '@/lib/career/types';
 
 const BASE_DIR_STORAGE_KEY = 'career_materials_base_dir';
 
@@ -35,12 +40,14 @@ export function MaterialDetailDrawer({
   const [current, setCurrent] = useState<ReferenceMaterialView | null>(material ?? null);
   const [loading, setLoading] = useState(false);
   const [notesDraft, setNotesDraft] = useState('');
+  const [masterGroups, setMasterGroups] = useState<string[]>([]);
   const [baseDir, setBaseDir] = useState<string>('');
   const [hasDesktopFileApi, setHasDesktopFileApi] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [needsBaseDir, setNeedsBaseDir] = useState(false);
+  const [expModalOpen, setExpModalOpen] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -71,6 +78,24 @@ export function MaterialDetailDrawer({
         })
         .catch(() => {});
     }
+    request<{ facts?: Fact[] }>('/api/career/master')
+      .then((res) => {
+        if (!Array.isArray(res?.facts)) return;
+        const groups = Array.from(
+          new Set(
+            res.facts
+              .filter(
+                (f) =>
+                  !f.archived &&
+                  !['基本信息', '个人简介', '专业技能', '证书', '补充说明', '求职意向'].includes(f.section) &&
+                  Boolean(f.group?.trim()),
+              )
+              .map((f) => f.group.trim()),
+          ),
+        );
+        setMasterGroups(groups);
+      })
+      .catch(() => {});
   }, [open]);
 
   useEffect(() => {
@@ -154,6 +179,48 @@ export function MaterialDetailDrawer({
     }
   }
 
+  async function updatePositioning(positioning: MaterialPositioning) {
+    if (!current) return;
+    setBusyKey(`pos:${positioning}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await patch<ReferenceMaterialView>(`/api/career/materials/${current.id}`, {
+        positioning,
+      });
+      setCurrent(updated);
+      setNotice(`已切换素材角色为「${MATERIAL_ROLE_BADGE[positioning]?.label ?? positioning}」`);
+      onUpdated?.(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更新素材角色失败');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function toggleLinkedGroup(groupName: string) {
+    if (!current) return;
+    const exists = current.linkedGroups.includes(groupName);
+    const nextGroups = exists
+      ? current.linkedGroups.filter((g) => g !== groupName)
+      : [...current.linkedGroups, groupName];
+    setBusyKey(`grp:${groupName}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await patch<ReferenceMaterialView>(`/api/career/materials/${current.id}`, {
+        linkedGroups: nextGroups,
+      });
+      setCurrent(updated);
+      setNotice(exists ? `已从经历「${groupName}」解绑` : `已挂载到母简历经历「${groupName}」`);
+      onUpdated?.(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '挂载经历组失败');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
   async function handlePickBaseDir(autoRetryMode?: 'open' | 'reveal') {
     const pick = window.jade?.pickDirectory;
     if (!pick) return;
@@ -225,15 +292,13 @@ export function MaterialDetailDrawer({
         await onSendToLearn(current);
         await refreshCurrent(current.id);
       } else {
-        const useAi = hasModel();
         const res = await post<{ skillName: string }>(
           `/api/career/materials/${current.id}/learn`,
-          { generatePlan: useAi },
-          useAi ? modelHeaders() : undefined,
+          { generatePlan: false },
         );
         await refreshCurrent(current.id);
         setNotice(
-          `已将「${res.skillName}」送入「技能成长」${useAi ? '（已生成 AI 业务拆解与自测题）' : '（已生成三步业务拆解清单）'}。`,
+          `已将「${res.skillName}」送入「技能成长」（已生成三步业务拆解清单，未消耗 AI 额度；如需 AI 深度建议可在技能成长页按需点击生成）。`,
         );
       }
     } catch (err) {
@@ -267,9 +332,9 @@ export function MaterialDetailDrawer({
                   {stMeta.label}
                 </span>
               )}
-              {posMeta && (
+              {posMeta && current && (
                 <span className="rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-200">
-                  {posMeta.label}
+                  {MATERIAL_ROLE_BADGE[current.positioning].label || posMeta.label}
                 </span>
               )}
               {current && (
@@ -353,6 +418,64 @@ export function MaterialDetailDrawer({
                   ))}
                 </div>
               )}
+
+              {/* Positioning & Master Experience Group Binding */}
+              <div className="space-y-2.5 rounded-xl border border-border bg-muted/25 p-3.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground">双角色定位与母简历经历组挂载</span>
+                  <span className="text-[11px] text-muted-foreground">
+                    已绑定经历组后，AI 优化与岗位精修将自动预挂载并按需切片
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(['verified_work', 'domain_study', 'portfolio_case'] as MaterialPositioning[]).map((pos) => {
+                    const active = current.positioning === pos;
+                    return (
+                      <button
+                        key={pos}
+                        type="button"
+                        disabled={Boolean(busyKey)}
+                        onClick={() => void updatePositioning(pos)}
+                        className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                          active
+                            ? 'border-indigo-600 bg-indigo-600 text-white'
+                            : 'border-border bg-background text-foreground hover:bg-accent'
+                        }`}
+                      >
+                        {MATERIAL_ROLE_BADGE[pos].label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {masterGroups.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="text-[11px] font-medium text-muted-foreground">
+                      挂载到母简历经历组（已选 {current.linkedGroups.length} 个）：
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {masterGroups.map((grp) => {
+                        const checked = current.linkedGroups.includes(grp);
+                        return (
+                          <button
+                            key={grp}
+                            type="button"
+                            disabled={Boolean(busyKey)}
+                            onClick={() => void toggleLinkedGroup(grp)}
+                            className={`rounded-full border px-2.5 py-0.5 text-[11px] transition ${
+                              checked
+                                ? 'border-sky-600 bg-sky-600 text-white'
+                                : 'border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground'
+                            }`}
+                          >
+                            {checked ? '✓ ' : '+ '}
+                            {grp}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
 
               {/* Cross-module Links when already connected */}
               {(current.linkedSkillId || current.linkedFactId) && (
@@ -531,9 +654,17 @@ export function MaterialDetailDrawer({
         {current && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/30 px-5 py-3">
             <div className="text-[11px] text-muted-foreground">
-              {hasModel() ? '已配置 AI 模型 · 学习将自动生成定制拆解提纲' : '本地规则模式 · 将生成三步业务拆解清单'}
+              将生成三步业务拆解清单入库「技能成长」（不消耗 AI 额度，可在技能成长页按需生成 AI 建议）
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setExpModalOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-200"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                生成全新经历
+              </button>
               <button
                 type="button"
                 disabled={busyKey === 'learn'}
@@ -566,6 +697,20 @@ export function MaterialDetailDrawer({
           </div>
         )}
       </div>
+
+      {current && (
+        <MaterialExperienceModal
+          open={expModalOpen}
+          onClose={() => setExpModalOpen(false)}
+          mode="master"
+          defaultMaterialIds={[current.id]}
+          onCompleted={async (msg) => {
+            setNotice(msg);
+            await refreshCurrent(current.id);
+            emitSummaryRefresh();
+          }}
+        />
+      )}
     </div>
   );
 }

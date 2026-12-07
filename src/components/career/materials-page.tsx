@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, ExternalLink, FolderOpen, Pencil, Plus, Sparkles, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { Link } from '@/i18n/routing';
-import { del, hasModel, modelHeaders, patch, post, put, request } from '@/lib/career/client';
+import { del, patch, post, put, request } from '@/lib/career/client';
 import type { DiscoveredJobView, DiscoveryListResponse } from '@/lib/career/discovery-types';
 import type {
   CareerProfileSaveResult,
@@ -12,6 +12,7 @@ import type {
   MatchLensView,
 } from '@/lib/career/matching/types';
 import {
+  MATERIAL_ROLE_BADGE,
   MATERIAL_STATUS_META,
   type MaterialRecommendation,
   type MaterialsListResponse,
@@ -19,6 +20,7 @@ import {
   type ReferenceMaterialView,
   type TargetDirectionView,
 } from '@/lib/career/materials-types';
+import type { Fact } from '@/lib/career/types';
 import { CareerProfileDrawer } from './career-profile-drawer';
 import { ConfirmActionDialog } from './confirm-action-dialog';
 import { InternalizeToMasterModal } from './internalize-modal';
@@ -75,6 +77,7 @@ export function MaterialsPage() {
   const [selectedBinding, setSelectedBinding] = useState<string>('');
 
   const [recommendations, setRecommendations] = useState<MaterialRecommendation[]>([]);
+  const [masterGroups, setMasterGroups] = useState<string[]>([]);
   const [pool, setPool] = useState<MaterialsListResponse | null>(null);
   const [poolLoaded, setPoolLoaded] = useState(false);
 
@@ -144,7 +147,7 @@ export function MaterialsPage() {
 
   const loadContextData = useCallback(async () => {
     try {
-      const [dirRes, profileRes, lensRes, growthRes, discRes] = await Promise.all([
+      const [dirRes, profileRes, lensRes, growthRes, discRes, masterRes] = await Promise.all([
         request<{ directions: TargetDirectionView[] }>('/api/career/directions'),
         request<CareerProfileView>('/api/career/profile'),
         request<{ lenses: MatchLensView[] }>('/api/career/lenses'),
@@ -154,7 +157,23 @@ export function MaterialsPage() {
         request<DiscoveryListResponse>('/api/career/discovery?status=shortlisted').catch(
           () => null,
         ),
+        request<{ facts?: Fact[] }>('/api/career/master').catch(() => null),
       ]);
+      if (Array.isArray(masterRes?.facts)) {
+        const groups = Array.from(
+          new Set(
+            masterRes.facts
+              .filter(
+                (f) =>
+                  !f.archived &&
+                  !['基本信息', '个人简介', '专业技能', '证书', '补充说明', '求职意向'].includes(f.section) &&
+                  Boolean(f.group?.trim()),
+              )
+              .map((f) => f.group.trim()),
+          ),
+        );
+        setMasterGroups(groups);
+      }
       setDirections(dirRes.directions);
       setProfile(profileRes);
       setLenses(lensRes.lenses ?? []);
@@ -543,18 +562,16 @@ export function MaterialsPage() {
     setError(null);
     setNotice(null);
     try {
-      const useAi = hasModel();
       const res = await post<{ skillName: string; skillId: string }>(
         `/api/career/materials/${material.id}/learn`,
         {
           targetJobIds: resolveTargetJobIdsForLearn(),
           directionName: activeDirection?.name,
-          generatePlan: useAi,
+          generatePlan: false,
         },
-        useAi ? modelHeaders() : undefined,
       );
       setNotice(
-        `已将「${res.skillName}」送入「技能成长」${useAi ? '（已生成 AI 业务拆解与自测题）' : '（已生成三步业务拆解清单）'}。`,
+        `已将「${res.skillName}」送入「技能成长」（已生成三步业务拆解清单，未消耗 AI 额度；如需 AI 深度建议可在技能成长页按需点击生成）。`,
       );
       await Promise.all([loadPool(offset), loadRecommendations(activeDirectionId, selectedBinding)]);
     } catch (err) {
@@ -611,6 +628,27 @@ export function MaterialsPage() {
       await Promise.all([loadPool(offset), loadRecommendations(activeDirectionId, selectedBinding)]);
     } catch (err) {
       setError(err instanceof Error ? err.message : '更新状态失败');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function toggleLinkedGroup(material: ReferenceMaterialView, groupName: string) {
+    if (!groupName) return;
+    const exists = material.linkedGroups.includes(groupName);
+    const nextGroups = exists
+      ? material.linkedGroups.filter((g) => g !== groupName)
+      : [...material.linkedGroups, groupName];
+    setBusyKey(`grp-${material.id}`);
+    setError(null);
+    try {
+      const updated = await patch<ReferenceMaterialView>(`/api/career/materials/${material.id}`, {
+        linkedGroups: nextGroups,
+      });
+      handleMaterialUpdated(updated);
+      setNotice(exists ? `已从「${groupName}」解绑「${material.title}」` : `已将「${material.title}」挂载到「${groupName}」`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '挂载经历组失败');
     } finally {
       setBusyKey(null);
     }
@@ -1428,6 +1466,9 @@ export function MaterialsPage() {
                       <span className={`rounded border px-1.5 py-0.5 text-[10px] ${st.badgeClass}`}>
                         {st.label}
                       </span>
+                      <span className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-200">
+                        {MATERIAL_ROLE_BADGE[m.positioning].shortLabel}
+                      </span>
                       <button
                         type="button"
                         onClick={() => openDetail(m)}
@@ -1436,6 +1477,17 @@ export function MaterialsPage() {
                         {m.title}
                       </button>
                       <span className="text-[11px] text-muted-foreground">评分 {m.valueScore}</span>
+                      {m.linkedGroups.map((g) => (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => void toggleLinkedGroup(m, g)}
+                          title="点击从该母简历经历组解绑"
+                          className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] text-emerald-800 hover:bg-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-200"
+                        >
+                          已挂：{g} ×
+                        </button>
+                      ))}
                       {m.learningNotes.trim() && (
                         <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] text-sky-800 dark:bg-sky-950/60 dark:text-sky-200">
                           已记笔记
@@ -1477,6 +1529,24 @@ export function MaterialsPage() {
                     </div>
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {masterGroups.length > 0 && (
+                      <select
+                        aria-label={`将 ${m.title} 挂载到母简历经历组`}
+                        value=""
+                        disabled={busyKey === `grp-${m.id}`}
+                        onChange={(e) => {
+                          if (e.target.value) void toggleLinkedGroup(m, e.target.value);
+                        }}
+                        className="h-7 max-w-[140px] rounded border border-border bg-background px-1.5 text-[11px] text-foreground"
+                      >
+                        <option value="">+ 挂载经历组</option>
+                        {masterGroups.map((g) => (
+                          <option key={g} value={g}>
+                            {m.linkedGroups.includes(g) ? `✓ ${g}` : g}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                     <button
                       type="button"
                       onClick={() => openDetail(m)}

@@ -545,6 +545,8 @@ export interface WorkbenchBundle {
     positioning: 'unassigned' | 'portfolio_case' | 'domain_study' | 'verified_work';
     linkedSkillId: string | null;
     linkedFactId: string;
+    linkedGroups?: string[];
+    linkedFactIds?: string[];
     createdAt: string;
     updatedAt: string;
   }>;
@@ -960,6 +962,8 @@ export async function exportBundle(userId: string): Promise<WorkbenchBundle> {
         (text(m.positioning) as WorkbenchBundle['referenceMaterials'][number]['positioning']) || 'unassigned',
       linkedSkillId: typeof m.linkedSkillId === 'string' && m.linkedSkillId ? m.linkedSkillId : null,
       linkedFactId: text(m.linkedFactId),
+      linkedGroups: Array.isArray(m.linkedGroups) ? m.linkedGroups.map(String) : [],
+      linkedFactIds: Array.isArray(m.linkedFactIds) ? m.linkedFactIds.map(String) : [],
       createdAt: isoDate(m.createdAt),
       updatedAt: isoDate(m.updatedAt),
     })),
@@ -1548,6 +1552,8 @@ export async function restoreBundle(
           positioning: m.positioning || 'unassigned',
           linkedSkillId: m.linkedSkillId ? skillIdMap.get(m.linkedSkillId) ?? null : null,
           linkedFactId: m.linkedFactId || '',
+          linkedGroups: Array.isArray(m.linkedGroups) ? m.linkedGroups.map(String) : [],
+          linkedFactIds: Array.isArray(m.linkedFactIds) ? m.linkedFactIds.map(String) : [],
           createdAt: new Date(m.createdAt),
           updatedAt: new Date(m.updatedAt),
         })

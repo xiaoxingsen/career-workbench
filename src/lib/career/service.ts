@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { type LanguageModel } from 'ai';
 import { db, dbReady } from '@/lib/db';
-import { careerDiscoveredJobs, careerDrafts, careerFinals, careerJobs, careerMasterRevisions } from '@/lib/db/schema-career';
+import { careerDiscoveredJobs, careerDrafts, careerFinals, careerJobs, careerMasterRevisions, careerReferenceMaterials } from '@/lib/db/schema-career';
 import { resumes, resumeSections } from '@/lib/db/schema';
 import { interviewSessions } from '@/lib/db/schema';
 import { resumeRepository } from '@/lib/db/repositories/resume.repository';
@@ -25,13 +25,16 @@ import { tailor } from './engine';
 import { buildSections, plainText, type ResumeSection } from './render';
 import { researchCompany } from './research';
 import { inspectRewriteRisks, suggestBatchProposals, suggestSkillFusionProposals } from './model';
+import { loadSelectedMaterials } from './optimizer/context';
+import { findMetricPlaceholders, REWRITE_DEPTH_PRESETS } from './optimizer/pm-rubric';
+import { resolveDepthPolicyText, resolveEffectivePromptPack } from './optimizer/prompts';
 import { runFastOptimize, prepareInvestigate, executeInvestigateRun } from './optimizer/runner';
-import { listTargetDirections } from './materials';
+import { listMaterialsLinkedToTarget, listTargetDirections, updateReferenceMaterial } from './materials';
 import { canonicalSection, parseEntryMeta } from './structure';
 import { parseProjectDoc, looksLikeProjectDoc } from './project-doc';
 import { detectDelivery, extractNumbers, similarity, stableFactId } from './text';
-import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type DraftClarification, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type JdRevision, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type RewriteProposal } from './types';
-import type { InterviewerConfig } from '@/types/interview';
+import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type DraftClarification, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type JdRevision, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type RewriteDepth, type RewriteProposal, type StretchLedgerEntry } from './types';
+import type { InterviewerConfig, StretchInterviewItem } from '@/types/interview';
 
 /**
  * Everything the career pages do, in one place. Routes only parse the request
@@ -266,7 +269,7 @@ export async function importIntoMaster(userId: string, input: ImportInput) {
   // wording this import brings: wherever the two now disagree, the conflict is
   // open and the older wording is reopened too — whether or not this import
   // adopts anything.
-  const reopened = reopenDisputed(canonical.facts, canonical.conflicts);
+  reopenDisputed(canonical.facts, canonical.conflicts);
   // Only what this import brought in is adopted. A paragraph the user marked
   // "to be checked" earlier stays that way, whatever is imported later.
   const incoming = canonical.facts.filter((fact) => !fact.archived && fact.sources.some((origin) => origin.file === input.name));
@@ -307,6 +310,8 @@ export interface AppendInput {
   text: string;
   /** `header` when the text is a new experience heading ("岗位｜单位　2026.01—至今"). */
   kind?: 'bullet' | 'header' | 'field';
+  provisional?: boolean;
+  note?: string;
 }
 
 export interface AppendBatchItem {
@@ -314,6 +319,8 @@ export interface AppendBatchItem {
   group?: string;
   text: string;
   kind?: 'bullet' | 'header' | 'field';
+  provisional?: boolean;
+  note?: string;
 }
 
 function buildManualFact(item: AppendBatchItem, fallbackGroup: string): Fact {
@@ -336,6 +343,7 @@ function buildManualFact(item: AppendBatchItem, fallbackGroup: string): Fact {
     group = group || fallbackGroup || section;
   }
 
+  const isProvisional = item.provisional === true;
   return {
     id: stableFactId(section, group, kind, text),
     section,
@@ -344,11 +352,12 @@ function buildManualFact(item: AppendBatchItem, fallbackGroup: string): Fact {
     kind,
     text,
     tags: [],
-    confirmed: true,
-    note: '你手工添加',
+    confirmed: !isProvisional,
+    ...(isProvisional ? { provisional: true } : {}),
+    note: item.note?.trim() || (isProvisional ? '3档升维待核准变体（未污染已确认原句）' : '你手工添加'),
     delivery: detectDelivery(text),
     numbers: kind === 'bullet' ? extractNumbers(text) : [],
-    sources: [{ file: '手工添加', location: '母简历页' }],
+    sources: [{ file: isProvisional ? 'AI 升维变体' : '手工添加', location: '母简历页' }],
     ...(kind === 'header' ? { entry: parseEntryMeta(text) ?? undefined } : {}),
   };
 }
@@ -768,18 +777,31 @@ function applyOverrides(output: ReturnType<typeof tailor>, overrides: Overrides)
       if (pb !== undefined) return 1;
       return (automatic.get(a.factId) ?? 0) - (automatic.get(b.factId) ?? 0);
     });
-  // Sentences the user typed themselves ride on top of the automatic selection.
+  // Sentences or generated experiences added in this draft ride on top of the automatic selection.
   // Their id is their address: rebuilding never re-derives it from a position.
+  const activeAddedBulletsByGroup = new Set(
+    (overrides.added ?? [])
+      .filter((item) => (item.kind ?? 'bullet') === 'bullet' && item.text.trim() && !removed.has(item.id))
+      .map((item) => item.group),
+  );
   const added = (overrides.added ?? [])
-    .filter((item) => item.text.trim())
-    .map((item) => ({
-      factId: item.id,
-      text: item.text.trim(),
-      original: item.text.trim(),
-      requirementIds: [],
-      reason: '手工新增',
-      pinned: true,
-    }));
+    .filter((item) => {
+      if (!item.text.trim() || removed.has(item.id)) return false;
+      if (item.kind === 'header' && !activeAddedBulletsByGroup.has(item.group)) return false;
+      return true;
+    })
+    .map((item) => {
+      const edited = overrides.edits?.[item.id];
+      const orig = item.text.trim();
+      return {
+        factId: item.id,
+        text: edited !== undefined ? edited.trim() : orig,
+        original: orig,
+        requirementIds: [],
+        reason: item.sourceLabel || '手工新增',
+        pinned: true,
+      };
+    });
   return { picks: [...picks, ...added], gaps: output.gaps, evidence: output.evidence };
 }
 
@@ -788,21 +810,23 @@ function applyOverrides(output: ReturnType<typeof tailor>, overrides: Overrides)
  * renderer puts each sentence under the entry it was typed under.
  */
 export function manualFacts(overrides: Overrides): Fact[] {
-  return (overrides.added ?? []).map((item) => ({
-    id: item.id,
-    section: item.section,
-    group: item.group,
-    kind: 'bullet',
-    text: item.text,
-    block: item.text,
-    confirmed: true,
-    // A sentence the user typed is theirs; it is not a delivery claim and needs
-    // no tags, but the Fact shape carries all three lists.
-    tags: [],
-    delivery: 'unknown',
-    numbers: extractNumbers(item.text),
-    sources: [{ file: '手工新增', location: '本稿编辑' }],
-  }));
+  return (overrides.added ?? []).map((item) => {
+    const kind = item.kind ?? 'bullet';
+    return {
+      id: item.id,
+      section: item.section,
+      group: item.group,
+      kind,
+      text: item.text,
+      block: item.group,
+      confirmed: true,
+      tags: [],
+      delivery: 'unknown',
+      numbers: kind === 'bullet' ? extractNumbers(item.text) : [],
+      sources: [{ file: item.sourceLabel || '手工新增', location: '本稿编辑' }],
+      ...(kind === 'header' ? { entry: parseEntryMeta(item.text) ?? undefined } : {}),
+    };
+  });
 }
 
 /**
@@ -958,7 +982,8 @@ export async function listDrafts(userId: string, jobId?: string) {
 }
 
 function toDraft(row: DraftRow, company: string, jobTitle: string): Draft {
-  const { userId: _userId, ...rest } = row;
+  const { userId: _ignoredUserId, ...rest } = row;
+  void _ignoredUserId;
   return {
     ...rest,
     pages: row.pages === 2 ? 2 : row.pages === 0 ? 0 : 1,
@@ -988,7 +1013,7 @@ export interface UnconfirmedDraftItem {
   section: string;
   group: string;
   text: string;
-  status: 'provisional' | 'unconfirmed';
+  status: 'provisional' | 'unconfirmed' | 'elevated';
   note: string;
 }
 
@@ -1074,12 +1099,33 @@ export async function reviseDraft(
     headingEdits: { ...(current.overrides.headingEdits ?? {}), ...(overrides.headingEdits ?? {}) },
     proposals: overrides.proposals ?? current.overrides.proposals,
     exportSections: overrides.exportSections ?? current.overrides.exportSections,
+    ...(current.overrides.clarifications || overrides.clarifications
+      ? { clarifications: overrides.clarifications ?? current.overrides.clarifications }
+      : {}),
+    ...(overrides.stretchLedger !== undefined
+      ? { stretchLedger: overrides.stretchLedger }
+      : current.overrides.stretchLedger !== undefined
+        ? { stretchLedger: current.overrides.stretchLedger }
+        : {}),
   };
   // Taking a paragraph back in cancels taking it out; restoring its wording cancels the edit.
   merged.pinned = merged.pinned?.filter((id) => !merged.removed?.includes(id));
   if (overrides.restore?.length) {
     merged.edits = Object.fromEntries(Object.entries(merged.edits ?? {}).filter(([id]) => !overrides.restore?.includes(id)));
     merged.headingEdits = Object.fromEntries(Object.entries(merged.headingEdits ?? {}).filter(([id]) => !overrides.restore?.includes(id)));
+    if (merged.stretchLedger?.length) {
+      merged.stretchLedger = merged.stretchLedger.filter((entry) => !overrides.restore?.includes(entry.factId));
+    }
+  }
+  if (overrides.edits && merged.stretchLedger?.length) {
+    merged.stretchLedger = merged.stretchLedger.map((entry) =>
+      typeof overrides.edits?.[entry.factId] === 'string'
+        ? { ...entry, finalText: overrides.edits[entry.factId] }
+        : entry,
+    );
+  }
+  if (merged.removed?.length && merged.stretchLedger?.length) {
+    merged.stretchLedger = merged.stretchLedger.filter((entry) => !merged.removed?.includes(entry.factId));
   }
   if (overrides.unremoved?.length) {
     merged.removed = merged.removed?.filter((id) => !overrides.unremoved?.includes(id));
@@ -1119,6 +1165,7 @@ export async function syncDraftWithLatestMaster(
   userId: string,
   draftId: string,
   expectedRevision?: number,
+  options: { includeProvisional?: boolean } = {},
 ) {
   await dbReady;
   const current = await getDraft(userId, draftId);
@@ -1131,7 +1178,7 @@ export async function syncDraftWithLatestMaster(
   const job = await getJob(userId, current.jobId);
   if (!job) throw new Error('岗位不存在');
 
-  const hadProvisional = current.facts.some((f) => f.provisional);
+  const hadProvisional = options.includeProvisional === true || current.facts.some((f) => f.provisional);
   const facts = eligibleFacts(latestMaster.facts as Fact[], hadProvisional);
   const reworded = Object.fromEntries(
     current.picks.filter((pick) => pick.text !== pick.original).map((pick) => [pick.factId, pick.text]),
@@ -1173,6 +1220,193 @@ export async function syncDraftWithLatestMaster(
   return getDraft(userId, draftId);
 }
 
+export interface AddExperienceToDraftInput {
+  section: '项目经历' | '工作经历';
+  header: string;
+  bullets: Array<{ text: string; elaboratedPoints?: string[]; defenseTip?: string }>;
+  rewriteDepth?: RewriteDepth;
+  usedMaterials?: Array<{ id: string; title: string; positioning: string; relPath?: string }>;
+  target: 'draft_only' | 'master_and_draft';
+  provisionalInMaster?: boolean;
+  expectedRevision?: number;
+}
+
+/** Inserts a brand-new experience (e.g. generated from company materials) into a draft (or master + draft) and records StretchLedger entries. */
+export async function addExperienceToDraft(
+  userId: string,
+  draftId: string,
+  input: AddExperienceToDraftInput,
+) {
+  await dbReady;
+  const current = await getDraft(userId, draftId);
+  if (!current) throw new Error('稿件不存在');
+  if (input.expectedRevision !== undefined && input.expectedRevision !== current.revision) {
+    throw new DraftConflictError(current);
+  }
+
+  const section = canonicalSection(input.section) === '工作经历' ? '工作经历' : '项目经历';
+  const header = input.header.trim();
+  const cleanBullets = input.bullets
+    .map((b) => ({
+      text: b.text.trim(),
+      elaboratedPoints: (b.elaboratedPoints ?? []).filter(Boolean),
+      defenseTip: b.defenseTip?.trim() || undefined,
+    }))
+    .filter((b) => b.text.length > 0);
+  if (!header) throw new Error('经历标题不能为空');
+  if (cleanBullets.length === 0) throw new Error('请至少保留 1 条经历要点');
+
+  const ledgerDepth: 'enrich' | 'elevate' = input.rewriteDepth === 'elevate' ? 'elevate' : 'enrich';
+  const usedIds = Array.from(new Set((input.usedMaterials ?? []).map((m) => m.id).filter(Boolean)));
+  const matRows =
+    usedIds.length > 0
+      ? ((await db
+          .select()
+          .from(careerReferenceMaterials)
+          .where(and(eq(careerReferenceMaterials.userId, userId), inArray(careerReferenceMaterials.id, usedIds)))) as Array<
+          Record<string, unknown>
+        >)
+      : [];
+  const relPathMap = new Map(matRows.map((r) => [String(r.id), String(r.relPath ?? '')]));
+  const existingGroupsMap = new Map(
+    matRows.map((r) => [
+      String(r.id),
+      Array.isArray(r.linkedGroups) ? r.linkedGroups.map(String) : [],
+    ]),
+  );
+  const enrichedMaterials = (input.usedMaterials ?? []).map((m) => ({
+    id: m.id,
+    title: m.title,
+    positioning: m.positioning,
+    ...(m.relPath || relPathMap.get(m.id) ? { relPath: m.relPath || relPathMap.get(m.id) } : {}),
+  }));
+
+  const nowIso = new Date().toISOString();
+  const existingLedger = current.overrides.stretchLedger ?? [];
+
+  if (input.target === 'master_and_draft') {
+    const latestMaster = await getMaster(userId);
+    const provisional = input.provisionalInMaster === true;
+    const appendItems: AppendBatchItem[] = [
+      {
+        section,
+        group: header,
+        kind: 'header',
+        text: header,
+        provisional,
+        note: provisional ? '基于公司素材生成（待核准）' : '基于公司素材生成并确认',
+      },
+      ...cleanBullets.map((b) => ({
+        section,
+        group: header,
+        kind: 'bullet' as const,
+        text: b.text,
+        provisional,
+        note: b.defenseTip ? `素材生成 · ${b.defenseTip.slice(0, 60)}` : '基于公司素材生成',
+      })),
+    ];
+    const appended = await appendParagraphs(userId, {
+      baseRevision: latestMaster?.revision ?? 0,
+      items: appendItems,
+    });
+
+    // Auto-bind used materials' linkedGroups to the new experience group
+    for (const matId of usedIds) {
+      const prevGroups = existingGroupsMap.get(matId) ?? [];
+      if (!prevGroups.includes(header)) {
+        await updateReferenceMaterial(userId, matId, {
+          linkedGroups: [...prevGroups, header],
+        }).catch(() => {});
+      }
+    }
+
+    const synced = await syncDraftWithLatestMaster(userId, draftId, input.expectedRevision, {
+      includeProvisional: provisional,
+    });
+    const bulletFactIds = appended.factIds.slice(1);
+    const newLedgerEntries: StretchLedgerEntry[] = cleanBullets.map((b, idx) => ({
+      factId: bulletFactIds[idx] ?? stableFactId(section, header, 'bullet', b.text),
+      section,
+      group: header,
+      depth: ledgerDepth,
+      original: '（基于公司素材新生成经历）',
+      finalText: b.text,
+      elaboratedPoints: b.elaboratedPoints,
+      ...(b.defenseTip ? { defenseTip: b.defenseTip } : {}),
+      usedMaterials: enrichedMaterials,
+      decidedAt: nowIso,
+      updatedAt: nowIso,
+    }));
+    const mergedLedger = [
+      ...newLedgerEntries,
+      ...existingLedger.filter((e) => !newLedgerEntries.some((n) => n.factId === e.factId)),
+    ];
+    const updatedDraft = await reviseDraft(
+      userId,
+      draftId,
+      {
+        pinned: appended.factIds,
+        unremoved: appended.factIds,
+        stretchLedger: mergedLedger,
+      },
+      synced?.revision,
+    );
+    return {
+      draft: updatedDraft,
+      masterRevision: appended.revision,
+      addedCount: cleanBullets.length,
+    };
+  }
+
+  // draft_only mode: persist inside draft.overrides.added + stretchLedger
+  const batchKey = crypto.randomUUID().slice(0, 8);
+  const headerItem: ManualItem = {
+    id: `manual-exp-${batchKey}-h`,
+    section,
+    group: header,
+    text: header,
+    kind: 'header',
+    sourceLabel: '公司素材新生成经历',
+  };
+  const bulletItems: ManualItem[] = cleanBullets.map((b, idx) => ({
+    id: `manual-exp-${batchKey}-b${idx}`,
+    section,
+    group: header,
+    text: b.text,
+    kind: 'bullet',
+    sourceLabel: '公司素材新生成经历',
+  }));
+  const newLedgerEntries: StretchLedgerEntry[] = cleanBullets.map((b, idx) => ({
+    factId: bulletItems[idx].id,
+    section,
+    group: header,
+    depth: ledgerDepth,
+    original: '（基于公司素材新生成经历）',
+    finalText: b.text,
+    elaboratedPoints: b.elaboratedPoints,
+    ...(b.defenseTip ? { defenseTip: b.defenseTip } : {}),
+    usedMaterials: enrichedMaterials,
+    decidedAt: nowIso,
+    updatedAt: nowIso,
+  }));
+  const updatedDraft = await reviseDraft(
+    userId,
+    draftId,
+    {
+      added: [headerItem, ...bulletItems],
+      stretchLedger: [
+        ...newLedgerEntries,
+        ...existingLedger.filter((e) => !newLedgerEntries.some((n) => n.factId === e.factId)),
+      ],
+    },
+    input.expectedRevision,
+  );
+  return {
+    draft: updatedDraft,
+    addedCount: cleanBullets.length,
+  };
+}
+
 /** Switches the template of a career draft and updates its backing resume atomically. */
 export async function updateDraftTemplate(
   userId: string,
@@ -1208,7 +1442,9 @@ export async function generateDraftProposals(
   params: {
     mode: 'batch' | 'single' | 'skill_fusion';
     factId?: string;
+    factIds?: string[];
     style?: Exclude<ProposalStyle, 'batch' | 'skill_fusion' | 'investigate'>;
+    rewriteDepth?: RewriteDepth;
     deepReview?: boolean;
     skillName?: string;
     learnedText?: string;
@@ -1228,6 +1464,7 @@ export async function generateDraftProposals(
   if (!current) throw new Error('稿件不存在');
   const job = await getJob(userId, current.jobId);
   if (!job) throw new Error('岗位不存在');
+  const rewriteDepth: RewriteDepth = params.rewriteDepth ?? 'faithful';
 
   let generated: RewriteProposal[] = [];
   let note = '';
@@ -1246,20 +1483,22 @@ export async function generateDraftProposals(
       }
     : undefined;
 
+  const allDraftFacts = [...current.facts, ...manualFacts(current.overrides)];
+
   if (params.mode === 'skill_fusion') {
     generated = await suggestSkillFusionProposals(model, {
       skillName: params.skillName || '新学技能',
       learnedText: params.learnedText || params.skillName || '',
-      targetFacts: current.facts,
+      targetFacts: allDraftFacts,
       job: { company: job.company, title: job.title, jd: job.jd, requirements: job.requirements },
     });
     note = generated.length > 0 ? `已生成 ${generated.length} 条技能融合提案` : '暂无可融合的提案';
   } else if (params.mode === 'single') {
-    const fact = current.facts.find((f) => f.id === params.factId);
+    const fact = allDraftFacts.find((f) => f.id === params.factId);
     if (!fact) throw new Error('找不到要改写的段落');
     const currentPick = current.picks.find((p) => p.factId === fact.id);
     const effectiveFact = currentPick ? { ...fact, text: currentPick.text } : fact;
-    const siblingBullets = current.facts
+    const siblingBullets = allDraftFacts
       .filter((f) => f.kind === 'bullet' && f.id !== fact.id && f.group === fact.group)
       .map((f) => current.picks.find((p) => p.factId === f.id)?.text ?? f.text);
 
@@ -1273,7 +1512,7 @@ export async function generateDraftProposals(
       userId,
       model,
       targetFact: effectiveFact,
-      allFacts: current.facts,
+      allFacts: allDraftFacts,
       siblingBullets,
       contextFactIds: params.contextFactIds,
       materialIds: params.materialIds,
@@ -1283,6 +1522,7 @@ export async function generateDraftProposals(
       jdText: job.jd,
       jobLabel: `${job.company} · ${job.title}`,
       styleHint: params.style ? STYLE_HINTS[params.style] : undefined,
+      rewriteDepth,
       customInstruction: params.customInstruction,
       deepReview: params.deepReview,
       includeGlobalSkeleton: params.includeGlobalSkeleton,
@@ -1306,11 +1546,14 @@ export async function generateDraftProposals(
       id: crypto.randomUUID(),
       factId: fact.id,
       style: params.style ?? 'clear',
+      rewriteDepth: fastOut.rewriteDepth,
       section: fact.section,
       group: fact.group,
       original: effectiveFact.text,
       suggested: fastOut.suggested,
       reason: fastOut.reason,
+      ...(fastOut.elaboratedPoints ? { elaboratedPoints: fastOut.elaboratedPoints } : {}),
+      ...(fastOut.defenseTip ? { defenseTip: fastOut.defenseTip } : {}),
       ...(fastOut.reviewerCritique ? { reviewerCritique: fastOut.reviewerCritique } : {}),
       ...(fastOut.interviewQuestion ? { interviewQuestion: fastOut.interviewQuestion } : {}),
       ...(fastOut.claims ? { claims: fastOut.claims } : {}),
@@ -1324,18 +1567,40 @@ export async function generateDraftProposals(
     generated = [proposal];
     note = fastOut.retriedForRisk
       ? '已生成改写提案并自动完成风控纠偏，请审阅后决定是否采纳'
-      : params.deepReview
-        ? '已生成双轮审稿（起草+招聘官挑刺）改写提案，请审阅后决定是否采纳'
-        : '已生成单句改写提案，请审阅后决定是否采纳';
+      : `已按「${REWRITE_DEPTH_PRESETS[fastOut.rewriteDepth].label}」生成单句改写提案${params.deepReview ? '（含双轮审稿）' : ''}，请审阅后决定是否采纳`;
   } else {
     if (!model) throw new Error('请先在右上角「设置」中配置模型密钥后再生成改写提案');
-    const quoted = current.facts.filter(
-      (fact) => fact.kind === 'bullet' && current.picks.some((pick) => pick.factId === fact.id),
-    );
-    const outcome = await suggestBatchProposals(model, quoted, job.requirements);
+    const targetIdSet =
+      Array.isArray(params.factIds) && params.factIds.length > 0 ? new Set(params.factIds) : null;
+    const quoted = allDraftFacts
+      .filter(
+        (fact) =>
+          fact.kind === 'bullet' &&
+          (targetIdSet ? targetIdSet.has(fact.id) : current.picks.some((pick) => pick.factId === fact.id)),
+      )
+      .map((fact) => {
+        const pickedText = current.picks.find((pick) => pick.factId === fact.id)?.text;
+        return pickedText ? { ...fact, text: pickedText } : fact;
+      });
+    const linkedMaterialIds = new Set<string>(params.materialIds ?? []);
+    const quotedGroups = Array.from(new Set(quoted.map((q) => q.group).filter(Boolean)));
+    for (const grp of quotedGroups) {
+      const linkedForGroup = await listMaterialsLinkedToTarget(userId, { group: grp });
+      for (const lm of linkedForGroup) linkedMaterialIds.add(lm.id);
+    }
+    const materials = await loadSelectedMaterials(userId, Array.from(linkedMaterialIds), 6, {
+      queryText: job.jd,
+    });
+    const pack = await resolveEffectivePromptPack(userId, params.promptPackId, directionCtx?.key);
+    const depthRuleText = resolveDepthPolicyText(pack, rewriteDepth);
+    const outcome = await suggestBatchProposals(model, quoted, job.requirements, {
+      rewriteDepth,
+      materials,
+      depthRuleText,
+    });
     generated = outcome.proposals.map((p) => ({
       ...p,
-      ...(params.promptPackId ? { promptPackId: params.promptPackId } : {}),
+      promptPackId: pack.id,
     }));
     note = outcome.note;
   }
@@ -1373,6 +1638,7 @@ export async function investigateDraftRequirement(
     directionId?: string;
     manualFactIds?: string[];
     manualMaterialIds?: string[];
+    rewriteDepth?: RewriteDepth;
     deepReview?: boolean;
     targetFactId?: string;
     clarificationGroup?: string;
@@ -1485,6 +1751,7 @@ export async function investigateDraftRequirement(
     promptPackId: params.promptPackId,
     manualFactIds: params.manualFactIds,
     manualMaterialIds: params.manualMaterialIds,
+    rewriteDepth: params.rewriteDepth,
     deepReview: params.deepReview,
     answeredClarification,
     forcedTargetFactId: params.targetFactId,
@@ -1571,8 +1838,9 @@ export async function decideDraftProposal(
     params.action === 'edit'
       ? inspectRewriteRisks(target.original, chosenText, { isSkillFusion: target.style === 'skill_fusion' })
       : target.riskFlags;
+  const blockingRisks = effectiveRisks.filter((r) => r.code !== 'placeholder_unfilled');
 
-  if (params.action === 'accept' && effectiveRisks.length > 0 && params.confirmRisk !== true) {
+  if (params.action === 'accept' && blockingRisks.length > 0 && params.confirmRisk !== true) {
     const err = new Error('该改写包含事实或口径风险提示，请二次确认后再采纳，或选择手改。') as Error & {
       status: number;
       code: string;
@@ -1606,6 +1874,46 @@ export async function decideDraftProposal(
     return getDraft(userId, draftId);
   }
 
+  // Update Stretch Ledger for 2nd/3rd tier (enrich / elevate); clear when re-accepted under 1st tier (faithful)
+  const depth: RewriteDepth = target.rewriteDepth ?? 'faithful';
+  const existingLedger = current.overrides.stretchLedger ?? [];
+  let nextLedger: StretchLedgerEntry[];
+  if (depth === 'enrich' || depth === 'elevate') {
+    const usedIds = (target.usedMaterials ?? []).map((m) => m.id).filter(Boolean);
+    const matRows =
+      usedIds.length > 0
+        ? ((await db
+            .select()
+            .from(careerReferenceMaterials)
+            .where(and(eq(careerReferenceMaterials.userId, userId), inArray(careerReferenceMaterials.id, usedIds)))) as Array<
+            Record<string, unknown>
+          >)
+        : [];
+    const relPathMap = new Map(matRows.map((r) => [String(r.id), String(r.relPath ?? '')]));
+    const entry: StretchLedgerEntry = {
+      factId: target.factId,
+      group: target.group,
+      section: target.section,
+      depth,
+      original: target.original,
+      finalText: chosenText,
+      elaboratedPoints: target.elaboratedPoints ?? [],
+      ...(target.defenseTip ? { defenseTip: target.defenseTip } : {}),
+      usedMaterials: (target.usedMaterials ?? []).map((m) => ({
+        id: m.id,
+        title: m.title,
+        positioning: m.positioning,
+        ...(relPathMap.get(m.id) ? { relPath: relPathMap.get(m.id) } : {}),
+      })),
+      proposalId: target.id,
+      decidedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    nextLedger = [entry, ...existingLedger.filter((item) => item.factId !== target.factId)];
+  } else {
+    nextLedger = existingLedger.filter((item) => item.factId !== target.factId);
+  }
+
   // Ensure the fact is pinned/unremoved and apply the chosen text into edits.
   return reviseDraft(
     userId,
@@ -1615,6 +1923,7 @@ export async function decideDraftProposal(
       unremoved: [target.factId],
       edits: { [target.factId]: chosenText },
       proposals: nextProposals,
+      stretchLedger: nextLedger,
     },
     params.expectedRevision,
   );
@@ -1624,11 +1933,16 @@ export async function decideDraftProposal(
 
 export async function listFinals(userId: string) {
   await dbReady;
-  const rows = await db.select().from(careerFinals).where(eq(careerFinals.userId, userId)).orderBy(desc(careerFinals.createdAt));
-  return rows.map((row: FinalRow) => ({
-    ...row,
-    pdfFileName: row.pdfPath ? basename(row.pdfPath) : '',
-  }));
+  const rows = (await db.select().from(careerFinals).where(eq(careerFinals.userId, userId)).orderBy(desc(careerFinals.createdAt))) as FinalRow[];
+  return rows.map((row) => {
+    const content = row.content as FinalContent | undefined;
+    const stretchCount = Array.isArray(content?.stretchLedger) ? content.stretchLedger.length : 0;
+    return {
+      ...row,
+      pdfFileName: row.pdfPath ? basename(row.pdfPath) : '',
+      stretchCount,
+    };
+  });
 }
 
 export async function getFinal(userId: string, finalId: string) {
@@ -1681,6 +1995,8 @@ interface FinalContent {
   jobLink?: string;
   /** When the company background was read, so a later re-run cannot rewrite it. */
   backgroundReadAt?: string;
+  /** Frozen Stretch Ledger entries for 2nd/3rd tier rewrites on this finalised resume. */
+  stretchLedger?: StretchLedgerEntry[];
   /** Digest of the content at finalisation; equal content finalised twice is the same final. */
   fingerprint: string;
   fullName: string;
@@ -1701,6 +2017,7 @@ type FinalFingerprintInput = {
   backgroundReadAt?: string;
   sources: unknown[];
   theme: Record<string, unknown>;
+  stretchLedger?: StretchLedgerEntry[];
 };
 
 /**
@@ -1737,6 +2054,9 @@ export function finalizeFingerprint(input: FinalFingerprintInput): string {
         backgroundReadAt: input.backgroundReadAt ?? '',
         sources: stripVolatile(input.sources),
         theme: input.theme,
+        ...(input.stretchLedger && input.stretchLedger.length > 0
+          ? { stretchLedger: stripVolatile(input.stretchLedger) }
+          : {}),
       }),
     )
     .digest('hex');
@@ -1768,7 +2088,12 @@ async function writeDraftState(params: {
   expectedRevision?: number;
 }): Promise<number> {
   await dbReady;
-  const stamp = db.transaction((tx: any) => {
+  const stamp = db.transaction((tx: {
+    select: typeof db.select;
+    delete: typeof db.delete;
+    insert: typeof db.insert;
+    update: typeof db.update;
+  }) => {
     const rows = tx
       .select()
       .from(careerDrafts)
@@ -2124,7 +2449,16 @@ export async function syncDraftEditsFromSections(
   };
   collect(sections);
   const addedById = new Map<string, ManualItem>();
-  for (const item of overrides.added ?? []) if (visible.has(item.text.trim()) || result.added.some((next) => next.id === item.id)) addedById.set(item.id, item);
+  for (const item of overrides.added ?? []) {
+    if (item.kind === 'header') {
+      const hasChild = (overrides.added ?? []).some(
+        (b) => b.id !== item.id && b.group === item.group && visible.has(b.text.trim()),
+      );
+      if (hasChild || visible.has(item.text.trim())) addedById.set(item.id, item);
+    } else if (visible.has(item.text.trim()) || result.added.some((next) => next.id === item.id)) {
+      addedById.set(item.id, item);
+    }
+  }
   for (const item of result.added) addedById.set(item.id, item);
   const updatedPicks = picks.map((pick) => {
     const edited = result.edits[pick.factId];
@@ -2199,15 +2533,72 @@ function finalResume(final: { id: string; content: FinalContent; createdAt: Date
  * content returns the final already made, so a double click cannot create two
  * versions; a deliberate re-finalise after an edit makes the next version.
  */
+export interface UnfilledPlaceholderItem {
+  factId?: string;
+  group?: string;
+  text: string;
+  placeholders: string[];
+}
+
+export class PlaceholderBlockingError extends Error {
+  status = 400;
+  code = 'PLACEHOLDER_UNFILLED';
+  unfilledPlaceholders: UnfilledPlaceholderItem[];
+  constructor(items: UnfilledPlaceholderItem[]) {
+    super(
+      `草稿正文中仍有 ${items.length} 处待手工核填的数字占位符（如 ${items[0]?.placeholders[0] ?? '[建议核填量级: XX%]'}），请替换为真实或确认后的合理量级后再定稿。`,
+    );
+    this.name = 'PlaceholderBlockingError';
+    this.unfilledPlaceholders = items;
+  }
+}
+
 export class ProvisionalConfirmationError extends Error {
   status = 400;
   code = 'PROVISIONAL_CONFIRM_REQUIRED';
   unconfirmedItems: UnconfirmedDraftItem[];
   constructor(items: UnconfirmedDraftItem[]) {
-    super(`这份稿件还有 ${items.length} 条未核准或暂用的内容，请逐条核对或二次确认后再定稿。`);
+    super(`这份稿件还有 ${items.length} 条未核准、暂用或 3 档升维重构的内容，请逐条核对或二次确认后再定稿。`);
     this.name = 'ProvisionalConfirmationError';
     this.unconfirmedItems = items;
   }
+}
+
+function collectPlaceholderStrings(value: unknown, out: string[]) {
+  if (typeof value === 'string') {
+    const hits = findMetricPlaceholders(value);
+    if (hits.length > 0) out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectPlaceholderStrings(item, out);
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const v of Object.values(value as Record<string, unknown>)) collectPlaceholderStrings(v, out);
+  }
+}
+
+function scanDraftUnfilledPlaceholders(sections: ResumeSection[], picks: Pick[], facts: Fact[]): UnfilledPlaceholderItem[] {
+  const items: UnfilledPlaceholderItem[] = [];
+  const seenTexts = new Set<string>();
+  const factGroupMap = new Map(facts.map((f) => [f.id, f.group]));
+  for (const pick of picks) {
+    const hits = findMetricPlaceholders(pick.text);
+    if (hits.length > 0) {
+      seenTexts.add(pick.text.trim());
+      items.push({ factId: pick.factId, group: factGroupMap.get(pick.factId), text: pick.text, placeholders: hits });
+    }
+  }
+  const rawStrings: string[] = [];
+  collectPlaceholderStrings(sections, rawStrings);
+  for (const str of rawStrings) {
+    const trimmed = str.trim();
+    if (!trimmed || seenTexts.has(trimmed)) continue;
+    seenTexts.add(trimmed);
+    items.push({ text: trimmed, placeholders: findMetricPlaceholders(trimmed) });
+  }
+  return items;
 }
 
 export async function finalizeDraft(
@@ -2229,8 +2620,37 @@ export async function finalizeDraft(
   const syncedResume = (await resumeRepository.findById(draft.resumeId)) ?? resume;
   const sections = (syncedResume.sections as ResumeSection[]).filter((section) => section.visible !== false);
   const frozen = (await getDraft(userId, draftId)) ?? draft;
-  if (frozen.unconfirmedItems.length > 0 && options.confirmProvisional !== true) {
-    throw new ProvisionalConfirmationError(frozen.unconfirmedItems);
+
+  const placeholderHits = scanDraftUnfilledPlaceholders(sections, frozen.picks, frozen.facts);
+  if (placeholderHits.length > 0) {
+    throw new PlaceholderBlockingError(placeholderHits);
+  }
+
+  const activePickIds = new Set(frozen.picks.map((p) => p.factId));
+  const activeStretch: StretchLedgerEntry[] = (frozen.overrides.stretchLedger ?? [])
+    .filter((entry) => activePickIds.has(entry.factId))
+    .map((entry) => {
+      const currentText = frozen.picks.find((p) => p.factId === entry.factId)?.text ?? entry.finalText;
+      return { ...entry, finalText: currentText };
+    });
+
+  const existingUnconfirmedIds = new Set(frozen.unconfirmedItems.map((i) => i.factId));
+  const elevateGateItems: UnconfirmedDraftItem[] = activeStretch
+    .filter((e) => e.depth === 'elevate' && !existingUnconfirmedIds.has(e.factId))
+    .map((e) => ({
+      factId: e.factId,
+      section: e.section || '工作经历',
+      group: e.group,
+      text: e.finalText,
+      status: 'elevated',
+      note: e.defenseTip
+        ? `3档升维 · 圆场口径：${e.defenseTip.slice(0, 90)}`
+        : '3档升维重构条目：请确认已理解嫁接机制与面试圆场底牌后放行定稿',
+    }));
+
+  const gateItems = [...frozen.unconfirmedItems, ...elevateGateItems];
+  if (gateItems.length > 0 && options.confirmProvisional !== true) {
+    throw new ProvisionalConfirmationError(gateItems);
   }
   const sources = frozen.picks.map((pick) => ({
     factId: pick.factId,
@@ -2254,7 +2674,19 @@ export async function finalizeDraft(
   // Why the background is empty is part of the record: "no research" and
   // "research said nothing" lead to different reading of the draft.
   const backgroundStatus = snapshot.backgroundStatus ?? job?.research?.status ?? 'skipped';
-  const fingerprint = finalizeFingerprint({ title: syncedResume.title, template: syncedResume.template, sections, jd, background, backgroundStatus, jobLink, backgroundReadAt, sources, theme });
+  const fingerprint = finalizeFingerprint({
+    title: syncedResume.title,
+    template: syncedResume.template,
+    sections,
+    jd,
+    background,
+    backgroundStatus,
+    jobLink,
+    backgroundReadAt,
+    sources,
+    theme,
+    ...(activeStretch.length > 0 ? { stretchLedger: activeStretch } : {}),
+  });
   const previous = (await listFinals(userId) as FinalRow[]).find((row) => row.draftId === draftId);
   if (previous && (previous.content as FinalContent).fingerprint === fingerprint) {
     const base = finalFileName(previous, (previous.content as FinalContent).fullName, '');
@@ -2265,7 +2697,20 @@ export async function finalizeDraft(
   const version = Math.max(0, ...siblings.map((row) => row.version)) + 1;
   const id = crypto.randomUUID();
   const fullName = fullNameOf(frozen.picks, frozen.facts);
-  const content: FinalContent = { title: syncedResume.title, template: syncedResume.template, sections, fingerprint, fullName, theme, jd, background, backgroundStatus, jobLink, backgroundReadAt };
+  const content: FinalContent = {
+    title: syncedResume.title,
+    template: syncedResume.template,
+    sections,
+    fingerprint,
+    fullName,
+    theme,
+    jd,
+    background,
+    backgroundStatus,
+    jobLink,
+    backgroundReadAt,
+    ...(activeStretch.length > 0 ? { stretchLedger: activeStretch } : {}),
+  };
   const { docx, pdf, pageCount } = await renderFinal({ ...syncedResume, sections, themeConfig: theme } as typeof syncedResume);
   const dir = exportsDir();
   const docxPath = join(dir, `${id}.docx`);
@@ -2403,30 +2848,79 @@ export interface FocusBullet {
   text: string;
 }
 
+async function buildStretchInterviewFocus(
+  userId: string,
+  ledger: StretchLedgerEntry[] | undefined,
+): Promise<StretchInterviewItem[] | undefined> {
+  if (!ledger || ledger.length === 0) return undefined;
+  const allMaterialIds = Array.from(
+    new Set(ledger.flatMap((e) => (e.usedMaterials ?? []).map((m) => m.id)).filter(Boolean)),
+  );
+  const loadedMaterials =
+    allMaterialIds.length > 0
+      ? await loadSelectedMaterials(userId, allMaterialIds, 6, {
+          queryText: ledger.map((e) => e.finalText).join(' '),
+        })
+      : [];
+  const matMap = new Map(loadedMaterials.map((m) => [m.id, m]));
+  return ledger.slice(0, 6).map((e) => ({
+    factId: e.factId,
+    section: e.section || '工作经历',
+    group: e.group,
+    depth: e.depth === 'elevate' ? 'elevate' : 'enrich',
+    original: e.original,
+    finalText: e.finalText,
+    elaboratedPoints: e.elaboratedPoints ?? [],
+    ...(e.defenseTip ? { defenseTip: e.defenseTip } : {}),
+    materialSnippets: (e.usedMaterials ?? [])
+      .map((m) => {
+        const loaded = matMap.get(m.id);
+        return {
+          id: m.id,
+          title: m.title,
+          positioning: m.positioning,
+          snippet: loaded?.contentSnippet || loaded?.summary || '',
+        };
+      })
+      .filter((s) => s.title)
+      .slice(0, 3),
+  }));
+}
+
 /** Starts practice from a final: the interviewer reads the résumé exactly as it was sent. */
 export async function startInterview(
   userId: string,
   finalId: string,
   interviewers: InterviewerConfig[],
   focusBullet?: FocusBullet,
+  options: { focusStretch?: boolean } = {},
 ): Promise<{ sessionId: string }> {
   await dbReady;
   const final = await getFinal(userId, finalId);
   if (!final) throw new Error('定稿不存在');
   if (!interviewers?.length) throw new Error('请选择至少一位面试官');
+  const finalContent = final.content as FinalContent;
+  const stretchFocus =
+    options.focusStretch !== false
+      ? await buildStretchInterviewFocus(userId, finalContent.stretchLedger)
+      : undefined;
   const sessionId = crypto.randomUUID();
   await db.insert(interviewSessions).values({
     id: sessionId,
     userId,
     resumeId: null,
     careerFinalId: finalId,
-    resumeSnapshot: (final.content as FinalContent).sections,
+    resumeSnapshot: finalContent.sections,
     jobDescription: final.jd,
     jobTitle: `${final.company} ${final.title}`,
     selectedInterviewers: interviewers,
   } as never);
   for (const [index, interviewer] of interviewers.entries()) {
-    const config = index === 0 && focusBullet ? { ...interviewer, focusBullet } : interviewer;
+    const config: InterviewerConfig = {
+      ...interviewer,
+      ...(index === 0 && focusBullet ? { focusBullet } : {}),
+      ...(stretchFocus && stretchFocus.length > 0 ? { stretchFocus } : {}),
+    };
     await interviewRepository.createRound({ sessionId, interviewerType: interviewer.type, interviewerConfig: config as never, sortOrder: index });
   }
   return { sessionId };
@@ -2438,6 +2932,7 @@ export async function startDraftInterview(
   draftId: string,
   interviewers: InterviewerConfig[],
   focusBullet?: FocusBullet,
+  options: { focusStretch?: boolean } = {},
 ): Promise<{ sessionId: string }> {
   await dbReady;
   const draft = await getDraft(userId, draftId);
@@ -2448,6 +2943,12 @@ export async function startDraftInterview(
   const sections = ((resume?.sections ?? buildSections(draft.facts, draft.picks, draft.jobTitle, draft.overrides)) as ResumeSection[]).filter(
     (s) => s.visible !== false,
   );
+  const activePickIds = new Set(draft.picks.map((p) => p.factId));
+  const activeLedger = (draft.overrides.stretchLedger ?? []).filter((e) => activePickIds.has(e.factId));
+  const stretchFocus =
+    options.focusStretch !== false
+      ? await buildStretchInterviewFocus(userId, activeLedger)
+      : undefined;
   const sessionId = crypto.randomUUID();
   await db.insert(interviewSessions).values({
     id: sessionId,
@@ -2460,7 +2961,11 @@ export async function startDraftInterview(
     selectedInterviewers: interviewers,
   } as never);
   for (const [index, interviewer] of interviewers.entries()) {
-    const config = index === 0 && focusBullet ? { ...interviewer, focusBullet } : interviewer;
+    const config: InterviewerConfig = {
+      ...interviewer,
+      ...(index === 0 && focusBullet ? { focusBullet } : {}),
+      ...(stretchFocus && stretchFocus.length > 0 ? { stretchFocus } : {}),
+    };
     await interviewRepository.createRound({ sessionId, interviewerType: interviewer.type, interviewerConfig: config as never, sortOrder: index });
   }
   return { sessionId };

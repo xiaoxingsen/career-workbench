@@ -14,7 +14,10 @@ const LEGACY_STYLES_KEY = 'career_custom_optimize_styles_v1';
 
 interface PromptsListResponse {
   items: PromptPackView[];
-  defaultStages: Record<'select' | 'clarify' | 'rewrite' | 'review', string>;
+  defaultStages: Record<
+    'select' | 'clarify' | 'rewrite' | 'review' | 'depthFaithful' | 'depthEnrich' | 'depthElevate',
+    string
+  >;
 }
 
 export function PromptPacksPanel() {
@@ -35,6 +38,9 @@ export function PromptPacksPanel() {
   const [selectPrompt, setSelectPrompt] = useState('');
   const [clarifyPrompt, setClarifyPrompt] = useState('');
   const [reviewPrompt, setReviewPrompt] = useState('');
+  const [depthFaithfulPrompt, setDepthFaithfulPrompt] = useState('');
+  const [depthEnrichPrompt, setDepthEnrichPrompt] = useState('');
+  const [depthElevatePrompt, setDepthElevatePrompt] = useState('');
   const [bannedWordsText, setBannedWordsText] = useState('');
   const [enableDeepReview, setEnableDeepReview] = useState(false);
   const [autoRetry, setAutoRetry] = useState(true);
@@ -73,6 +79,9 @@ export function PromptPacksPanel() {
     setSelectPrompt(pack.stages.select ?? '');
     setClarifyPrompt(pack.stages.clarify ?? '');
     setReviewPrompt(pack.stages.review ?? '');
+    setDepthFaithfulPrompt(pack.stages.depthFaithful ?? '');
+    setDepthEnrichPrompt(pack.stages.depthEnrich ?? '');
+    setDepthElevatePrompt(pack.stages.depthElevate ?? '');
     setBannedWordsText(pack.writingGuard.bannedWords.join('、'));
     setEnableDeepReview(pack.options.enableDeepReview);
     setAutoRetry(pack.options.autoRetryOnSevereRisk);
@@ -116,6 +125,9 @@ export function PromptPacksPanel() {
           select: selectPrompt.trim() || undefined,
           clarify: clarifyPrompt.trim() || undefined,
           review: reviewPrompt.trim() || undefined,
+          depthFaithful: depthFaithfulPrompt.trim() || undefined,
+          depthEnrich: depthEnrichPrompt.trim() || undefined,
+          depthElevate: depthElevatePrompt.trim() || undefined,
         },
         writingGuard: {
           bannedWords,
@@ -361,6 +373,50 @@ export function PromptPacksPanel() {
                   className="text-xs"
                 />
               </div>
+
+              <details className="space-y-2 rounded border border-zinc-100 bg-zinc-50/70 p-2.5 dark:border-zinc-800 dark:bg-zinc-900/40">
+                <summary className="cursor-pointer font-medium text-zinc-700 dark:text-zinc-300">
+                  三档润色力度策略：1档·原貌精修 / 2档·素材扩写 / 3档·升维重构（可微调扩展）
+                </summary>
+                <div className="mt-2 space-y-2">
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                      1档·原貌精修（faithful，留空继承默认）
+                    </Label>
+                    <Textarea
+                      rows={2}
+                      value={depthFaithfulPrompt}
+                      onChange={(e) => setDepthFaithfulPrompt(e.target.value)}
+                      placeholder={defaultStages.depthFaithful}
+                      className="text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-sky-700 dark:text-sky-300">
+                      2档·素材扩写（enrich，留空继承默认）
+                    </Label>
+                    <Textarea
+                      rows={3}
+                      value={depthEnrichPrompt}
+                      onChange={(e) => setDepthEnrichPrompt(e.target.value)}
+                      placeholder={defaultStages.depthEnrich}
+                      className="text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-amber-700 dark:text-amber-300">
+                      3档·升维重构（elevate，留空继承默认）
+                    </Label>
+                    <Textarea
+                      rows={3}
+                      value={depthElevatePrompt}
+                      onChange={(e) => setDepthElevatePrompt(e.target.value)}
+                      placeholder={defaultStages.depthElevate}
+                      className="text-xs"
+                    />
+                  </div>
+                </div>
+              </details>
 
               <details className="space-y-2 rounded border border-zinc-100 bg-zinc-50/70 p-2.5 dark:border-zinc-800 dark:bg-zinc-900/40">
                 <summary className="cursor-pointer font-medium text-zinc-700 dark:text-zinc-300">

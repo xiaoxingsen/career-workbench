@@ -1,3 +1,15 @@
+export interface StretchInterviewItem {
+  factId: string;
+  section: string;
+  group: string;
+  depth: 'enrich' | 'elevate';
+  original: string;
+  finalText: string;
+  elaboratedPoints: string[];
+  defenseTip?: string;
+  materialSnippets?: Array<{ id: string; title: string; positioning: string; snippet: string }>;
+}
+
 export interface InterviewerConfig {
   type: string;
   name: string;
@@ -8,6 +20,8 @@ export interface InterviewerConfig {
   focusAreas: string[];
   systemPrompt: string;
   personality: string;
+  focusBullet?: { section?: string; group?: string; text: string };
+  stretchFocus?: StretchInterviewItem[];
 }
 
 export type InterviewSessionStatus = 'preparing' | 'in_progress' | 'paused' | 'completed';

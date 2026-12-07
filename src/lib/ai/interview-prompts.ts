@@ -1,4 +1,4 @@
-import type { InterviewerConfig } from '@/types/interview';
+import type { InterviewerConfig, StretchInterviewItem } from '@/types/interview';
 
 export function buildInterviewSystemPrompt(params: {
   interviewer: InterviewerConfig;
@@ -7,8 +7,9 @@ export function buildInterviewSystemPrompt(params: {
   maxQuestions: number;
   locale: string;
   focusBullet?: { section?: string; group?: string; text: string };
+  stretchFocus?: StretchInterviewItem[];
 }) {
-  const { interviewer, jobDescription, resumeContent, maxQuestions, locale, focusBullet } = params;
+  const { interviewer, jobDescription, resumeContent, maxQuestions, locale, focusBullet, stretchFocus } = params;
   const lang = locale === 'zh' ? '中文' : 'English';
 
   // Rounds created before 2026-11-26 could be stored with only `type`/`name`
@@ -22,6 +23,57 @@ export function buildInterviewSystemPrompt(params: {
   const focus = focusAreas.length > 0
     ? focusAreas.join(locale === 'zh' ? '、' : ', ')
     : (locale === 'zh' ? '综合能力' : 'overall capability');
+
+  const stretchBlockZh =
+    stretchFocus && stretchFocus.length > 0
+      ? [
+          '<targeted_stretch_pressure_interview>',
+          '## 防穿帮定向压力面（针对扩写 / 升维条目重点深挖）',
+          '候选人希望你专门对下列简历中的「扩写/升维项」进行 2~3 层连续压力追问，重点检查虚实接缝处是否站得住（如规则边界、异常兜底、指标口径分母与数据来源）：',
+          ...stretchFocus.map((item, idx) =>
+            [
+              `${idx + 1}. [${item.depth === 'elevate' ? '3档·升维重构' : '2档·素材扩写'} · ${item.group}]`,
+              `   - 投递终稿句：${item.finalText}`,
+              `   - 真实底线原句（供你精准抓接缝追问，不要直接拆穿说你有原句，而是像真实面试官顺藤摸瓜深挖）：${item.original}`,
+              item.elaboratedPoints.length > 0 ? `   - 重点补全/嫁接点：${item.elaboratedPoints.join('；')}` : '',
+              item.defenseTip ? `   - 候选人预备圆场底牌：${item.defenseTip}` : '',
+              item.materialSnippets && item.materialSnippets.length > 0
+                ? `   - 关联项目/蓝本素材参考：\n${item.materialSnippets.map((m) => `     * 《${m.title}》(${m.positioning}): ${m.snippet.slice(0, 380)}`).join('\n')}`
+                : '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          ),
+          '追问与反馈要求：',
+          '1. 针对上述条目的机制/规则边界/异常兜底/指标口径分母连续追问 2~3 层，检验候选人是否真懂流程细节；',
+          '2. 若候选人回答发虚或卡壳，在简短点破漏洞后，引用上方【关联项目/蓝本素材参考】中的具体机制或口径给出一句扎实的改进答法示范。',
+          '</targeted_stretch_pressure_interview>',
+          '',
+        ].join('\n')
+      : '';
+
+  const stretchBlockEn =
+    stretchFocus && stretchFocus.length > 0
+      ? [
+          '<targeted_stretch_pressure_interview>',
+          '## Anti-Leak Stress Interview Focus (Elaborated / Elevated Claims)',
+          'Drill 2-3 follow-up layers at the seam between original baseline work and elevated mechanisms (rule boundaries, fallback handling, metric denominators):',
+          ...stretchFocus.map((item, idx) =>
+            [
+              `${idx + 1}. [${item.depth} · ${item.group}] Final: ${item.finalText}`,
+              `   Baseline: ${item.original}`,
+              item.elaboratedPoints.length > 0 ? `   Elaborated points: ${item.elaboratedPoints.join('; ')}` : '',
+              item.materialSnippets && item.materialSnippets.length > 0
+                ? `   Linked materials: ${item.materialSnippets.map((m) => `${m.title}: ${m.snippet.slice(0, 240)}`).join(' | ')}`
+                : '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          ),
+          '</targeted_stretch_pressure_interview>',
+          '',
+        ].join('\n')
+      : '';
 
   if (locale === 'zh') {
     return `# 角色设定
@@ -49,7 +101,7 @@ ${focusBullet ? `## 本次定向深挖（单句专项追问）
 「${focusBullet.text}」${focusBullet.group ? `（出自：${focusBullet.section ? `${focusBullet.section} · ` : ''}${focusBullet.group}）` : ''}
 请你在简短开场后，**第一问就直接围绕这一句话展开深挖**：核对候选人的个人实际贡献、边界、指标口径、技术/方案取舍及可能被面试官质疑的点，再逐步关联岗位要求追问。
 
-` : ''}## 招聘岗位 JD
+` : ''}${stretchBlockZh}## 招聘岗位 JD
 ${jobDescription}
 
 ## 候选人简历
@@ -111,7 +163,7 @@ ${style}
 ## Focus Areas for This Round
 ${focus}
 
-## Job Description
+${stretchBlockEn}## Job Description
 ${jobDescription}
 
 ## Candidate Resume

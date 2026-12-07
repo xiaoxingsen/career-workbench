@@ -197,12 +197,30 @@ export type ProposalRiskCode =
   | 'cross_time_skill_fusion'
   | 'jd_verbatim_copy'
   | 'external_metric_leak'
-  | 'ungrounded_claim';
+  | 'ungrounded_claim'
+  | 'placeholder_unfilled';
 
 export interface ProposalRiskFlag {
   code: ProposalRiskCode;
   label: string;
   detail: string;
+}
+
+export type RewriteDepth = 'faithful' | 'enrich' | 'elevate';
+
+export interface StretchLedgerEntry {
+  factId: string;
+  section: string;
+  group: string;
+  depth: 'enrich' | 'elevate';
+  original: string;
+  finalText: string;
+  elaboratedPoints: string[];
+  defenseTip?: string;
+  usedMaterials: Array<{ id: string; title: string; positioning: string; relPath?: string }>;
+  proposalId?: string;
+  decidedAt?: string;
+  updatedAt: string;
 }
 
 export type ProposalStyle = 'batch' | 'clear' | 'quantify' | 'star' | 'jd' | 'skill_fusion' | 'investigate';
@@ -236,11 +254,14 @@ export interface RewriteProposal {
   factId: string;
   requirementId?: string;
   style: ProposalStyle;
+  rewriteDepth?: RewriteDepth;
   section: string;
   group: string;
   original: string;
   suggested: string;
   reason: string;
+  elaboratedPoints?: string[];
+  defenseTip?: string;
   reviewerCritique?: string;
   interviewQuestion?: string;
   claims?: ProposalClaim[];
@@ -341,6 +362,8 @@ export interface Overrides {
   clarifications?: DraftClarification[];
   /** Selected section IDs for selective export (empty/undefined means all). */
   exportSections?: string[];
+  /** Ledger of enriched / elevated sentences with defense tips and material backing. */
+  stretchLedger?: StretchLedgerEntry[];
   /** Pre-populated context from Visual Discovery Workbench when promoted to draft. */
   initialContext?: {
     directionKey?: string;
@@ -350,7 +373,7 @@ export interface Overrides {
   };
 }
 
-/** One sentence that exists only in this draft. */
+/** One sentence or heading that exists only in this draft. */
 export interface ManualItem {
   id: string;
   /** Which section it belongs to, e.g. 工作经历. */
@@ -358,6 +381,10 @@ export interface ManualItem {
   /** Which entry it belongs to inside that section. */
   group: string;
   text: string;
+  /** Defaults to `'bullet'`; set to `'header'` for a newly generated experience entry heading. */
+  kind?: 'header' | 'bullet';
+  /** Provenance label shown in source inspection, e.g. `'公司素材新生成经历'`. */
+  sourceLabel?: string;
 }
 
 export interface FinalRecord {
@@ -375,6 +402,7 @@ export interface FinalRecord {
   docxPath: string;
   pdfPath: string;
   pdfFileName?: string;
+  stretchCount?: number;
   pageCount: number;
   createdAt: string;
 }

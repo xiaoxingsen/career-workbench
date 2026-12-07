@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Resume, QrCodesContent } from '@/types/resume';
 import { generateQrSvg } from '@/lib/qrcode';
 import { TWO_COLUMN_TEMPLATES } from '@/lib/constants';
@@ -12,15 +12,19 @@ interface QrCodeBarProps {
 
 export function QrCodeBar({ resume, template }: QrCodeBarProps) {
   const qrSection = resume.sections.find((s) => s.type === 'qr_codes');
-  if (!qrSection || !qrSection.visible) return null;
-
-  const items = ((qrSection.content as QrCodesContent).items || []).filter((q) => q.url.trim());
-
+  const isVisible = Boolean(qrSection && qrSection.visible);
+  const items = useMemo(
+    () =>
+      isVisible
+        ? ((qrSection!.content as QrCodesContent).items || []).filter((q) => q.url.trim())
+        : [],
+    [isVisible, qrSection],
+  );
+  const itemsKey = useMemo(() => JSON.stringify(items), [items]);
   const [svgs, setSvgs] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    if (items.length === 0) {
-      setSvgs({});
+    if (!isVisible || items.length === 0) {
       return;
     }
     let cancelled = false;
@@ -36,10 +40,9 @@ export function QrCodeBar({ resume, template }: QrCodeBarProps) {
       if (!cancelled) setSvgs(results);
     })();
     return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [JSON.stringify(items)]);
+  }, [isVisible, items, itemsKey]);
 
-  if (items.length === 0) return null;
+  if (!qrSection || !qrSection.visible || items.length === 0) return null;
 
   const hasAnySvg = items.some((qr) => svgs[qr.id]);
   if (!hasAnySvg) return null;

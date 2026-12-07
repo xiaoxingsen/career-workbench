@@ -9,7 +9,7 @@ export interface UnconfirmedItem {
   section: string;
   group: string;
   text: string;
-  status: 'provisional' | 'unconfirmed';
+  status: 'provisional' | 'unconfirmed' | 'elevated';
   note: string;
 }
 
@@ -36,22 +36,30 @@ export function ProvisionalModal({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-red-700 dark:text-red-300">
             <AlertTriangle className="h-5 w-5" />
-            发现 {items.length} 条未核准或暂用内容
+            发现 {items.length} 条需定稿前确认的内容
           </DialogTitle>
         </DialogHeader>
         <p className="text-xs text-zinc-600 dark:text-zinc-400">
-          以下内容在母简历里还处于「暂用」或「待核实」状态。你可以逐条从本稿移出，或确认无误后二次点击放行定稿。
+          以下条目属于「暂用待核 / 待核实」或「3档·升维重构」。请确认你已掌握升维条目的圆场口径与细节，放行定稿后系统会把所有扩写/升维记录一并冻结进投递台账的「圆场底牌」。
         </p>
         <div className="max-h-72 space-y-2 overflow-y-auto py-1">
           {items.map((item) => (
             <div
-              key={item.factId}
-              className="flex items-start justify-between gap-2 rounded-md border border-red-200 bg-red-50/70 p-2.5 text-xs dark:border-red-900/60 dark:bg-red-950/30"
+              key={`${item.status}-${item.factId}`}
+              className={`flex items-start justify-between gap-2 rounded-md border p-2.5 text-xs ${
+                item.status === 'elevated'
+                  ? 'border-amber-200 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/30'
+                  : 'border-red-200 bg-red-50/70 dark:border-red-900/60 dark:bg-red-950/30'
+              }`}
             >
               <div className="space-y-0.5">
                 <div className="flex items-center gap-1.5">
-                  <span className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-medium text-white">
-                    {item.status === 'provisional' ? '暂用待核' : '未确认'}
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium text-white ${
+                      item.status === 'elevated' ? 'bg-amber-600' : 'bg-red-600'
+                    }`}
+                  >
+                    {item.status === 'elevated' ? '3档升维' : item.status === 'provisional' ? '暂用待核' : '未确认'}
                   </span>
                   <span className="font-medium text-zinc-800 dark:text-zinc-200">
                     {item.section} · {item.group}

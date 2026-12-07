@@ -1,4 +1,78 @@
+import type { RewriteDepth } from '../types';
 import type { PromptPackOptions, PromptPackStages, PromptWritingGuard } from './types';
+
+export const PLACEHOLDER_REGEX = /[\[【]建议核填[^\]】\r\n]{1,60}[\]】]/g;
+
+export function findMetricPlaceholders(text: string): string[] {
+  if (!text) return [];
+  const matches = text.match(PLACEHOLDER_REGEX);
+  return matches ? Array.from(new Set(matches.map((m) => m.trim()))) : [];
+}
+
+export function stripMetricPlaceholders(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(PLACEHOLDER_REGEX, '')
+    .replace(/[（(]\s*[）)]/g, '')
+    .replace(/[，,、；;]{2,}/g, (m) => m[0])
+    .replace(/\s{2,}/g, ' ')
+    .replace(/([，,、；;：:])\s*([。；;，,])/g, '$2')
+    .replace(/^\s*[，,、；;]+/, '')
+    .trim();
+}
+
+export interface RewriteDepthPreset {
+  depth: RewriteDepth;
+  label: string;
+  shortLabel: string;
+  hint: string;
+  badgeClass: string;
+  defaultPrompt: string;
+}
+
+export const REWRITE_DEPTH_PRESETS: Record<RewriteDepth, RewriteDepthPreset> = {
+  faithful: {
+    depth: 'faithful',
+    label: '1档 · 原貌精修',
+    shortLabel: '原貌',
+    hint: '仅调语序/动词/去AI味，仅用原档校准术语；角色、阶段、数字 100% 锁定原句',
+    badgeClass: 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200',
+    defaultPrompt: [
+      '【1档 · 原貌精修】',
+      '- 严格忠实于原句：仅优化语序、精炼动词、去除 AI 八股味。',
+      '- 若挂载了「📘 项目原档」，仅允许用来校准专有名词和业务术语，不得补充原句未出现的动作或数字。',
+      '- 原有角色边界（参与/协助 vs 主导）、交付阶段（原型/试点/上线）与全部数字 100% 锁定。',
+    ].join('\n'),
+  },
+  enrich: {
+    depth: 'enrich',
+    label: '2档 · 素材扩写',
+    shortLabel: '扩写',
+    hint: '从📘项目原档补齐漏写的业务卡点、规则边界、异常处理与验收；可借📙蓝本术语，禁编数字与拔高角色',
+    badgeClass: 'border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-200',
+    defaultPrompt: [
+      '【2档 · 素材扩写】',
+      '- 重点从「📘 项目原档（verified_work）」提取原简历里漏写的真实业务卡点、规则校验逻辑、异常兜底处理与验收交付方式，把干瘪句扩展为立体扎实的过程描述。',
+      '- 允许从「📙 升维蓝本」借用行业通用标准术语来对齐目标 JD，但蓝本里的他司指标或功能绝不可冒充本人业绩。',
+      '- 红线不变：不拔高本人角色（参与≠主导），不篡改交付阶段，不虚构任何未在原句/原档出现的新数字。',
+      '- 必须在 JSON 中输出 elaboratedPoints 数组，逐条说明从原档/材料中补全了哪几处细节。',
+    ].join('\n'),
+  },
+  elevate: {
+    depth: 'elevate',
+    label: '3档 · 升维重构',
+    shortLabel: '升维',
+    hint: '允许嫁接📙升维蓝本高阶机制（规则引擎/评测集/状态机/人工闸门）重塑操盘深度；缺数字必须用[建议核填量级: XX%]占位并输出圆场底牌',
+    badgeClass: 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200',
+    defaultPrompt: [
+      '【3档 · 升维重构】',
+      '- 允许以「📘 项目原档」与当前经历为骨架，把「📙 升维蓝本」中的高阶产品机制（如规则引擎抽象、黄金评测集与 Badcase 归因、灰度 A/B 校验、异常状态机与人工兜底闸门）自然嫁接到当前项目场景中，按资深/目标 JD 标杆重塑架构与闭环深度。',
+      '- 严禁空洞 AI 八股文（禁用赋能/抓手/闭环等大词），必须写出具体处理对象、规则维度与运行载体。',
+      '- 严禁暗中塞入无来源假数字或偷渡蓝本里他司的现成数字！若为支撑闭环需要量化区间，必须使用显式占位符（如 `[建议核填量级: XX%]` 或 `[建议核填: 核查时长变化]`），并在 elaboratedPoints 中高亮列出待核填点。',
+      '- 必须输出 elaboratedPoints（列出嫁接/重构了哪几处机制与占位符说明）和 defenseTip（圆场底牌：明确说明对应哪份素材依据、真实底线在哪里，以及面试官深挖规则/异常/口径时的自然应答口径）。',
+    ].join('\n'),
+  },
+};
 
 export const DEFAULT_BANNED_WORDS: string[] = [
   '赋能',
@@ -93,6 +167,9 @@ export const DEFAULT_STAGE_PROMPTS: Required<PromptPackStages> = {
     '5. 外部越界与照搬检查：是否把参考素材里的他人指标当成本人成果，或照搬 JD 原句；',
     '6. 口径与分母越界检查：是否把平台总盘子写成个人功劳、跨作业单位硬算百分比、把资料量/命中率冒充业务终局、或漏标测试集条件。',
   ].join('\n'),
+  depthFaithful: REWRITE_DEPTH_PRESETS.faithful.defaultPrompt,
+  depthEnrich: REWRITE_DEPTH_PRESETS.enrich.defaultPrompt,
+  depthElevate: REWRITE_DEPTH_PRESETS.elevate.defaultPrompt,
 };
 
 export interface BuiltinPromptPackPreset {

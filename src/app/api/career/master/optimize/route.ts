@@ -6,10 +6,16 @@ import {
   type DirectionContext,
   type ExperienceOptimizeStyleOrCustom,
 } from '@/lib/career/model';
+import { loadSelectedMaterials } from '@/lib/career/optimizer/context';
+import { resolveDepthPolicyText, resolveEffectivePromptPack } from '@/lib/career/optimizer/prompts';
 import { runFastOptimize } from '@/lib/career/optimizer/runner';
 import { getMaster } from '@/lib/career/service';
 import { detectDelivery, extractNumbers } from '@/lib/career/text';
-import type { Fact } from '@/lib/career/types';
+import type { Fact, RewriteDepth } from '@/lib/career/types';
+
+function parseRewriteDepth(raw: unknown): RewriteDepth {
+  return raw === 'enrich' || raw === 'elevate' ? raw : 'faithful';
+}
 
 const VALID_STYLES = new Set<ExperienceOptimizeStyleOrCustom>([
   'natural',
@@ -64,6 +70,7 @@ export async function POST(request: NextRequest) {
       section?: unknown;
       group?: unknown;
       style?: unknown;
+      rewriteDepth?: unknown;
       promptPackId?: unknown;
       contextFactIds?: unknown;
       materialIds?: unknown;
@@ -93,9 +100,14 @@ export async function POST(request: NextRequest) {
     const direction = parseDirectionContext(body.direction);
     const deepReview = typeof body.deepReview === 'boolean' ? body.deepReview : undefined;
     const jdText = typeof body.jdText === 'string' ? body.jdText : undefined;
+    const rewriteDepth = parseRewriteDepth(body.rewriteDepth);
+    const promptPackId = typeof body.promptPackId === 'string' && body.promptPackId ? body.promptPackId : undefined;
+    const materialIds = Array.isArray(body.materialIds)
+      ? body.materialIds.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+      : [];
 
     if (body.mode === 'group' || Array.isArray(body.bullets)) {
-      if (!model) {
+      if (!previewPromptOnly && !model) {
         return NextResponse.json(
           { error: '请先点右上角「设置」填写模型密钥（支持内置预设或自定义添加任意供应商）' },
           { status: 400 },
@@ -112,16 +124,26 @@ export async function POST(request: NextRequest) {
       if (bullets.length === 0) {
         return NextResponse.json({ error: '请提供至少一条要点进行整段优化' }, { status: 400 });
       }
+      const pack = await resolveEffectivePromptPack(userId, promptPackId, direction?.key);
+      const materials = await loadSelectedMaterials(userId, materialIds, Math.max(pack.options.maxMaterials, 6), {
+        queryText: `${bullets.map((b) => b.text).join(' ')} ${jdText ?? ''}`,
+        autoLinkGroup: group || undefined,
+      });
+      const depthRuleText = resolveDepthPolicyText(pack, rewriteDepth);
       const result = await optimizeExperienceGroup(model, {
         section,
         group: group || section || '当前经历',
         bullets,
         style,
+        rewriteDepth,
+        depthRuleText,
+        materials,
         customInstruction,
         backgroundContext,
         direction,
         deepReview: deepReview === true,
         jdText,
+        previewPromptOnly,
       });
       return NextResponse.json(result);
     }
@@ -136,9 +158,6 @@ export async function POST(request: NextRequest) {
       : undefined;
     const contextFactIds = Array.isArray(body.contextFactIds)
       ? body.contextFactIds.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
-      : [];
-    const materialIds = Array.isArray(body.materialIds)
-      ? body.materialIds.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
       : [];
 
     const master = await getMaster(userId);
@@ -179,9 +198,10 @@ export async function POST(request: NextRequest) {
       siblingBullets,
       contextFactIds,
       materialIds,
-      promptPackId: typeof body.promptPackId === 'string' && body.promptPackId ? body.promptPackId : undefined,
+      promptPackId,
       direction,
       jdText,
+      rewriteDepth,
       styleHint: style === 'custom' ? undefined : STYLE_HINT_MAP[style],
       customInstruction: combinedCustom || undefined,
       deepReview,
