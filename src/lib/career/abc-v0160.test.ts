@@ -13,12 +13,14 @@ const tempDir = vi.hoisted(() => {
 });
 
 const mockGenerateText = vi.hoisted(() => vi.fn());
+const mockStreamText = vi.hoisted(() => vi.fn());
 
 vi.mock('ai', async (importOriginal) => {
   const actual = await importOriginal<typeof import('ai')>();
   return {
     ...actual,
     generateText: mockGenerateText,
+    streamText: mockStreamText,
   };
 });
 
@@ -50,6 +52,12 @@ import {
 import { parsePptxText, parseXlsxText } from './office-extract';
 import { findMetricPlaceholders } from './optimizer/pm-rubric';
 import { composeTailoredResumeForDraft } from './optimizer/holistic-composer';
+import {
+  buildTelemetrySnapshot,
+  extractUsageMetrics,
+  recalculateTelemetryCost,
+  resolveModelPricing,
+} from './optimizer/telemetry';
 import {
   createJob,
   generateDraft,
@@ -462,68 +470,110 @@ describe('v0.16.0 A-B-C workflow: office upload, vault classifier, holistic comp
     expect(localOut.draft.previewText).toContain('星河智联');
     expect(localOut.draft.previewText).toContain('华东理工大学');
 
-    // Two-stage AI composition (Stage 1 picks core materials, Stage 2 composes full resume)
-    mockGenerateText
-      .mockResolvedValueOnce({
-        text: JSON.stringify({
-          selected: [
-            { id: matIds[0], usageNote: '支撑两阶段智能调度项目经历合成' },
-            { id: matIds[1], usageNote: '补充异常工单与超时升级闭环细节' },
-            { id: matIds[2], usageNote: '补充运维知识库 Agent 检索与抽检规则' },
+    // Streaming AI composition (streamText fullStream with reasoning-delta, raw cache-hit usage, text-delta & finish)
+    const composedPayloadJson = JSON.stringify({
+      strategySummary: [
+        '放大智能调度与异常工单中台实战，弱化早期静态表单调整经历',
+        '保留在职硬锚点，融合 3 份亲历素材重塑核心项目经历',
+      ],
+      summary: '聚焦智能调度策略与异常工单自动化中台，具备从规则拆解到知识库 Agent 落地的全链路产品经验。',
+      skills: [
+        '调度与策略设计：双阶段规则引擎、异常熔断路由、指标口径拆解',
+        'AI 与产品工程：RAG 检索编排、评测抽检标准、SQL 数据分析',
+      ],
+      workExperiences: [
+        {
+          anchorId: 'fact-work-h1',
+          bullets: [
+            '调度架构重构：主导园区派单与异常路由规则重构，建立分级告警与超时兜底机制。',
+            '协同交付闭环：联合算法与运维团队对齐核心口径，推动高频工单自动化分派上线。',
           ],
-        }),
-      })
-      .mockResolvedValueOnce({
-        text: JSON.stringify({
-          strategySummary: [
-            '放大智能调度与异常工单中台实战，弱化早期静态表单调整经历',
-            '保留在职硬锚点，融合 3 份亲历素材重塑核心项目经历',
+        },
+      ],
+      projects: [
+        {
+          header: '智能调度与异常工单中台重构｜项目负责人｜2024.03–2024.11',
+          bullets: [
+            '调度引擎改造：拆分硬规则过滤与动态打分两阶段策略，保障高峰期派单稳定性。',
+            '异常路由与知识库赋能：结合 12 类异常工况与内部 Agent 排障检索，人工复核耗时降低 28%[建议核填：28%]。',
           ],
-          summary: '聚焦智能调度策略与异常工单自动化中台，具备从规则拆解到知识库 Agent 落地的全链路产品经验。',
-          skills: [
-            '调度与策略设计：双阶段规则引擎、异常熔断路由、指标口径拆解',
-            'AI 与产品工程：RAG 检索编排、评测抽检标准、SQL 数据分析',
-          ],
-          workExperiences: [
-            {
-              anchorId: 'fact-work-h1',
-              bullets: [
-                '调度架构重构：主导园区派单与异常路由规则重构，建立分级告警与超时兜底机制。',
-                '协同交付闭环：联合算法与运维团队对齐核心口径，推动高频工单自动化分派上线。',
-              ],
-            },
-          ],
-          projects: [
-            {
-              header: '智能调度与异常工单中台重构｜项目负责人｜2024.03–2024.11',
-              bullets: [
-                '调度引擎改造：拆分硬规则过滤与动态打分两阶段策略，保障高峰期派单稳定性。',
-                '异常路由与知识库赋能：结合 12 类异常工况与内部 Agent 排障检索，人工复核耗时降低 28%[建议核填：28%]。',
-              ],
-            },
-          ],
-          metricsToVerify: [
-            {
-              section: '项目经历',
-              label: '智能调度与异常工单中台重构',
-              metricText: '28%',
-              context: '人工复核耗时降幅为参考估算，请结合实际统计报表确认',
-              sourceType: 'ai_suggested',
-            },
-          ],
-        }),
-      });
+        },
+      ],
+      metricsToVerify: [
+        {
+          section: '项目经历',
+          label: '智能调度与异常工单中台重构',
+          metricText: '28%',
+          context: '人工复核耗时降幅为参考估算，请结合实际统计报表确认',
+          sourceType: 'ai_suggested',
+        },
+      ],
+    });
 
+    mockStreamText.mockReturnValueOnce({
+      fullStream: (async function* () {
+        yield { type: 'reasoning-delta', id: 'r0', text: '先锁定星河智联与华东理工锚点，再融合调度与知识库两份素材。' };
+        yield {
+          type: 'text-delta',
+          id: 't0',
+          text: composedPayloadJson.slice(0, 120),
+        };
+        yield {
+          type: 'text-delta',
+          id: 't0',
+          text: composedPayloadJson.slice(120),
+        };
+        yield {
+          type: 'raw',
+          rawValue: {
+            usage: {
+              prompt_tokens: 3000,
+              completion_tokens: 900,
+              prompt_cache_hit_tokens: 2000,
+              completion_tokens_details: { reasoning_tokens: 200 },
+            },
+          },
+        };
+        yield {
+          type: 'finish',
+          finishReason: 'stop',
+          totalUsage: {
+            inputTokens: 3000,
+            outputTokens: 900,
+            inputTokenDetails: { cacheReadTokens: 2000, noCacheTokens: 1000 },
+            outputTokenDetails: { reasoningTokens: 200, textTokens: 700 },
+          },
+        };
+      })(),
+    });
+
+    const progressEvents: string[] = [];
     const aiOut = await composeTailoredResumeForDraft({
       userId: TEST_USER_ID,
       draftId: localOut.draft.id,
       model: STUB_MODEL,
+      modelMeta: { provider: 'deepseek', modelId: 'deepseek-reasoner' },
       expectedRevision: localOut.draft.revision,
+      onProgress: (evt) => {
+        progressEvents.push(evt.type);
+      },
     });
 
     expect(aiOut.holisticPlan.usedModel).toBe(true);
     expect(aiOut.holisticPlan.selectedMaterials.length).toBeGreaterThanOrEqual(3);
     expect(aiOut.holisticPlan.metricsToVerify.length).toBeGreaterThanOrEqual(1);
+    expect(aiOut.holisticPlan.thinkingSummary).toContain('先锁定星河智联与华东理工锚点');
+    expect(aiOut.holisticPlan.telemetry?.inputTokens).toBe(3000);
+    expect(aiOut.holisticPlan.telemetry?.outputTokens).toBe(900);
+    expect(aiOut.holisticPlan.telemetry?.reasoningTokens).toBe(200);
+    expect(aiOut.holisticPlan.telemetry?.cacheHitTokens).toBe(2000);
+    expect(aiOut.holisticPlan.telemetry?.estimatedCostCny).toBeCloseTo(
+      (1000 * 4.0 + 2000 * 1.0 + 900 * 16.0) / 1_000_000,
+      5,
+    );
+    expect(progressEvents).toContain('stage');
+    expect(progressEvents).toContain('materials');
+    expect(progressEvents).toContain('delta');
     expect(findMetricPlaceholders(aiOut.draft.previewText)).toEqual([]);
     expect(aiOut.draft.previewText).not.toContain('[建议核填');
     // Locked anchors preserved
@@ -678,5 +728,58 @@ describe('v0.16.0 A-B-C workflow: office upload, vault classifier, holistic comp
     expect(remaining.items).toHaveLength(1);
     expect(remaining.items[0].id).toBe(id1);
     expect(remaining.items[0].status).toBe('shortlisted');
+  });
+
+  it('6. telemetry 模块支持内置模型定价匹配、缓存命中折扣、自定义单价覆盖与用量提取', () => {
+    const dsChatRate = resolveModelPricing({ modelId: 'deepseek-chat' });
+    expect(dsChatRate.inputPer1MCny).toBe(2.0);
+    expect(dsChatRate.cacheHitInputPer1MCny).toBe(0.5);
+    expect(dsChatRate.outputPer1MCny).toBe(8.0);
+
+    const localRate = resolveModelPricing({
+      modelId: 'qwen2.5:14b',
+      baseURL: 'http://127.0.0.1:11434/v1',
+    });
+    expect(localRate.inputPer1MCny).toBe(0);
+    expect(localRate.outputPer1MCny).toBe(0);
+
+    const rawMetrics = extractUsageMetrics(undefined, {
+      prompt_tokens: 5000,
+      completion_tokens: 1000,
+      prompt_cache_hit_tokens: 4000,
+      completion_tokens_details: { reasoning_tokens: 300 },
+    });
+    expect(rawMetrics).toEqual({
+      inputTokens: 5000,
+      outputTokens: 1000,
+      cacheHitTokens: 4000,
+      reasoningTokens: 300,
+    });
+
+    const snap = buildTelemetrySnapshot({
+      provider: 'deepseek',
+      modelId: 'deepseek-chat',
+      rawUsage: {
+        prompt_tokens: 5000,
+        completion_tokens: 1000,
+        prompt_cache_hit_tokens: 4000,
+      },
+      durationMs: 20_000,
+      ttftMs: 1_200,
+    });
+    expect(snap.isExactUsage).toBe(true);
+    expect(snap.cacheHitRate).toBe(0.8);
+    expect(snap.tokensPerSecond).toBe(50);
+    // (1000 * 2.0 + 4000 * 0.5 + 1000 * 8.0) / 1_000_000 = 0.012
+    expect(snap.estimatedCostCny).toBeCloseTo(0.012, 6);
+
+    const overridden = recalculateTelemetryCost(snap, {
+      inputPer1MCny: 10,
+      cacheHitInputPer1MCny: 2,
+      outputPer1MCny: 30,
+    });
+    expect(overridden.pricingLabel).toBe('自定义单价');
+    // (1000 * 10 + 4000 * 2 + 1000 * 30) / 1_000_000 = 0.048
+    expect(overridden.estimatedCostCny).toBeCloseTo(0.048, 6);
   });
 });

@@ -46,10 +46,20 @@ import {
   type MaterialsListResponse,
   type ReferenceMaterialView,
 } from '@/lib/career/materials-types';
+import { HolisticTelemetryPanel, type HolisticStreamStage } from './holistic-telemetry-panel';
+import {
+  loadCustomModelPricing,
+  normalizePricingKey,
+  saveCustomModelPricing,
+  type CustomModelPricingOverride,
+  type HolisticTelemetrySnapshot,
+} from '@/lib/career/optimizer/telemetry';
 import type {
   Draft,
   FinalRecord,
+  HolisticComposeProgressEvent,
   HolisticPlanSnapshot,
+  HolisticSelectedMaterialItem,
   Job,
 } from '@/lib/career/types';
 import type {
@@ -354,6 +364,71 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
   const autoComposeTriggeredRef = useRef(false);
   const latestRevisionRef = useRef<number>(0);
+  const composeAbortRef = useRef<AbortController | null>(null);
+  const userToggledExpandRef = useRef(false);
+
+  // Streaming progress & 5-metric telemetry state
+  const [streamStage, setStreamStage] = useState<HolisticStreamStage>('idle');
+  const [stageMessage, setStageMessage] = useState('');
+  const [liveSectionHint, setLiveSectionHint] = useState('');
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [reasoningStream, setReasoningStream] = useState('');
+  const [outputStream, setOutputStream] = useState('');
+  const [streamMaterials, setStreamMaterials] = useState<HolisticSelectedMaterialItem[]>([]);
+  const [liveTelemetry, setLiveTelemetry] = useState<HolisticTelemetrySnapshot | null>(null);
+  const [progressExpanded, setProgressExpanded] = useState(false);
+  const [customRate, setCustomRate] = useState<CustomModelPricingOverride | null>(null);
+
+  const [aiModelMeta, setAiModelMeta] = useState<{ modelId: string; baseURL: string }>({
+    modelId: '',
+    baseURL: '',
+  });
+  useEffect(() => {
+    const hdrs = modelHeaders();
+    setAiModelMeta({
+      modelId: hdrs['x-model'] ?? '',
+      baseURL: hdrs['x-base-url'] ?? '',
+    });
+  }, [composing, draft?.id]);
+
+  const activeModelId =
+    liveTelemetry?.modelId || draft?.overrides?.holisticPlan?.telemetry?.modelId || aiModelMeta.modelId;
+  const activeBaseURL = aiModelMeta.baseURL;
+
+  useEffect(() => {
+    const map = loadCustomModelPricing();
+    const key = normalizePricingKey(activeModelId);
+    setCustomRate(map[key] ?? map['*'] ?? null);
+  }, [activeModelId]);
+
+  const handleSaveCustomRate = useCallback(
+    (nextRate: CustomModelPricingOverride | null) => {
+      const map = loadCustomModelPricing();
+      const key = normalizePricingKey(activeModelId);
+      if (nextRate) {
+        map[key] = nextRate;
+      } else {
+        delete map[key];
+      }
+      saveCustomModelPricing(map);
+      setCustomRate(nextRate);
+    },
+    [activeModelId],
+  );
+
+  useEffect(() => {
+    if (!composing) return;
+    const start = Date.now();
+    setElapsedMs(0);
+    const timer = window.setInterval(() => {
+      setElapsedMs(Date.now() - start);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [composing]);
+
+  const stopCompose = useCallback(() => {
+    composeAbortRef.current?.abort();
+  }, []);
 
   const loadAll = useCallback(async () => {
     try {
@@ -402,15 +477,38 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       allowLocalFallback?: boolean;
       silentAuto?: boolean;
     }) => {
+      composeAbortRef.current?.abort();
+      const controller = new AbortController();
+      composeAbortRef.current = controller;
+      userToggledExpandRef.current = false;
+
       setComposing(true);
+      setStreamStage('selecting');
+      setStageMessage('正在连接 AI 并扫描 A 库素材…');
+      setLiveSectionHint('');
+      setReasoningStream('');
+      setOutputStream('');
+      setStreamMaterials([]);
+      setLiveTelemetry(null);
+      setProgressExpanded(true);
       if (!opts?.silentAuto) setError(null);
+
       try {
-        const res = await post<{
-          draft: DraftDetail;
-          holisticPlan: HolisticPlanSnapshot;
-        }>(
-          `/api/career/drafts/${draftId}/compose`,
-          {
+        const aiHdrs = modelHeaders();
+        const fp = typeof window !== 'undefined' ? window.localStorage.getItem('jade_fingerprint') : null;
+        const pricingMap = loadCustomModelPricing();
+        const activePricing =
+          pricingMap[normalizePricingKey(aiHdrs['x-model'])] ?? pricingMap['*'] ?? undefined;
+
+        const res = await fetch(`/api/career/drafts/${draftId}/compose`, {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(fp ? { 'x-fingerprint': fp } : {}),
+            ...aiHdrs,
+          },
+          body: JSON.stringify({
             ...(opts?.materialIds && opts.materialIds.length > 0
               ? { materialIds: opts.materialIds }
               : {}),
@@ -419,31 +517,135 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
               : {}),
             expectedRevision: latestRevisionRef.current || undefined,
             allowLocalFallback: opts?.allowLocalFallback === true,
-          },
-          modelHeaders(),
-        );
-        setDraft(res.draft);
-        latestRevisionRef.current = res.draft.revision;
-        if (res.holisticPlan?.selectedMaterials?.length) {
-          setSelectedMatIds(res.holisticPlan.selectedMaterials.map((m) => m.id));
+            stream: true,
+            ...(activePricing ? { customPricing: activePricing } : {}),
+          }),
+        });
+
+        if (!res.ok) {
+          const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errPayload.error || `请求失败（${res.status}）`);
+        }
+
+        let finalResult: { draft: DraftDetail; holisticPlan: HolisticPlanSnapshot } | null = null;
+        const contentType = res.headers.get('content-type') || '';
+
+        if (contentType.includes('application/x-ndjson') && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+
+          const handleLine = (rawLine: string) => {
+            const line = rawLine.trim();
+            if (!line) return;
+            const evt = JSON.parse(line) as
+              | HolisticComposeProgressEvent
+              | { type: 'done'; draft: DraftDetail; holisticPlan: HolisticPlanSnapshot }
+              | { type: 'error'; error: string };
+
+            if (evt.type === 'stage') {
+              setStreamStage(evt.stage);
+              setStageMessage(evt.message);
+            } else if (evt.type === 'materials') {
+              setStreamMaterials(evt.selectedMaterials);
+              setLiveTelemetry(evt.telemetry);
+              if (evt.selectedMaterials.length > 0) {
+                setSelectedMatIds(evt.selectedMaterials.map((m) => m.id));
+              }
+            } else if (evt.type === 'delta') {
+              setStreamStage(evt.phase);
+              if (evt.reasoningDelta) {
+                setReasoningStream((prev) => prev + evt.reasoningDelta);
+              }
+              if (evt.textDelta) {
+                setOutputStream((prev) => prev + evt.textDelta);
+              }
+              if (evt.liveSectionHint) {
+                setLiveSectionHint(evt.liveSectionHint);
+              }
+              setLiveTelemetry(evt.telemetry);
+            } else if (evt.type === 'done') {
+              finalResult = { draft: evt.draft, holisticPlan: evt.holisticPlan };
+              if (evt.holisticPlan.telemetry) {
+                setLiveTelemetry(evt.holisticPlan.telemetry);
+              }
+            } else if (evt.type === 'error') {
+              throw new Error(evt.error || 'AI 定制生成失败');
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              handleLine(line);
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            handleLine(buffer);
+          }
+        } else {
+          finalResult = (await res.json()) as {
+            draft: DraftDetail;
+            holisticPlan: HolisticPlanSnapshot;
+          };
+        }
+
+        if (!finalResult) {
+          throw new Error('未收到完整的定制生成结果，请重试');
+        }
+
+        const completed = finalResult as { draft: DraftDetail; holisticPlan: HolisticPlanSnapshot };
+        setDraft(completed.draft);
+        latestRevisionRef.current = completed.draft.revision;
+        if (completed.holisticPlan?.selectedMaterials?.length) {
+          setSelectedMatIds(completed.holisticPlan.selectedMaterials.map((m) => m.id));
         }
         const refreshedResume = await request<Resume>(
-          `/api/resume/${res.draft.resumeId}`,
+          `/api/resume/${completed.draft.resumeId}`,
         ).catch(() => null);
         if (refreshedResume) setResume(refreshedResume);
 
-        const msg =
-          res.holisticPlan.usedModel
-            ? `✨ AI 已完成整份简历重构（甄选 ${res.holisticPlan.selectedMaterials.length} 份核心素材）`
-            : '已完成本地初排草稿（如需深度重写表达，请在右上角设置 AI 模型后点击「重新定制」）';
+        setStreamStage('done');
+        setStageMessage('已完成整份简历重构与锚点锁定');
+        setLiveSectionHint('');
+
+        const msg = completed.holisticPlan.usedModel
+          ? `✨ AI 已完成整份简历重构（甄选 ${completed.holisticPlan.selectedMaterials.length} 份核心素材）`
+          : '已完成本地初排草稿（如需深度重写表达，请在右上角设置 AI 模型后点击「重新定制」）';
         setNotice(msg);
         if (!opts?.silentAuto) toast.success(msg);
         emitSummaryRefresh();
+
+        window.setTimeout(() => {
+          if (!userToggledExpandRef.current) {
+            setProgressExpanded(false);
+          }
+        }, 1200);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'AI 定制生成失败';
-        setError(msg);
-        toast.error(msg);
+        const isAbort =
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError');
+        if (isAbort) {
+          setStreamStage('error');
+          setStageMessage('已手动停止生成');
+          toast.info('已手动停止本次 AI 定制生成');
+        } else {
+          const msg = err instanceof Error ? err.message : 'AI 定制生成失败';
+          setStreamStage('error');
+          setStageMessage(msg);
+          setError(msg);
+          toast.error(msg);
+        }
       } finally {
+        if (composeAbortRef.current === controller) {
+          composeAbortRef.current = null;
+        }
         setComposing(false);
       }
     },
@@ -664,6 +866,37 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           </div>
         )}
       </section>
+
+      {(composing ||
+        liveTelemetry ||
+        plan?.telemetry ||
+        reasoningStream ||
+        plan?.thinkingSummary ||
+        streamStage === 'error') && (
+        <HolisticTelemetryPanel
+          composing={composing}
+          streamStage={composing ? streamStage : streamStage === 'idle' ? 'done' : streamStage}
+          stageMessage={stageMessage}
+          liveSectionHint={liveSectionHint}
+          elapsedMs={elapsedMs}
+          reasoningText={reasoningStream || plan?.thinkingSummary || ''}
+          outputText={outputStream}
+          selectedMaterials={
+            streamMaterials.length > 0 ? streamMaterials : plan?.selectedMaterials ?? []
+          }
+          telemetry={liveTelemetry ?? plan?.telemetry ?? null}
+          expanded={progressExpanded}
+          onToggleExpanded={() => {
+            userToggledExpandRef.current = true;
+            setProgressExpanded((v) => !v);
+          }}
+          onStop={stopCompose}
+          activeModelId={activeModelId}
+          activeBaseURL={activeBaseURL}
+          customRate={customRate}
+          onSaveCustomRate={handleSaveCustomRate}
+        />
+      )}
 
       {error && <Notice tone="error">{error}</Notice>}
       {notice && <Notice tone="ok">{notice}</Notice>}

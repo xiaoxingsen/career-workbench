@@ -391,6 +391,8 @@ export interface HolisticSelectedMaterialItem {
   usageNote: string;
 }
 
+import type { HolisticTelemetrySnapshot } from './optimizer/telemetry';
+
 export interface HolisticPlanSnapshot {
   generatedAt: string;
   usedModel: boolean;
@@ -398,7 +400,30 @@ export interface HolisticPlanSnapshot {
   selectedMaterials: HolisticSelectedMaterialItem[];
   metricsToVerify: HolisticMetricCheckItem[];
   customInstruction?: string;
+  telemetry?: HolisticTelemetrySnapshot;
+  thinkingSummary?: string;
 }
+
+export type HolisticComposeProgressEvent =
+  | {
+      type: 'stage';
+      stage: 'selecting' | 'reasoning' | 'generating' | 'applying';
+      message: string;
+      elapsedMs: number;
+    }
+  | {
+      type: 'materials';
+      selectedMaterials: HolisticSelectedMaterialItem[];
+      telemetry: HolisticTelemetrySnapshot;
+    }
+  | {
+      type: 'delta';
+      phase: 'reasoning' | 'generating';
+      reasoningDelta?: string;
+      textDelta?: string;
+      liveSectionHint: string;
+      telemetry: HolisticTelemetrySnapshot;
+    };
 
 /** One sentence or heading that exists only in this draft. */
 export interface ManualItem {

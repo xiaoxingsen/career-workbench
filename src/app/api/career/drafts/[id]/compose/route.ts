@@ -1,7 +1,32 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { extractAIConfig, getModel, isLocalBaseURL } from '@/lib/ai/provider';
 import { failure, requireUser, unauthorized } from '@/lib/career/http';
-import { composeTailoredResumeForDraft } from '@/lib/career/optimizer/holistic-composer';
+import {
+  composeTailoredResumeForDraft,
+  type HolisticComposeProgressEvent,
+} from '@/lib/career/optimizer/holistic-composer';
+import type { CustomModelPricingOverride } from '@/lib/career/optimizer/telemetry';
+
+export const dynamic = 'force-dynamic';
+export const maxDuration = 300;
+
+function parseCustomPricing(raw: unknown): Partial<CustomModelPricingOverride> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const inputPer1MCny = Number(obj.inputPer1MCny);
+  const cacheHitInputPer1MCny = Number(obj.cacheHitInputPer1MCny);
+  const outputPer1MCny = Number(obj.outputPer1MCny);
+  if (!Number.isFinite(inputPer1MCny) || inputPer1MCny < 0) return undefined;
+  if (!Number.isFinite(outputPer1MCny) || outputPer1MCny < 0) return undefined;
+  return {
+    inputPer1MCny,
+    cacheHitInputPer1MCny:
+      Number.isFinite(cacheHitInputPer1MCny) && cacheHitInputPer1MCny >= 0
+        ? cacheHitInputPer1MCny
+        : Number((inputPer1MCny * 0.25).toFixed(4)),
+    outputPer1MCny,
+  };
+}
 
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -14,23 +39,107 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       customInstruction?: unknown;
       expectedRevision?: unknown;
       allowLocalFallback?: unknown;
+      stream?: unknown;
+      customPricing?: unknown;
     };
 
     const config = extractAIConfig(request);
-    const model = config.apiKey || isLocalBaseURL(config.baseURL) ? getModel(config) : undefined;
+    const hasConfiguredModel = Boolean(config.apiKey || isLocalBaseURL(config.baseURL));
+    const model = hasConfiguredModel ? getModel(config) : undefined;
 
     const materialIds = Array.isArray(body.materialIds)
       ? body.materialIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
       : undefined;
+    const customInstruction =
+      typeof body.customInstruction === 'string' ? body.customInstruction : undefined;
+    const expectedRevision =
+      typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined;
+    const allowLocalFallback = body.allowLocalFallback === true;
+    const customPricing = parseCustomPricing(body.customPricing);
+    const modelMeta = hasConfiguredModel
+      ? { provider: config.provider, modelId: config.model, baseURL: config.baseURL }
+      : undefined;
+
+    if (body.stream === true) {
+      const encoder = new TextEncoder();
+      const abortController = new AbortController();
+      const onRequestAbort = () => abortController.abort(new Error('USER_ABORTED'));
+      if (request.signal.aborted) {
+        onRequestAbort();
+      } else {
+        request.signal.addEventListener('abort', onRequestAbort, { once: true });
+      }
+
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const sendLine = (payload: unknown) => {
+            try {
+              controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+            } catch {
+              // stream already closed
+            }
+          };
+
+          try {
+            const result = await composeTailoredResumeForDraft({
+              userId,
+              draftId: id,
+              model,
+              modelMeta,
+              materialIds,
+              customInstruction,
+              expectedRevision,
+              allowLocalFallback,
+              customPricing,
+              signal: abortController.signal,
+              onProgress: (event: HolisticComposeProgressEvent) => {
+                sendLine(event);
+              },
+            });
+
+            sendLine({
+              type: 'done',
+              draft: result.draft,
+              holisticPlan: result.holisticPlan,
+            });
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            sendLine({ type: 'error', error: message || 'AI 定制生成失败' });
+          } finally {
+            request.signal.removeEventListener('abort', onRequestAbort);
+            try {
+              controller.close();
+            } catch {
+              // ignore close if already closed
+            }
+          }
+        },
+        cancel() {
+          abortController.abort(new Error('USER_ABORTED'));
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          'X-Accel-Buffering': 'no',
+        },
+      });
+    }
 
     const result = await composeTailoredResumeForDraft({
       userId,
       draftId: id,
       model,
+      modelMeta,
       materialIds,
-      customInstruction: typeof body.customInstruction === 'string' ? body.customInstruction : undefined,
-      expectedRevision: typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined,
-      allowLocalFallback: body.allowLocalFallback === true,
+      customInstruction,
+      expectedRevision,
+      allowLocalFallback,
+      customPricing,
+      signal: request.signal,
     });
 
     return NextResponse.json(result);

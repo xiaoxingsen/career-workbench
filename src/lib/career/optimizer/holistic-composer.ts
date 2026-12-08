@@ -1,4 +1,4 @@
-import { generateText, type LanguageModel } from 'ai';
+import { generateText, streamText, type LanguageModel, type LanguageModelUsage } from 'ai';
 import { extractNamedSkills } from '../growth';
 import { conceptsOf } from '../lexicon';
 import { listReferenceMaterials, type ReferenceMaterialView } from '../materials';
@@ -11,8 +11,8 @@ import {
   syncDraftWithLatestMaster,
 } from '../service';
 import type {
-  Draft,
   Fact,
+  HolisticComposeProgressEvent,
   HolisticMetricCheckItem,
   HolisticPlanSnapshot,
   HolisticSelectedMaterialItem,
@@ -22,7 +22,14 @@ import type {
 import { loadSelectedMaterials } from './context';
 import { findMetricPlaceholders, stripMetricPlaceholders } from './pm-rubric';
 import { buildWritingGuardPrompt, resolveEffectivePromptPack } from './prompts';
+import {
+  buildTelemetrySnapshot,
+  type CustomModelPricingOverride,
+  type HolisticTelemetrySnapshot,
+} from './telemetry';
 import type { ContextMaterialItem } from './types';
+
+export type { HolisticComposeProgressEvent };
 
 export interface ComposeTailoredResumeInput {
   userId: string;
@@ -32,6 +39,14 @@ export interface ComposeTailoredResumeInput {
   customInstruction?: string;
   expectedRevision?: number;
   allowLocalFallback?: boolean;
+  signal?: AbortSignal;
+  modelMeta?: {
+    provider?: string;
+    modelId?: string;
+    baseURL?: string;
+  };
+  customPricing?: Partial<CustomModelPricingOverride>;
+  onProgress?: (event: HolisticComposeProgressEvent) => void;
 }
 
 export interface ComposeTailoredResumeResult {
@@ -139,61 +154,14 @@ async function selectCoreMaterials(input: {
     .sort((a, b) => b.score - a.score || b.material.valueScore - a.material.valueScore);
 
   const shortlist = ranked.slice(0, 20).map((r) => r.material);
-  let chosenIds = shortlist.slice(0, 6).map((m) => m.id);
-
-  if (input.model && shortlist.length > 6) {
-    try {
-      const catalog = shortlist.map((m) => ({
-        id: m.id,
-        title: m.title,
-        role: m.positioning,
-        tracks: m.pmTracks,
-        summary: (m.summary || m.contentSnippet).slice(0, 120),
-      }));
-      const workContext = input.workAnchors.map((w) => `${w.org}｜${w.role}｜${w.period}`).join('；');
-      const selectPrompt = [
-        '你正在为一个具体岗位挑选最能支撑定制简历的个人素材。',
-        '请从以下候选素材目录中，选出最互补、最贴合岗位 JD 的 5~8 份素材（优先选 `verified_work` 亲历项目素材，辅以必要的 `domain_study` / `portfolio_case` 专业参考）。',
-        '只输出一个 JSON 对象，不要多余解释：',
-        '{"selected":[{"id":"素材id","usageNote":"简短说明该素材在本岗简历中用来支撑哪块内容"}]}',
-        '',
-        `目标岗位：${input.jobTitle}`,
-        `已有在职经历：${workContext || '见简历底稿'}`,
-        input.customInstruction?.trim() ? `用户额外要求：${input.customInstruction.trim()}` : '',
-        `岗位 JD：\n${input.jobJd.slice(0, 1400)}`,
-        `候选素材目录：\n${JSON.stringify(catalog)}`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-
-      const selRes = await generateText({
-        model: input.model,
-        prompt: selectPrompt,
-        abortSignal: AbortSignal.timeout(20000),
-      });
-      const parsed = parseJsonObject(selRes.text);
-      const validSet = new Set(shortlist.map((m) => m.id));
-      const picked: string[] = [];
-      if (Array.isArray(parsed?.selected)) {
-        for (const row of parsed.selected) {
-          if (!row || typeof row !== 'object') continue;
-          const obj = row as Record<string, unknown>;
-          const id = typeof obj.id === 'string' ? obj.id.trim() : '';
-          if (!id || !validSet.has(id) || picked.includes(id)) continue;
-          picked.push(id);
-          if (typeof obj.usageNote === 'string' && obj.usageNote.trim()) {
-            reasonMap.set(id, obj.usageNote.trim().slice(0, 120));
-          }
-          if (picked.length >= 8) break;
-        }
-      }
-      if (picked.length > 0) {
-        chosenIds = picked;
-      }
-    } catch {
-      // Smooth fallback to deterministic top 6
-    }
-  }
+  // 极速确定性预选（<15ms）：优先亲历素材（verified_work）并搭配高相关行业/方案参考（domain_study），消除旧 Stage-1 LLM 20s 阻塞与超时风险
+  const verifiedTop = shortlist.filter((m) => m.positioning === 'verified_work').slice(0, 5);
+  const complementTop = shortlist
+    .filter((m) => !verifiedTop.some((v) => v.id === m.id))
+    .slice(0, Math.max(2, 7 - verifiedTop.length));
+  const chosenIds = [...verifiedTop, ...complementTop]
+    .slice(0, 8)
+    .map((m) => m.id);
 
   const loaded = await loadSelectedMaterials(input.userId, chosenIds, 8, { queryText });
   for (const m of loaded) {
@@ -207,6 +175,63 @@ async function selectCoreMaterials(input: {
     }
   }
   return { materials: loaded, reasonMap };
+}
+
+const STREAM_IDLE_TIMEOUT_MS = 90_000;
+const STREAM_MAX_TOTAL_TIMEOUT_MS = 360_000;
+const DELTA_THROTTLE_MS = 85;
+
+function stripThinkBlocks(raw: string): string {
+  return raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+function detectLiveSectionHint(outputText: string): string {
+  const keys: Array<[string, string]> = [
+    ['"metricsToVerify"', '正在整理待核对量化指标清单…'],
+    ['"projects"', '正在跨素材融合高匹配项目经历…'],
+    ['"workExperiences"', '正在锁定锚点并重写工作经历要点…'],
+    ['"skills"', '正在按 JD 优先级重组专业技能…'],
+    ['"summary"', '正在撰写针对性个人简介…'],
+    ['"strategySummary"', '正在构思排兵布阵与取舍策略…'],
+  ];
+  let latestIdx = -1;
+  let hint = '正在流式主笔生成定制简历内容…';
+  for (const [marker, label] of keys) {
+    const idx = outputText.lastIndexOf(marker);
+    if (idx > latestIdx) {
+      latestIdx = idx;
+      hint = label;
+    }
+  }
+  return hint;
+}
+
+function asObj(val: unknown): Record<string, unknown> | null {
+  if (!val) return null;
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
+function extractRawReasoningDelta(rawObj: Record<string, unknown> | null): string {
+  if (!rawObj) return '';
+  const choices = Array.isArray(rawObj.choices) ? rawObj.choices : [];
+  const first = asObj(choices[0]);
+  const delta = asObj(first?.delta);
+  if (!delta) return '';
+  if (typeof delta.reasoning_content === 'string') return delta.reasoning_content;
+  if (typeof delta.reasoning === 'string') return delta.reasoning;
+  return '';
 }
 
 function buildWorkAnchors(facts: Fact[]): WorkAnchor[] {
@@ -362,7 +387,30 @@ export async function composeTailoredResumeForDraft(
   const activeFacts = masterFacts.filter((f) => f && !f.archived && (f.confirmed || f.provisional));
   const workAnchors = buildWorkAnchors(activeFacts);
 
-  // Stage 1: Select Top 5~8 materials from A-library
+  const startedAt = Date.now();
+  const emit = (event: HolisticComposeProgressEvent) => {
+    try {
+      input.onProgress?.(event);
+    } catch {
+      // progress listeners should never crash composer
+    }
+  };
+
+  if (input.signal?.aborted) {
+    throw Object.assign(new Error('已手动停止本次 AI 定制生成'), {
+      status: 499,
+      code: 'ABORTED_BY_USER',
+    });
+  }
+
+  emit({
+    type: 'stage',
+    stage: 'selecting',
+    message: '正在扫描 A 库底稿与全部项目/行业素材，匹配高相关论据…',
+    elapsedMs: Date.now() - startedAt,
+  });
+
+  // Stage 1: Select Top 5~8 materials from A-library (fast deterministic selection)
   const { materials, reasonMap } = await selectCoreMaterials({
     userId: input.userId,
     jobTitle: job.title,
@@ -370,8 +418,14 @@ export async function composeTailoredResumeForDraft(
     customInstruction: input.customInstruction,
     explicitMaterialIds: input.materialIds,
     workAnchors,
-    model: input.model,
   });
+
+  const initialSelectedMaterials: HolisticSelectedMaterialItem[] = materials.map((m) => ({
+    id: m.id,
+    title: m.title,
+    positioning: m.positioning,
+    usageNote: reasonMap.get(m.id) ?? '用于辅助撰写核心项目与业务细节',
+  }));
 
   const existingSummary = activeFacts
     .filter((f) => f.section === '个人简介' && f.kind === 'bullet')
@@ -392,6 +446,8 @@ export async function composeTailoredResumeForDraft(
 
   let composed: ReturnType<typeof composeLocalFallback>;
   let usedModel = false;
+  let finalTelemetry: HolisticTelemetrySnapshot | undefined;
+  let thinkingSummary: string | undefined;
 
   if (!input.model) {
     if (!input.allowLocalFallback) {
@@ -399,6 +455,13 @@ export async function composeTailoredResumeForDraft(
         status: 400,
       });
     }
+    emit({
+      type: 'materials',
+      selectedMaterials: initialSelectedMaterials,
+      telemetry: buildTelemetrySnapshot({
+        durationMs: Date.now() - startedAt,
+      }),
+    });
     composed = composeLocalFallback({
       jobTitle: job.title,
       jobJd: job.jd ?? '',
@@ -484,13 +547,267 @@ export async function composeTailoredResumeForDraft(
       .join('\n\n')
       .slice(0, 18000);
 
-    const aiRes = await generateText({
-      model: input.model,
-      prompt,
-      abortSignal: AbortSignal.timeout(75000),
+    const modelId =
+      input.modelMeta?.modelId ||
+      (typeof input.model === 'object' && input.model && 'modelId' in input.model
+        ? String((input.model as { modelId?: unknown }).modelId ?? '')
+        : '');
+    const provider =
+      input.modelMeta?.provider ||
+      (typeof input.model === 'object' && input.model && 'provider' in input.model
+        ? String((input.model as { provider?: unknown }).provider ?? '')
+        : '');
+    const baseURL = input.modelMeta?.baseURL;
+
+    emit({
+      type: 'materials',
+      selectedMaterials: initialSelectedMaterials,
+      telemetry: buildTelemetrySnapshot({
+        provider,
+        modelId,
+        baseURL,
+        customPricing: input.customPricing,
+        promptText: prompt,
+        durationMs: Date.now() - startedAt,
+      }),
     });
 
-    const parsed = parseJsonObject(aiRes.text);
+    // Idle-watchdog abort controller: resets on every streamed token so slow-thinking reasoning models don't timeout at 75s
+    const streamAbort = new AbortController();
+    let abortReason: 'USER_ABORTED' | 'IDLE_TIMEOUT' | 'MAX_TIMEOUT' | null = null;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let maxTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        abortReason = 'IDLE_TIMEOUT';
+        streamAbort.abort(new Error('IDLE_TIMEOUT'));
+      }, STREAM_IDLE_TIMEOUT_MS);
+    };
+
+    const onExternalAbort = () => {
+      abortReason = 'USER_ABORTED';
+      streamAbort.abort(new Error('USER_ABORTED'));
+    };
+
+    if (input.signal) {
+      if (input.signal.aborted) {
+        onExternalAbort();
+      } else {
+        input.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    resetIdleTimer();
+    maxTimer = setTimeout(() => {
+      abortReason = 'MAX_TIMEOUT';
+      streamAbort.abort(new Error('MAX_TIMEOUT'));
+    }, STREAM_MAX_TOTAL_TIMEOUT_MS);
+
+    let reasoningText = '';
+    let outputText = '';
+    let finalUsage: Partial<LanguageModelUsage> | null = null;
+    let latestRawUsage: unknown = undefined;
+    let ttftMs: number | undefined = undefined;
+    const llmStartedAt = Date.now();
+
+    try {
+      const streamRes =
+        typeof streamText === 'function'
+          ? streamText({
+              model: input.model,
+              prompt,
+              includeRawChunks: true,
+              abortSignal: streamAbort.signal,
+            })
+          : undefined;
+
+      if (streamRes && streamRes.fullStream) {
+        let sawNativeReasoning = false;
+        let sawGeneratingStage = false;
+        let sawReasoningStage = false;
+        let inInlineThinkTag = false;
+        let pendingReasoningDelta = '';
+        let pendingTextDelta = '';
+        let pendingPhase: 'reasoning' | 'generating' = 'generating';
+        let lastDeltaEmitAt = 0;
+
+        const flushDelta = (force = false) => {
+          if (!pendingReasoningDelta && !pendingTextDelta) return;
+          const now = Date.now();
+          if (!force && now - lastDeltaEmitAt < DELTA_THROTTLE_MS) return;
+          lastDeltaEmitAt = now;
+          const liveTelemetry = buildTelemetrySnapshot({
+            provider,
+            modelId,
+            baseURL,
+            customPricing: input.customPricing,
+            promptText: prompt,
+            reasoningText,
+            outputText,
+            usage: finalUsage,
+            rawUsage: latestRawUsage,
+            durationMs: now - llmStartedAt,
+            ttftMs,
+          });
+          emit({
+            type: 'delta',
+            phase: pendingReasoningDelta && !pendingTextDelta ? 'reasoning' : pendingPhase,
+            ...(pendingReasoningDelta ? { reasoningDelta: pendingReasoningDelta } : {}),
+            ...(pendingTextDelta ? { textDelta: pendingTextDelta } : {}),
+            liveSectionHint:
+              pendingReasoningDelta && !pendingTextDelta
+                ? '正在深度思考岗位匹配策略与经历重组结构…'
+                : detectLiveSectionHint(outputText),
+            telemetry: liveTelemetry,
+          });
+          pendingReasoningDelta = '';
+          pendingTextDelta = '';
+        };
+
+        const appendReasoning = (chunk: string) => {
+          if (!chunk) return;
+          if (ttftMs === undefined) ttftMs = Date.now() - llmStartedAt;
+          if (!sawReasoningStage) {
+            sawReasoningStage = true;
+            emit({
+              type: 'stage',
+              stage: 'reasoning',
+              message: '模型正在深度推理与构思定制简历策略…',
+              elapsedMs: Date.now() - startedAt,
+            });
+          }
+          reasoningText += chunk;
+          pendingReasoningDelta += chunk;
+          pendingPhase = 'reasoning';
+          flushDelta(false);
+        };
+
+        const appendText = (chunk: string) => {
+          if (!chunk) return;
+          if (ttftMs === undefined) ttftMs = Date.now() - llmStartedAt;
+          if (!sawGeneratingStage) {
+            sawGeneratingStage = true;
+            emit({
+              type: 'stage',
+              stage: 'generating',
+              message: '正在流式主笔撰写整份定制简历…',
+              elapsedMs: Date.now() - startedAt,
+            });
+          }
+          outputText += chunk;
+          pendingTextDelta += chunk;
+          pendingPhase = 'generating';
+          flushDelta(false);
+        };
+
+        for await (const part of streamRes.fullStream) {
+          resetIdleTimer();
+          if (part.type === 'reasoning-delta') {
+            sawNativeReasoning = true;
+            appendReasoning(part.text);
+          } else if (part.type === 'raw') {
+            const rawObj = asObj(part.rawValue);
+            if (rawObj?.usage) {
+              latestRawUsage = rawObj.usage;
+            }
+            if (!sawNativeReasoning) {
+              const rawReasoning = extractRawReasoningDelta(rawObj);
+              if (rawReasoning) {
+                appendReasoning(rawReasoning);
+              }
+            }
+          } else if (part.type === 'text-delta') {
+            let chunk = part.text;
+            // Handle models/relays that emit inline <think>...</think> tags inside text content
+            if (!inInlineThinkTag && outputText.length === 0 && chunk.trimStart().startsWith('<think>')) {
+              inInlineThinkTag = true;
+              chunk = chunk.replace(/^\s*<think>/i, '');
+            }
+            if (inInlineThinkTag) {
+              const closeIdx = chunk.indexOf('</think>');
+              if (closeIdx >= 0) {
+                const thinkPart = chunk.slice(0, closeIdx);
+                const restPart = chunk.slice(closeIdx + '</think>'.length);
+                appendReasoning(thinkPart);
+                inInlineThinkTag = false;
+                if (restPart) appendText(restPart);
+              } else {
+                appendReasoning(chunk);
+              }
+            } else {
+              appendText(chunk);
+            }
+          } else if (part.type === 'finish-step') {
+            if (part.usage) finalUsage = part.usage;
+          } else if (part.type === 'finish') {
+            if (part.totalUsage) finalUsage = part.totalUsage;
+          } else if (part.type === 'error') {
+            throw part.error instanceof Error ? part.error : new Error(String(part.error));
+          }
+        }
+
+        flushDelta(true);
+      } else {
+        // Fallback for unit-test mocks that only stub generateText
+        emit({
+          type: 'stage',
+          stage: 'generating',
+          message: '正在调用 AI 主笔撰写整份定制简历…',
+          elapsedMs: Date.now() - startedAt,
+        });
+        const aiRes = await generateText({
+          model: input.model,
+          prompt,
+          abortSignal: streamAbort.signal,
+        });
+        outputText = aiRes.text;
+        finalUsage = aiRes.usage;
+      }
+    } catch (err) {
+      if (abortReason === 'USER_ABORTED' || input.signal?.aborted) {
+        throw Object.assign(new Error('已手动停止本次 AI 定制生成'), {
+          status: 499,
+          code: 'ABORTED_BY_USER',
+        });
+      }
+      if (
+        abortReason === 'IDLE_TIMEOUT' ||
+        abortReason === 'MAX_TIMEOUT' ||
+        (err instanceof Error &&
+          (err.name === 'TimeoutError' || /aborted due to timeout|timed out/i.test(err.message)))
+      ) {
+        throw Object.assign(
+          new Error(
+            'AI 流式响应长时间无新输出，已自动保护中止。建议检查网络、切换更稳定的 API 中转站，或缩短自定义指令后重试。',
+          ),
+          { status: 504 },
+        );
+      }
+      throw err;
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (maxTimer) clearTimeout(maxTimer);
+      input.signal?.removeEventListener('abort', onExternalAbort);
+    }
+
+    finalTelemetry = buildTelemetrySnapshot({
+      provider,
+      modelId,
+      baseURL,
+      customPricing: input.customPricing,
+      promptText: prompt,
+      reasoningText,
+      outputText,
+      usage: finalUsage,
+      rawUsage: latestRawUsage,
+      durationMs: Date.now() - llmStartedAt,
+      ttftMs,
+    });
+    thinkingSummary = reasoningText.trim() ? reasoningText.trim().slice(0, 4000) : undefined;
+
+    const parsed = parseJsonObject(stripThinkBlocks(outputText));
     const fallback = composeLocalFallback({
       jobTitle: job.title,
       jobJd: job.jd ?? '',
@@ -703,12 +1020,14 @@ export async function composeTailoredResumeForDraft(
     });
   });
 
-  const selectedMaterials: HolisticSelectedMaterialItem[] = materials.map((m) => ({
-    id: m.id,
-    title: m.title,
-    positioning: m.positioning,
-    usageNote: reasonMap.get(m.id) ?? '用于辅助撰写核心项目与业务细节',
-  }));
+  emit({
+    type: 'stage',
+    stage: 'applying',
+    message: '正在锁定硬锚点并写入定制简历草稿…',
+    elapsedMs: Date.now() - startedAt,
+  });
+
+  const selectedMaterials = initialSelectedMaterials;
 
   const holisticPlan: HolisticPlanSnapshot = {
     generatedAt: new Date().toISOString(),
@@ -717,6 +1036,8 @@ export async function composeTailoredResumeForDraft(
     selectedMaterials,
     metricsToVerify: composed.metricsToVerify,
     ...(input.customInstruction?.trim() ? { customInstruction: input.customInstruction.trim() } : {}),
+    ...(finalTelemetry ? { telemetry: finalTelemetry } : {}),
+    ...(thinkingSummary ? { thinkingSummary } : {}),
   };
 
   const nextOverrides: Overrides = {
