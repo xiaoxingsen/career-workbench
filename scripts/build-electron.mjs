@@ -132,6 +132,11 @@ const sharedOptions = {
 const targets = [
   { name: 'main', entry: 'electron/main/index.ts', outfile: 'out/main/index.js' },
   { name: 'preload', entry: 'electron/preload/index.ts', outfile: 'out/preload/index.js' },
+  {
+    name: 'preload-discovery',
+    entry: 'electron/preload/discovery-browser.ts',
+    outfile: 'out/preload/discovery-browser.js',
+  },
 ];
 
 if (!isWatch) {

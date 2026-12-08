@@ -1,11 +1,14 @@
-import { BrowserWindow, session } from 'electron';
+import { join } from 'node:path';
+import { BrowserWindow, session, WebContentsView, type WebContents } from 'electron';
 import { resolveAdapter } from './adapters/registry';
+import { buildDiscoveryChromeHtml } from './browser-chrome';
 import {
   buildDeliveryScript,
   classifyDeliveryFault,
   type ElectronDeliveryRequest,
   type ElectronDeliveryResult,
 } from './delivery-scripts';
+import { TabbedBrowser } from './tabbed-browser';
 import type {
   DiscoveryProgressEvent,
   LiveCaptureInput,
@@ -45,6 +48,15 @@ export function isWindowAlive(win: BrowserWindow | null | undefined): win is Bro
   }
 }
 
+export function isWebContentsAlive(wc: WebContents | null | undefined): wc is WebContents {
+  if (!wc) return false;
+  try {
+    return !wc.isDestroyed();
+  } catch {
+    return false;
+  }
+}
+
 export function isDestroyedWindowError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return /Object has been destroyed|Render frame was disposed|WebContents.*destroyed|Target closed/i.test(
@@ -61,14 +73,14 @@ function safeFocusWindow(win: BrowserWindow | null | undefined): void {
   }
 }
 
-async function safeExecuteJs<T>(win: BrowserWindow, script: string): Promise<T> {
-  if (!isWindowAlive(win)) {
+async function safeExecuteJs<T>(win: BrowserWindow, wc: WebContents, script: string): Promise<T> {
+  if (!isWindowAlive(win) || !isWebContentsAlive(wc)) {
     throw new DOMException('Aborted', 'AbortError');
   }
   try {
-    return (await win.webContents.executeJavaScript(script, true)) as T;
+    return (await wc.executeJavaScript(script, true)) as T;
   } catch (err) {
-    if (isDestroyedWindowError(err) || !isWindowAlive(win)) {
+    if (isDestroyedWindowError(err) || !isWindowAlive(win) || !isWebContentsAlive(wc)) {
       throw new DOMException('Aborted', 'AbortError');
     }
     throw err;
@@ -77,6 +89,7 @@ async function safeExecuteJs<T>(win: BrowserWindow, script: string): Promise<T> 
 
 async function renderWindowStatusCard(
   win: BrowserWindow,
+  wc: WebContents,
   opts: {
     title: string;
     detail: string;
@@ -84,21 +97,16 @@ async function renderWindowStatusCard(
     isError?: boolean;
   },
 ): Promise<void> {
-  if (!win) return;
-  try {
-    if (win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) return;
-  } catch {
-    return;
-  }
+  if (!isWindowAlive(win) || !isWebContentsAlive(wc)) return;
 
   const retryUrl = opts.targetUrl && /^https?:\/\//i.test(opts.targetUrl) ? opts.targetUrl : '';
   try {
-    const currentUrl = win.webContents.getURL();
+    const currentUrl = wc.getURL();
     if (currentUrl !== 'about:blank') {
-      await win.webContents.loadURL('about:blank').catch(() => {});
+      await wc.loadURL('about:blank').catch(() => {});
     }
-    if (!isWindowAlive(win)) return;
-    await win.webContents.executeJavaScript(
+    if (!isWindowAlive(win) || !isWebContentsAlive(wc)) return;
+    await wc.executeJavaScript(
       `(() => {
         const title = ${JSON.stringify(opts.title)};
         const detail = ${JSON.stringify(opts.detail)};
@@ -218,6 +226,7 @@ function applyJobPatch(job: LiveJobRecord, patch: Partial<LiveJobRecord>): boole
 
 export class DiscoveryManager {
   private win: BrowserWindow | null = null;
+  private tabbedBrowser: TabbedBrowser | null = null;
   private activePlatform = 'boss';
   private abortController: AbortController | null = null;
   private activeLoadUrlDepth = 0;
@@ -236,16 +245,111 @@ export class DiscoveryManager {
     return session.fromPartition(DISCOVERY_PARTITION);
   }
 
+  private getActiveWebContents(): WebContents | null {
+    if (this.tabbedBrowser) {
+      return this.tabbedBrowser.getActiveWebContents();
+    }
+    return isWindowAlive(this.win) ? this.win.webContents : null;
+  }
+
   private ensureWindow(adapter: LiveDiscoveryAdapter): BrowserWindow {
     if (isWindowAlive(this.win)) {
       try {
-        this.win.setTitle(`岗位采集浏览窗 · ${adapter.name}`);
+        if (!this.tabbedBrowser) {
+          this.win.setTitle(`岗位采集浏览窗 · ${adapter.name}`);
+        }
       } catch {}
       return this.win;
     }
+    this.tabbedBrowser?.dispose();
+    this.tabbedBrowser = null;
     this.win = null;
 
     const ses = this.getSession();
+    let supportsTabs = false;
+    try {
+      supportsTabs = typeof WebContentsView === 'function';
+    } catch {
+      supportsTabs = false;
+    }
+
+    if (supportsTabs) {
+      const created = new BrowserWindow({
+        width: 1180,
+        height: 820,
+        minWidth: 820,
+        minHeight: 580,
+        show: true,
+        backgroundColor: '#f8fafc',
+        autoHideMenuBar: true,
+        title: `岗位采集浏览器 · ${adapter.name}`,
+        webPreferences: {
+          preload: join(__dirname, '..', 'preload', 'discovery-browser.js'),
+          nodeIntegration: false,
+          contextIsolation: true,
+          sandbox: true,
+          webSecurity: true,
+        },
+      });
+      created.removeMenu();
+      void created
+        .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(buildDiscoveryChromeHtml())}`)
+        .catch(() => {});
+
+      const browser = new TabbedBrowser({
+        win: created,
+        partition: DISCOVERY_PARTITION,
+        isSuppressPopupNavigation: () => this.suppressPopupNavigation,
+        isLoadingUrl: () => this.activeLoadUrlDepth > 0,
+        onIdleLoadError: (wc, code, desc, failedUrl) => {
+          console.error(`[discovery] idle main-frame load failed (${code}): ${desc} url=${failedUrl}`);
+          void renderWindowStatusCard(created, wc, {
+            title: '招聘页面加载失败',
+            detail: `页面加载失败（${code}: ${desc || '网络或连接异常'}）\n目标地址：${failedUrl}`,
+            targetUrl: failedUrl,
+            isError: true,
+          });
+        },
+        onIdleRenderGone: (wc, reason) => {
+          console.error('[discovery] renderer process gone:', reason);
+          const failedUrl = (() => {
+            try {
+              return isWebContentsAlive(wc) ? wc.getURL() : '';
+            } catch {
+              return '';
+            }
+          })();
+          void renderWindowStatusCard(created, wc, {
+            title: '浏览窗页面渲染中断',
+            detail: `采集浏览窗渲染进程异常退出（${reason}），请点击下方按钮重试。`,
+            targetUrl: /^https?:\/\//i.test(failedUrl) ? failedUrl : undefined,
+            isError: true,
+          });
+        },
+      });
+      browser.createTab('about:blank', { activate: true });
+
+      created.on('closed', () => {
+        if (this.win === created) {
+          this.win = null;
+        }
+        try {
+          this.tabbedBrowser?.dispose();
+          this.tabbedBrowser = null;
+        } catch {}
+        try {
+          this.abortSearch();
+        } catch {
+          // Never allow abort cleanup to throw inside BrowserWindow 'closed'
+        }
+      });
+
+      void ses;
+      this.win = created;
+      this.tabbedBrowser = browser;
+      return created;
+    }
+
     const created = new BrowserWindow({
       width: 1100,
       height: 780,
@@ -310,7 +414,7 @@ export class DiscoveryManager {
       if (!isMainFrame || code === -3 || this.activeLoadUrlDepth > 0) return;
       if (!failedUrl || failedUrl === 'about:blank') return;
       console.error(`[discovery] idle main-frame load failed (${code}): ${desc} url=${failedUrl}`);
-      void renderWindowStatusCard(created, {
+      void renderWindowStatusCard(created, wc, {
         title: '招聘页面加载失败',
         detail: `页面加载失败（${code}: ${desc || '网络或连接异常'}）\n目标地址：${failedUrl}`,
         targetUrl: failedUrl,
@@ -328,7 +432,7 @@ export class DiscoveryManager {
           return '';
         }
       })();
-      void renderWindowStatusCard(created, {
+      void renderWindowStatusCard(created, wc, {
         title: '浏览窗页面渲染中断',
         detail: `采集浏览窗渲染进程异常退出（${details?.reason || 'unknown'}），请点击下方按钮重试。`,
         targetUrl: /^https?:\/\//i.test(failedUrl) ? failedUrl : undefined,
@@ -355,14 +459,14 @@ export class DiscoveryManager {
 
   private async loadUrl(
     win: BrowserWindow,
+    wc: WebContents,
     url: string,
     signal: AbortSignal,
     timeoutMs = 20000,
   ): Promise<void> {
-    if (signal.aborted || !isWindowAlive(win)) {
+    if (signal.aborted || !isWindowAlive(win) || !isWebContentsAlive(wc)) {
       throw new DOMException('Aborted', 'AbortError');
     }
-    const wc = win.webContents;
     this.activeLoadUrlDepth += 1;
     try {
       await new Promise<void>((resolve, reject) => {
@@ -381,7 +485,7 @@ export class DiscoveryManager {
               win.removeListener('closed', onClosed);
             }
           } catch {}
-          if (isWindowAlive(win)) {
+          if (isWebContentsAlive(wc)) {
             try {
               wc.removeListener('did-finish-load', onLoad);
               wc.removeListener('dom-ready', onDomReady);
@@ -399,7 +503,7 @@ export class DiscoveryManager {
         };
 
         const isTargetLoaded = () => {
-          if (!isWindowAlive(win)) return false;
+          if (!isWindowAlive(win) || !isWebContentsAlive(wc)) return false;
           let current = '';
           try {
             current = wc.getURL() || '';
@@ -419,7 +523,7 @@ export class DiscoveryManager {
           if (settled || domSettleTimer || !isTargetLoaded()) return;
           // Allow slow third-party beacons to finish without holding loadUrl for the full timeout
           domSettleTimer = setTimeout(() => {
-            if (isWindowAlive(win)) {
+            if (isWindowAlive(win) && isWebContentsAlive(wc)) {
               done(resolve);
             } else {
               done(() => reject(new DOMException('Aborted', 'AbortError')));
@@ -438,7 +542,7 @@ export class DiscoveryManager {
           if (!isMainFrame || code === -3) return;
           const msg = `页面加载失败（${code}: ${desc || '网络或连接异常'}）`;
           done(() => reject(new Error(msg)));
-          void renderWindowStatusCard(win, {
+          void renderWindowStatusCard(win, wc, {
             title: '招聘页面加载失败',
             detail: `${msg}\n目标地址：${failedUrl || url}`,
             targetUrl: url,
@@ -449,7 +553,7 @@ export class DiscoveryManager {
         const onGone = (_e: unknown, details?: { reason?: string }) => {
           const msg = `采集浏览窗渲染进程异常退出（${details?.reason || 'unknown'}）`;
           done(() => reject(new Error(msg)));
-          void renderWindowStatusCard(win, {
+          void renderWindowStatusCard(win, wc, {
             title: '浏览窗页面渲染中断',
             detail: msg,
             targetUrl: url,
@@ -471,7 +575,7 @@ export class DiscoveryManager {
           } else {
             const sec = Math.max(1, Math.round(timeoutMs / 1000));
             done(() => reject(new Error(`页面加载超时（>${sec}s），目标网址未响应`)));
-            void renderWindowStatusCard(win, {
+            void renderWindowStatusCard(win, wc, {
               title: '招聘页面加载超时',
               detail: `在 ${sec} 秒内未收到页面响应，请检查网络连接、代理设置或登录状态后重试。\n目标地址：${url}`,
               targetUrl: url,
@@ -491,13 +595,13 @@ export class DiscoveryManager {
           void wc.loadURL(url).catch((err) => {
             // Ignore ERR_ABORTED from redirect chains
             if (String(err).includes('ERR_ABORTED')) return;
-            if (isDestroyedWindowError(err) || !isWindowAlive(win)) {
+            if (isDestroyedWindowError(err) || !isWindowAlive(win) || !isWebContentsAlive(wc)) {
               done(() => reject(new DOMException('Aborted', 'AbortError')));
               return;
             }
             const msg = err instanceof Error ? err.message : String(err);
             done(() => reject(new Error(`页面加载失败（${msg}）`)));
-            void renderWindowStatusCard(win, {
+            void renderWindowStatusCard(win, wc, {
               title: '招聘页面加载失败',
               detail: `${msg}\n目标地址：${url}`,
               targetUrl: url,
@@ -505,7 +609,7 @@ export class DiscoveryManager {
             });
           });
         } catch (err) {
-          if (isDestroyedWindowError(err) || !isWindowAlive(win)) {
+          if (isDestroyedWindowError(err) || !isWindowAlive(win) || !isWebContentsAlive(wc)) {
             done(() => reject(new DOMException('Aborted', 'AbortError')));
           } else {
             done(() => reject(err));
@@ -521,9 +625,10 @@ export class DiscoveryManager {
     const ses = this.getSession();
     const windowOpen = isWindowAlive(this.win);
     let currentUrl: string | undefined;
-    if (windowOpen && this.win) {
+    const wc = this.getActiveWebContents();
+    if (windowOpen && wc && isWebContentsAlive(wc)) {
       try {
-        currentUrl = this.win.webContents.getURL();
+        currentUrl = wc.getURL();
       } catch {
         currentUrl = undefined;
       }
@@ -575,9 +680,18 @@ export class DiscoveryManager {
 
     const target = input.url || adapter.loginUrl;
     let loadError: string | undefined;
-    if (target) {
+    let wc = this.getActiveWebContents();
+    let shouldLoad = Boolean(target);
+
+    if (this.tabbedBrowser && target) {
+      const picked = this.tabbedBrowser.openOrFocusPlatformTab(target, adapter.domains);
+      wc = picked.wc;
+      shouldLoad = Boolean(input.url) || !picked.alreadyOnTarget;
+    }
+
+    if (target && shouldLoad && wc && isWebContentsAlive(wc)) {
       try {
-        await this.loadUrl(win, target, controller.signal, 18000);
+        await this.loadUrl(win, wc, target, controller.signal, 18000);
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError') && !isDestroyedWindowError(err)) {
           loadError = err instanceof Error ? err.message : String(err);
@@ -623,6 +737,7 @@ export class DiscoveryManager {
 
   private async extractListWithWait(
     win: BrowserWindow,
+    wc: WebContents,
     adapter: LiveDiscoveryAdapter,
     signal: AbortSignal,
     maxWaitMs = 6500,
@@ -631,10 +746,10 @@ export class DiscoveryManager {
     let last: DomExtractPayload = { jobs: [] };
 
     while (Date.now() < deadline) {
-      if (signal.aborted || !isWindowAlive(win)) {
+      if (signal.aborted || !isWindowAlive(win) || !isWebContentsAlive(wc)) {
         throw new DOMException('Aborted', 'AbortError');
       }
-      const snapshot = await safeExecuteJs<DomExtractPayload>(win, adapter.listExtractionScript());
+      const snapshot = await safeExecuteJs<DomExtractPayload>(win, wc, adapter.listExtractionScript());
       last = snapshot ?? { jobs: [] };
       if (detectChallengeText(last.title ?? '', last.url ?? '', last.bodySample ?? '')) {
         return last;
@@ -652,6 +767,7 @@ export class DiscoveryManager {
 
   private async enrichCollectedJobs(
     win: BrowserWindow,
+    wc: WebContents,
     adapter: LiveDiscoveryAdapter,
     jobs: LiveJobRecord[],
     signal: AbortSignal,
@@ -677,7 +793,7 @@ export class DiscoveryManager {
     this.suppressPopupNavigation = true;
     try {
     for (let i = 0; i < jobs.length; i++) {
-      if (signal.aborted || !isWindowAlive(win)) {
+      if (signal.aborted || !isWindowAlive(win) || !isWebContentsAlive(wc)) {
         throw new DOMException('Aborted', 'AbortError');
       }
       const job = jobs[i];
@@ -705,7 +821,7 @@ export class DiscoveryManager {
       // Step A: For split-pane search pages (e.g., BOSS), gently click visible card and read rendered detail
       let currentUrl = '';
       try {
-        currentUrl = isWindowAlive(win) ? win.webContents.getURL() : '';
+        currentUrl = isWebContentsAlive(wc) ? wc.getURL() : '';
       } catch {
         currentUrl = '';
       }
@@ -719,13 +835,14 @@ export class DiscoveryManager {
         try {
           const selectRes = await safeExecuteJs<{ clicked?: boolean } | null>(
             win,
+            wc,
             adapter.selectCardForInlineDetailScript(job),
           );
 
           if (selectRes?.clicked) {
             const pollDeadline = Date.now() + 2800;
             while (Date.now() < pollDeadline) {
-              if (signal.aborted || !isWindowAlive(win)) {
+              if (signal.aborted || !isWindowAlive(win) || !isWebContentsAlive(wc)) {
                 throw new DOMException('Aborted', 'AbortError');
               }
               await sleepAbortable(350, signal);
@@ -742,6 +859,7 @@ export class DiscoveryManager {
                 hrActive?: string;
               } | null>(
                 win,
+                wc,
                 adapter.readInlineDetailScript({
                   previousJd: lastInlineJd,
                   expectedTitle: job.title,
@@ -761,7 +879,7 @@ export class DiscoveryManager {
           }
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
-          if (isDestroyedWindowError(err) || !isWindowAlive(win)) {
+          if (isDestroyedWindowError(err) || !isWindowAlive(win) || !isWebContentsAlive(wc)) {
             throw new DOMException('Aborted', 'AbortError');
           }
           lastFailureReason = err instanceof Error ? err.message : '页面分栏详情读取异常';
@@ -778,7 +896,7 @@ export class DiscoveryManager {
         try {
           const cardScript = adapter.enrichDetailScript(job.url, job);
           if (cardScript !== 'null') {
-            const res = await safeExecuteJs<Record<string, unknown> | null>(win, cardScript);
+            const res = await safeExecuteJs<Record<string, unknown> | null>(win, wc, cardScript);
             if (res && (res.errorCode === 35 || res.errorCode === 36 || res.errorCode === 37)) {
               warnings.push('平台返回安全验证或登录校验提示，已立即暂停详情补齐并保留已抓到的岗位卡片。');
               return { enrichedCount, haltedBy: 'challenge', warnings };
@@ -807,7 +925,7 @@ export class DiscoveryManager {
             consecutiveFailures += 1;
             lastFailureReason = '缺少详情请求标识';
           } else {
-            const res = await safeExecuteJs<Record<string, unknown> | null>(win, script);
+            const res = await safeExecuteJs<Record<string, unknown> | null>(win, wc, script);
             if (!res) {
               consecutiveFailures += 1;
               lastFailureReason = '详情接口返回空响应';
@@ -845,7 +963,7 @@ export class DiscoveryManager {
           }
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
-          if (isDestroyedWindowError(err) || !isWindowAlive(win)) {
+          if (isDestroyedWindowError(err) || !isWindowAlive(win) || !isWebContentsAlive(wc)) {
             throw new DOMException('Aborted', 'AbortError');
           }
           consecutiveFailures += 1;
@@ -885,6 +1003,19 @@ export class DiscoveryManager {
 
     if (!adapter.supportsKeywordSearch) {
       const target = input.customBaseUrl || adapter.loginUrl;
+      const wc = this.tabbedBrowser
+        ? this.tabbedBrowser.openOrFocusPlatformTab(target, adapter.domains).wc
+        : this.getActiveWebContents();
+      if (!wc || !isWebContentsAlive(wc)) {
+        return {
+          status: 'aborted',
+          platform: adapter.id,
+          jobs: [],
+          enrichedCount: 0,
+          message: '采集浏览窗已关闭。',
+          warnings: [],
+        };
+      }
       this.emitProgress({
         phase: 'opening',
         platform: adapter.id,
@@ -893,7 +1024,7 @@ export class DiscoveryManager {
         enriched: 0,
       });
       try {
-        await this.loadUrl(win, target, signal);
+        await this.loadUrl(win, wc, target, signal);
         safeFocusWindow(win);
         return {
           status: 'ok',
@@ -943,6 +1074,13 @@ export class DiscoveryManager {
         city: input.city,
         filters: input.filters,
       });
+      const wc = this.tabbedBrowser
+        ? this.tabbedBrowser.openOrFocusPlatformTab(searchUrl, adapter.domains).wc
+        : this.getActiveWebContents();
+      if (!wc || !isWebContentsAlive(wc)) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
       this.emitProgress({
         phase: 'loading',
         platform: adapter.id,
@@ -950,7 +1088,7 @@ export class DiscoveryManager {
         collected: 0,
         enriched: 0,
       });
-      await this.loadUrl(win, searchUrl, signal);
+      await this.loadUrl(win, wc, searchUrl, signal);
       await sleepAbortable(1600, signal);
 
       this.emitProgress({
@@ -961,7 +1099,7 @@ export class DiscoveryManager {
         enriched: 0,
       });
 
-      let snap = await this.extractListWithWait(win, adapter, signal);
+      let snap = await this.extractListWithWait(win, wc, adapter, signal);
 
       if (detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
         safeFocusWindow(win);
@@ -1015,7 +1153,7 @@ export class DiscoveryManager {
       }
 
       let preEnrichedCount = 0;
-      let preEnrichWarnings: string[] = [];
+      const preEnrichWarnings: string[] = [];
       let preEnrichHaltedBy: 'challenge' | 'circuit_broken' | null = null;
 
       // Scroll virtualized/infinite containers & paginate next pages until reaching maxCount
@@ -1027,6 +1165,7 @@ export class DiscoveryManager {
           const beforeSize = collectedMap.size;
           const scrollRes = await safeExecuteJs<{ scrolled?: boolean } | null>(
             win,
+            wc,
             `(() => {
               let scrolled = false;
               const step = Math.max(480, Math.floor(window.innerHeight * 0.9));
@@ -1070,7 +1209,7 @@ export class DiscoveryManager {
             })()`,
           );
           await sleepAbortable(randomDelayMs(1100, 1600), signal);
-          snap = await this.extractListWithWait(win, adapter, signal, 2500);
+          snap = await this.extractListWithWait(win, wc, adapter, signal, 2500);
           if (detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
             safeFocusWindow(win);
             break;
@@ -1094,6 +1233,7 @@ export class DiscoveryManager {
           if (collectedMap.size < maxCount) {
             const hasNext = await safeExecuteJs<{ available?: boolean } | null>(
               win,
+              wc,
               `(() => {
                 const isEnabled = (el) => {
                   if (!el) return false;
@@ -1131,7 +1271,7 @@ export class DiscoveryManager {
                   .slice(0, maxCount)
                   .filter((j) => !j.jd || j.jd.trim().length <= 40 || !j.salary?.trim());
                 if (batchForPage.length > 0) {
-                  const pageEnrich = await this.enrichCollectedJobs(win, adapter, batchForPage, signal);
+                  const pageEnrich = await this.enrichCollectedJobs(win, wc, adapter, batchForPage, signal);
                   preEnrichedCount += pageEnrich.enrichedCount;
                   if (pageEnrich.warnings.length > 0) {
                     preEnrichWarnings.push(...pageEnrich.warnings);
@@ -1148,6 +1288,7 @@ export class DiscoveryManager {
 
               const nextClick = await safeExecuteJs<{ clickedNext?: boolean } | null>(
                 win,
+                wc,
                 `(() => {
                   const isEnabled = (el) => {
                     if (!el) return false;
@@ -1187,7 +1328,7 @@ export class DiscoveryManager {
 
               if (nextClick?.clickedNext) {
                 await sleepAbortable(randomDelayMs(1600, 2200), signal);
-                snap = await this.extractListWithWait(win, adapter, signal, 4500);
+                snap = await this.extractListWithWait(win, wc, adapter, signal, 4500);
                 if (detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
                   safeFocusWindow(win);
                   break;
@@ -1235,7 +1376,7 @@ export class DiscoveryManager {
             ? 'circuit_broken'
             : 'ok';
       if (enrichDetails && preEnrichHaltedBy !== 'challenge') {
-        const enrichRes = await this.enrichCollectedJobs(win, adapter, jobs, signal);
+        const enrichRes = await this.enrichCollectedJobs(win, wc, adapter, jobs, signal);
         enrichedCount = enrichRes.enrichedCount;
         warnings = Array.from(new Set([...warnings, ...enrichRes.warnings]));
         if (enrichRes.haltedBy === 'challenge') {
@@ -1310,7 +1451,8 @@ export class DiscoveryManager {
 
   async captureCurrentPage(input: LiveCaptureInput = {}): Promise<LiveSearchResult> {
     const win = this.win;
-    if (!isWindowAlive(win)) {
+    const wc = this.getActiveWebContents();
+    if (!isWindowAlive(win) || !wc || !isWebContentsAlive(wc)) {
       return {
         status: 'error',
         platform: input.platform || this.activePlatform,
@@ -1328,7 +1470,7 @@ export class DiscoveryManager {
 
     let currentUrl = '';
     try {
-      currentUrl = win.webContents.getURL();
+      currentUrl = wc.getURL();
     } catch {
       currentUrl = '';
     }
@@ -1344,6 +1486,7 @@ export class DiscoveryManager {
       if (preferDetail) {
         const detailSnap = await safeExecuteJs<DomExtractPayload>(
           win,
+          wc,
           adapter.detailPageExtractionScript(),
         );
         if (detectChallengeText(detailSnap?.title ?? '', detailSnap?.url ?? currentUrl, detailSnap?.bodySample ?? '')) {
@@ -1361,7 +1504,7 @@ export class DiscoveryManager {
       }
 
       if (jobs.length === 0) {
-        snap = await safeExecuteJs<DomExtractPayload>(win, adapter.listExtractionScript());
+        snap = await safeExecuteJs<DomExtractPayload>(win, wc, adapter.listExtractionScript());
         if (detectChallengeText(snap?.title ?? '', snap?.url ?? currentUrl, snap?.bodySample ?? '')) {
           safeFocusWindow(win);
           return {
@@ -1379,6 +1522,7 @@ export class DiscoveryManager {
       if (jobs.length === 0 && !preferDetail) {
         const detailSnap = await safeExecuteJs<DomExtractPayload>(
           win,
+          wc,
           adapter.detailPageExtractionScript(),
         );
         jobs = detailSnap?.jobs ?? [];
@@ -1403,6 +1547,7 @@ export class DiscoveryManager {
       if (enrichDetails && slicedJobs.some((j) => !j.jd || j.jd.length < 40 || !j.salary)) {
         const res = await this.enrichCollectedJobs(
           win,
+          wc,
           adapter,
           slicedJobs,
           signal,
@@ -1478,15 +1623,27 @@ export class DiscoveryManager {
       if (win.isMinimized()) win.restore();
       win.show();
     }
+    const wc = this.tabbedBrowser
+      ? this.tabbedBrowser.openOrFocusPlatformTab(req.url, adapter.domains).wc
+      : this.getActiveWebContents();
+    if (!wc || !isWebContentsAlive(wc)) {
+      return {
+        outcome: 'skipped',
+        faultCode: 'aborted',
+        faultScope: 'queue',
+        message: '采集浏览窗已关闭',
+      };
+    }
 
     const controller = new AbortController();
     this.abortController = controller;
     try {
-      await this.loadUrl(win, req.url, controller.signal, 20000);
+      await this.loadUrl(win, wc, req.url, controller.signal, 20000);
       await sleepAbortable(1800, controller.signal);
 
       const pageCheck = await safeExecuteJs<{ title?: string; url?: string; bodySample?: string }>(
         win,
+        wc,
         `({ title: document.title, url: location.href, bodySample: (document.body?.innerText || '').slice(0, 6000) })`,
       );
 
@@ -1505,7 +1662,7 @@ export class DiscoveryManager {
         deliveryAction?: ElectronDeliveryResult['deliveryAction'];
         faultCode?: string;
         message?: string;
-      } | null>(win, buildDeliveryScript(req));
+      } | null>(win, wc, buildDeliveryScript(req));
 
       const outcome = raw?.outcome ?? 'failed';
       const faultCode = raw?.faultCode;
@@ -1553,6 +1710,10 @@ export class DiscoveryManager {
 
   dispose(): void {
     this.abortSearch();
+    try {
+      this.tabbedBrowser?.dispose();
+      this.tabbedBrowser = null;
+    } catch {}
     const current = this.win;
     this.win = null;
     try {
