@@ -34,7 +34,7 @@ import { listMaterialsLinkedToTarget, listTargetDirections, updateReferenceMater
 import { canonicalSection, parseEntryMeta } from './structure';
 import { parseProjectDoc, looksLikeProjectDoc } from './project-doc';
 import { detectDelivery, extractNumbers, similarity, stableFactId } from './text';
-import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type DraftClarification, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type JdRevision, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type RewriteDepth, type RewriteProposal, type StretchLedgerEntry } from './types';
+import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type DraftClarification, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type HolisticPlanSnapshot, type JdRevision, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type ResumeAgentSession, type ResumeAgentSnapshot, type RewriteDepth, type RewriteProposal, type StretchLedgerEntry } from './types';
 import type { InterviewerConfig, StretchInterviewItem } from '@/types/interview';
 
 /**
@@ -1135,6 +1135,11 @@ export async function reviseDraft(
       ? { stretchLedger: overrides.stretchLedger }
       : current.overrides.stretchLedger !== undefined
         ? { stretchLedger: current.overrides.stretchLedger }
+        : {}),
+    ...(overrides.agentSession !== undefined
+      ? { agentSession: overrides.agentSession }
+      : current.overrides.agentSession !== undefined
+        ? { agentSession: current.overrides.agentSession }
         : {}),
   };
   // Taking a paragraph back in cancels taking it out; restoring its wording cancels the edit.
@@ -3309,5 +3314,373 @@ export async function exportMasterResume(
     fileName: saved.fileName,
     savedPath: saved.savedPath,
     contentType: 'application/pdf',
+  };
+}
+
+// ───────────── interactive resume agent session & snapshot persistence ─────────────
+
+/**
+ * Updates ONLY `overrides.agentSession` for read-only Q&A turns or session preferences.
+ * Never touches `resume_sections`, `picks`, `facts`, or editor `revision`.
+ */
+export async function saveDraftAgentSessionOnly(
+  userId: string,
+  draftId: string,
+  agentSession: ResumeAgentSession,
+): Promise<NonNullable<Awaited<ReturnType<typeof getDraft>>>> {
+  await dbReady;
+  const current = await getDraft(userId, draftId);
+  if (!current) throw new Error('稿件不存在');
+  const cappedSession: ResumeAgentSession = {
+    ...agentSession,
+    snapshots: (agentSession.snapshots ?? []).slice(-15),
+    updatedAt: new Date().toISOString(),
+  };
+  const nextOverrides: Overrides = {
+    ...current.overrides,
+    agentSession: cappedSession,
+  };
+  await db
+    .update(careerDrafts)
+    .set({ overrides: nextOverrides, updatedAt: new Date() })
+    .where(and(eq(careerDrafts.id, current.id), eq(careerDrafts.userId, userId)))
+    .run();
+  const updated = await getDraft(userId, draftId);
+  if (!updated) throw new Error('读取更新后的草稿失败');
+  return updated;
+}
+
+function formatSectionProjectHeader(item: Record<string, unknown>): string {
+  const name = String(item.name ?? item.title ?? '').trim() || '定制项目';
+  const desc = String(item.description ?? '').trim();
+  const start = String(item.startDate ?? '').trim();
+  const end = item.endDate === null ? '' : String(item.endDate ?? '').trim();
+  const period = start && end ? `${start}–${end}` : start || end || '';
+  return [name, desc, period].filter(Boolean).join('｜');
+}
+
+/**
+ * Reconciles `overrides` (pinned/removed/added) and `picks` with live `nextSections`
+ * produced by the Resume Agent or rolled back from a snapshot, ensuring `finalizeDraft`
+ * and `syncDraftEditsFromSections` see 100% matching IDs without dropping any section.
+ */
+function reconcileDraftStateFromSections(
+  current: NonNullable<Awaited<ReturnType<typeof getDraft>>>,
+  nextSections: ResumeSection[],
+  holisticPlan: HolisticPlanSnapshot | undefined,
+  agentSession: ResumeAgentSession,
+): {
+  normalizedSections: ResumeSection[];
+  overrides: Overrides;
+  picks: Pick[];
+} {
+  const factOf = new Map(current.facts.map((f) => [f.id, f] as const));
+  const oldPickOf = new Map(current.picks.map((p) => [p.factId, p] as const));
+  const pinned = new Set<string>(current.overrides.pinned ?? []);
+  const removed = new Set<string>(current.overrides.removed ?? []);
+  const edits: Record<string, string> = { ...(current.overrides.edits ?? {}) };
+  const added: ManualItem[] = [];
+  const nextPicks: Pick[] = [];
+
+  // Keep locked identity, education, and work/internship headers (plus custom non-managed picks)
+  for (const f of current.facts) {
+    if (f.section === '基本信息' || f.section === '教育背景') {
+      pinned.add(f.id);
+      removed.delete(f.id);
+      const existing = oldPickOf.get(f.id);
+      if (existing) nextPicks.push(existing);
+      continue;
+    }
+    if ((f.section === '工作经历' || f.section === '实习经历') && f.kind === 'header') {
+      pinned.add(f.id);
+      removed.delete(f.id);
+      const existing = oldPickOf.get(f.id);
+      if (existing) nextPicks.push(existing);
+      continue;
+    }
+    if (
+      f.section === '个人简介' ||
+      f.section === '专业技能' ||
+      f.section === '项目经历' ||
+      f.section === '科研经历' ||
+      ((f.section === '工作经历' || f.section === '实习经历') && f.kind === 'bullet')
+    ) {
+      removed.add(f.id);
+      delete edits[f.id];
+    } else {
+      const existing = oldPickOf.get(f.id);
+      if (existing) nextPicks.push(existing);
+    }
+  }
+
+  const pushManualPick = (item: ManualItem, reason: string) => {
+    added.push(item);
+    nextPicks.push({
+      factId: item.id,
+      text: item.text,
+      original: item.text,
+      requirementIds: [],
+      reason,
+      pinned: true,
+    });
+  };
+
+  const normalizedSections: ResumeSection[] = nextSections.map((sec) => {
+    const content = (sec.content ?? {}) as Record<string, unknown>;
+    if (sec.type === 'summary' && typeof content.text === 'string') {
+      const text = content.text.trim();
+      if (text) {
+        pushManualPick(
+          {
+            id: 'holistic-summary-0',
+            section: '个人简介',
+            group: '个人简介',
+            kind: 'bullet',
+            text,
+            sourceLabel: 'Agent 定制简介',
+          },
+          'Agent 定制个人简介',
+        );
+      }
+      return sec;
+    }
+
+    if (sec.type === 'skills' && Array.isArray(content.categories)) {
+      const cats = content.categories as Array<Record<string, unknown>>;
+      cats.forEach((cat, idx) => {
+        const name = String(cat.name ?? '').trim() || '核心技能';
+        const rawList = Array.isArray(cat.skills) ? cat.skills : Array.isArray(cat.items) ? cat.items : [];
+        const list = rawList.map((s) => String(s).trim()).filter(Boolean);
+        if (list.length === 0) return;
+        const line = `${name}：${list.join('、')}`;
+        pushManualPick(
+          {
+            id: `holistic-skill-${idx}`,
+            section: '专业技能',
+            group: '专业技能',
+            kind: 'bullet',
+            text: line,
+            sourceLabel: 'Agent 定制技能',
+          },
+          'Agent 定制专业技能',
+        );
+      });
+      return sec;
+    }
+
+    if (sec.type === 'work_experience' && Array.isArray(content.items)) {
+      const items = content.items as Array<Record<string, unknown>>;
+      items.forEach((item, wIdx) => {
+        const headingId = typeof item.id === 'string' ? item.id : '';
+        const headerFact = headingId ? factOf.get(headingId) : undefined;
+        const sectionName =
+          headerFact?.section || (sec.title === '实习经历' ? '实习经历' : '工作经历');
+        const groupName =
+          headerFact?.group ||
+          [String(item.company ?? '').trim(), String(item.position ?? '').trim()].filter(Boolean).join(' ') ||
+          `工作经历-${wIdx + 1}`;
+        const highlights = Array.isArray(item.highlights)
+          ? item.highlights.map((h) => String(h).trim()).filter(Boolean)
+          : [];
+        highlights.forEach((line, bIdx) => {
+          pushManualPick(
+            {
+              id: `holistic-work-${sectionName === '实习经历' ? 'intern-' : ''}${wIdx}-b${bIdx}`,
+              section: sectionName,
+              group: groupName,
+              kind: 'bullet',
+              text: line,
+              sourceLabel: 'Agent 工作经历定制',
+            },
+            'Agent 工作经历定制',
+          );
+        });
+      });
+      return sec;
+    }
+
+    if (sec.type === 'projects' && Array.isArray(content.items)) {
+      const items = content.items as Array<Record<string, unknown>>;
+      const updatedItems = items.map((item, pIdx) => {
+        const headerText = formatSectionProjectHeader(item);
+        const existingId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
+        const headerId =
+          existingId && !factOf.has(existingId) ? existingId : `agent-proj-${pIdx}-h`;
+        const groupName = headerText || `定制项目 ${pIdx + 1}`;
+        pushManualPick(
+          {
+            id: headerId,
+            section: '项目经历',
+            group: groupName,
+            kind: 'header',
+            text: groupName,
+            sourceLabel: 'Agent 跨素材定制项目',
+          },
+          'Agent 跨素材定制项目',
+        );
+        const highlights = Array.isArray(item.highlights)
+          ? item.highlights.map((h) => String(h).trim()).filter(Boolean)
+          : [];
+        highlights.forEach((line, bIdx) => {
+          pushManualPick(
+            {
+              id: `${headerId}-b${bIdx}`,
+              section: '项目经历',
+              group: groupName,
+              kind: 'bullet',
+              text: line,
+              sourceLabel: 'Agent 跨素材定制项目',
+            },
+            'Agent 跨素材定制项目',
+          );
+        });
+        return { ...item, id: headerId };
+      });
+      return {
+        ...sec,
+        content: {
+          ...content,
+          items: updatedItems,
+        },
+      };
+    }
+
+    return sec;
+  });
+
+  const nextOverrides: Overrides = {
+    ...current.overrides,
+    pinned: Array.from(pinned),
+    removed: Array.from(removed),
+    edits,
+    added,
+    ...(holisticPlan ? { holisticPlan } : {}),
+    agentSession: {
+      ...agentSession,
+      snapshots: (agentSession.snapshots ?? []).slice(-15),
+      updatedAt: new Date().toISOString(),
+    },
+  };
+
+  return {
+    normalizedSections,
+    overrides: nextOverrides,
+    picks: nextPicks,
+  };
+}
+
+/**
+ * Atomically writes Agent-modified resume sections, reconciled overrides, updated holisticPlan,
+ * and persistent `agentSession` in one SQLite transaction.
+ */
+export async function applyAgentSectionsAndSession(params: {
+  userId: string;
+  draftId: string;
+  nextSections: ResumeSection[];
+  holisticPlan?: HolisticPlanSnapshot;
+  agentSession: ResumeAgentSession;
+  expectedRevision?: number;
+}): Promise<NonNullable<Awaited<ReturnType<typeof getDraft>>>> {
+  await dbReady;
+  const current = await getDraft(params.userId, params.draftId);
+  if (!current) throw new Error('稿件不存在');
+  if (params.expectedRevision !== undefined && params.expectedRevision !== current.revision) {
+    throw new DraftConflictError(current);
+  }
+
+  const reconciled = reconcileDraftStateFromSections(
+    current,
+    params.nextSections,
+    params.holisticPlan ?? current.overrides.holisticPlan,
+    params.agentSession,
+  );
+
+  // Also ensure snapshot sections mirror the normalized IDs
+  const finalSnapshots = (reconciled.overrides.agentSession?.snapshots ?? []).map((snap) =>
+    snap.id === reconciled.overrides.agentSession?.activeSnapshotId
+      ? { ...snap, sections: reconciled.normalizedSections }
+      : snap,
+  );
+  if (reconciled.overrides.agentSession) {
+    reconciled.overrides.agentSession.snapshots = finalSnapshots.slice(-15);
+  }
+
+  await writeDraftState({
+    userId: params.userId,
+    draft: current,
+    resumeId: current.resumeId,
+    sections: reconciled.normalizedSections,
+    overrides: reconciled.overrides,
+    patch: {
+      mode: 'model',
+      picks: reconciled.picks,
+    },
+    expectedRevision: params.expectedRevision,
+  });
+
+  const updated = await getDraft(params.userId, params.draftId);
+  if (!updated) throw new Error('保存 Agent 定制修改失败');
+  return updated;
+}
+
+/**
+ * Restores a draft's live resume sections and holisticPlan to an earlier `ResumeAgentSnapshot`.
+ */
+export async function rollbackDraftToAgentSnapshot(params: {
+  userId: string;
+  draftId: string;
+  snapshotId: string;
+  expectedRevision?: number;
+}): Promise<{
+  draft: NonNullable<Awaited<ReturnType<typeof getDraft>>>;
+  restoredSnapshot: ResumeAgentSnapshot;
+}> {
+  await dbReady;
+  const current = await getDraft(params.userId, params.draftId);
+  if (!current) throw new Error('稿件不存在');
+  if (params.expectedRevision !== undefined && params.expectedRevision !== current.revision) {
+    throw new DraftConflictError(current);
+  }
+  const session = current.overrides.agentSession;
+  const snapshot = session?.snapshots.find((s) => s.id === params.snapshotId);
+  if (!session || !snapshot) {
+    throw new Error('找不到对应的历史版本快照，无法回退');
+  }
+
+  const nowIso = new Date().toISOString();
+  const rollbackMsg = {
+    id: crypto.randomUUID(),
+    role: 'assistant' as const,
+    content: `已为你将右侧简历一键回退至版本 **「${snapshot.label}」**（${snapshot.changedScopes.join('、') || '历史版本'}）。`,
+    createdAt: nowIso,
+    mutatedResume: true,
+    changedScopes: [`回退至 ${snapshot.label}`],
+    snapshotId: snapshot.id,
+    followUpSuggestions: [
+      '说明当前这版简历用了哪些素材',
+      '保留当前版本，仅重写某一段项目经历',
+    ],
+  };
+
+  const nextSession: ResumeAgentSession = {
+    ...session,
+    activeSnapshotId: snapshot.id,
+    messages: [...session.messages, rollbackMsg],
+    updatedAt: nowIso,
+  };
+
+  const restoredSections = (Array.isArray(snapshot.sections) ? snapshot.sections : []) as ResumeSection[];
+  const updatedDraft = await applyAgentSectionsAndSession({
+    userId: params.userId,
+    draftId: params.draftId,
+    nextSections: restoredSections,
+    holisticPlan: snapshot.holisticPlan ?? current.overrides.holisticPlan,
+    agentSession: nextSession,
+    expectedRevision: params.expectedRevision,
+  });
+
+  return {
+    draft: updatedDraft,
+    restoredSnapshot: snapshot,
   };
 }

@@ -6,6 +6,7 @@ import {
   type HolisticComposeProgressEvent,
 } from '@/lib/career/optimizer/holistic-composer';
 import type { CustomModelPricingOverride } from '@/lib/career/optimizer/telemetry';
+import type { SynthesisScaleId, SynthesisStrategyDefinition } from '@/lib/career/types';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -36,6 +37,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const body = (await request.json().catch(() => ({}))) as {
       materialIds?: unknown;
+      pinnedMaterialIds?: unknown;
+      synthesisScaleId?: unknown;
+      customSynthesisStrategy?: unknown;
       customInstruction?: unknown;
       expectedRevision?: unknown;
       allowLocalFallback?: unknown;
@@ -50,6 +54,20 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const materialIds = Array.isArray(body.materialIds)
       ? body.materialIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
       : undefined;
+    const pinnedMaterialIds = Array.isArray(body.pinnedMaterialIds)
+      ? body.pinnedMaterialIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : undefined;
+    const synthesisScaleId =
+      typeof body.synthesisScaleId === 'string' && body.synthesisScaleId.trim()
+        ? (body.synthesisScaleId.trim() as SynthesisScaleId)
+        : undefined;
+    const customSynthesisStrategy =
+      body.customSynthesisStrategy &&
+      typeof body.customSynthesisStrategy === 'object' &&
+      !Array.isArray(body.customSynthesisStrategy) &&
+      typeof (body.customSynthesisStrategy as Record<string, unknown>).workPolicyPrompt === 'string'
+        ? (body.customSynthesisStrategy as SynthesisStrategyDefinition)
+        : undefined;
     const customInstruction =
       typeof body.customInstruction === 'string' ? body.customInstruction : undefined;
     const expectedRevision =
@@ -87,6 +105,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
               model,
               modelMeta,
               materialIds,
+              pinnedMaterialIds,
+              synthesisScaleId,
+              customSynthesisStrategy,
               customInstruction,
               expectedRevision,
               allowLocalFallback,
@@ -135,6 +156,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       model,
       modelMeta,
       materialIds,
+      pinnedMaterialIds,
+      synthesisScaleId,
+      customSynthesisStrategy,
       customInstruction,
       expectedRevision,
       allowLocalFallback,

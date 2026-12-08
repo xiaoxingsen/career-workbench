@@ -1,4 +1,6 @@
 import { create } from 'zustand';
+import type { SynthesisScaleId, SynthesisStrategyDefinition } from '@/lib/career/types';
+import { DEFAULT_SYNTHESIS_SCALE_ID } from '@/lib/career/optimizer/synthesis-presets';
 
 export type BuiltinAIProvider = 'openai' | 'deepseek' | 'anthropic' | 'gemini';
 export type AIProtocol = 'openai' | 'anthropic' | 'gemini';
@@ -127,6 +129,8 @@ interface SettingsStore {
   aiBaseURL: string;
   aiModel: string;
   customProviders: CustomProviderDefinition[];
+  defaultSynthesisScaleId: SynthesisScaleId;
+  customSynthesisStrategies: SynthesisStrategyDefinition[];
   autoSave: boolean;
   autoSaveInterval: number;
   showLegacyModules: boolean;
@@ -137,6 +141,19 @@ interface SettingsStore {
   setAIApiKey: (key: string) => void;
   setAIBaseURL: (url: string) => void;
   setAIModel: (model: string) => void;
+  setDefaultSynthesisScaleId: (scaleId: SynthesisScaleId) => void;
+  addCustomSynthesisStrategy: (input: {
+    name: string;
+    shortLabel?: string;
+    description?: string;
+    workPolicyPrompt: string;
+    projectPolicyPrompt: string;
+  }) => string;
+  updateCustomSynthesisStrategy: (
+    id: string,
+    patch: Partial<Omit<SynthesisStrategyDefinition, 'id' | 'builtin'>>,
+  ) => void;
+  removeCustomSynthesisStrategy: (id: string) => void;
   addCustomProvider: (input: {
     name: string;
     protocol: AIProtocol;
@@ -160,6 +177,8 @@ const API_KEY_STORAGE_KEY = 'jade_api_key';
 const PROVIDER_CONFIGS_KEY = 'jade_provider_configs';
 const CUSTOM_PROVIDERS_KEY = 'jade_custom_providers';
 const LEGACY_MODULES_KEY = 'jade_show_legacy_modules';
+const SYNTHESIS_STRATEGIES_KEY = 'jade_synthesis_strategies_v1';
+const DEFAULT_SYNTHESIS_SCALE_KEY = 'jade_default_synthesis_scale_v1';
 
 const PROVIDER_DEFAULTS: Record<BuiltinAIProvider, ProviderConfig> = {
   openai: { baseURL: 'https://api.openai.com/v1', model: 'gpt-4o', apiKey: '' },
@@ -218,6 +237,39 @@ function saveCustomProviders(list: CustomProviderDefinition[]) {
   try {
     localStorage.setItem(CUSTOM_PROVIDERS_KEY, JSON.stringify(list));
   } catch { /* ignore */ }
+}
+
+function loadCustomSynthesisStrategies(): SynthesisStrategyDefinition[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(SYNTHESIS_STRATEGIES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is SynthesisStrategyDefinition =>
+        Boolean(item && typeof item.id === 'string' && typeof item.name === 'string' && typeof item.workPolicyPrompt === 'string'),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomSynthesisStrategies(list: SynthesisStrategyDefinition[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(SYNTHESIS_STRATEGIES_KEY, JSON.stringify(list));
+  } catch { /* ignore */ }
+}
+
+function loadDefaultSynthesisScaleId(): SynthesisScaleId {
+  if (typeof window === 'undefined') return DEFAULT_SYNTHESIS_SCALE_ID;
+  try {
+    const raw = localStorage.getItem(DEFAULT_SYNTHESIS_SCALE_KEY);
+    return raw?.trim() || DEFAULT_SYNTHESIS_SCALE_ID;
+  } catch {
+    return DEFAULT_SYNTHESIS_SCALE_ID;
+  }
 }
 
 function getFingerprint(): string | null {
@@ -298,6 +350,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   aiBaseURL: 'https://api.openai.com/v1',
   aiModel: 'gpt-4o',
   customProviders: [],
+  defaultSynthesisScaleId: DEFAULT_SYNTHESIS_SCALE_ID,
+  customSynthesisStrategies: [],
   autoSave: true,
   autoSaveInterval: 500,
   showLegacyModules: false,
@@ -443,6 +497,69 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     }
   },
 
+  setDefaultSynthesisScaleId: (scaleId) => {
+    const clean = (scaleId || DEFAULT_SYNTHESIS_SCALE_ID).trim();
+    set({ defaultSynthesisScaleId: clean });
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem(DEFAULT_SYNTHESIS_SCALE_KEY, clean);
+      } catch { /* ignore */ }
+    }
+  },
+
+  addCustomSynthesisStrategy: (input) => {
+    const id = `synth-${crypto.randomUUID().slice(0, 8)}`;
+    const name = input.name.trim() || '自定义拼接策略';
+    const def: SynthesisStrategyDefinition = {
+      id,
+      name,
+      shortLabel: (input.shortLabel ?? name).trim().slice(0, 8) || name.slice(0, 8),
+      description: (input.description ?? '').trim() || '用户自定义的跨素材工作/项目经历拼接规则',
+      builtin: false,
+      workPolicyPrompt: input.workPolicyPrompt.trim(),
+      projectPolicyPrompt: input.projectPolicyPrompt.trim(),
+    };
+    const nextList = [...get().customSynthesisStrategies, def];
+    saveCustomSynthesisStrategies(nextList);
+    set({ customSynthesisStrategies: nextList, defaultSynthesisScaleId: id });
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem(DEFAULT_SYNTHESIS_SCALE_KEY, id);
+      } catch { /* ignore */ }
+    }
+    return id;
+  },
+
+  updateCustomSynthesisStrategy: (id, patch) => {
+    const nextList = get().customSynthesisStrategies.map((item) => {
+      if (item.id !== id) return item;
+      const nextName = patch.name !== undefined ? patch.name.trim() || item.name : item.name;
+      return {
+        ...item,
+        name: nextName,
+        ...(patch.shortLabel !== undefined ? { shortLabel: patch.shortLabel.trim() || nextName.slice(0, 8) } : {}),
+        ...(patch.description !== undefined ? { description: patch.description.trim() } : {}),
+        ...(patch.workPolicyPrompt !== undefined ? { workPolicyPrompt: patch.workPolicyPrompt.trim() } : {}),
+        ...(patch.projectPolicyPrompt !== undefined ? { projectPolicyPrompt: patch.projectPolicyPrompt.trim() } : {}),
+      };
+    });
+    saveCustomSynthesisStrategies(nextList);
+    set({ customSynthesisStrategies: nextList });
+  },
+
+  removeCustomSynthesisStrategy: (id) => {
+    const nextList = get().customSynthesisStrategies.filter((item) => item.id !== id);
+    saveCustomSynthesisStrategies(nextList);
+    const prevDefault = get().defaultSynthesisScaleId;
+    const nextDefault = prevDefault === id ? DEFAULT_SYNTHESIS_SCALE_ID : prevDefault;
+    set({ customSynthesisStrategies: nextList, defaultSynthesisScaleId: nextDefault });
+    if (typeof window !== 'undefined' && prevDefault === id) {
+      try {
+        localStorage.setItem(DEFAULT_SYNTHESIS_SCALE_KEY, nextDefault);
+      } catch { /* ignore */ }
+    }
+  },
+
   setAutoSave: (enabled) => {
     set({ autoSave: enabled });
     syncToServer(get());
@@ -467,13 +584,21 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
     const apiKey = loadApiKeyLocally();
     const customProviders = loadCustomProviders();
+    const customSynthesisStrategies = loadCustomSynthesisStrategies();
+    const defaultSynthesisScaleId = loadDefaultSynthesisScaleId();
     let showLegacyModules = false;
     if (typeof window !== 'undefined') {
       try {
         showLegacyModules = localStorage.getItem(LEGACY_MODULES_KEY) === '1';
       } catch { /* ignore */ }
     }
-    set({ aiApiKey: apiKey, customProviders, showLegacyModules });
+    set({
+      aiApiKey: apiKey,
+      customProviders,
+      customSynthesisStrategies,
+      defaultSynthesisScaleId,
+      showLegacyModules,
+    });
 
     try {
       const res = await fetch('/api/user/settings', { headers: getHeaders() });

@@ -1,13 +1,13 @@
-import { generateText, streamText, type LanguageModel, type LanguageModelUsage } from 'ai';
+import { type LanguageModel } from 'ai';
+import { resumeRepository } from '@/lib/db/repositories/resume.repository';
 import { extractNamedSkills } from '../growth';
 import { conceptsOf } from '../lexicon';
-import { listReferenceMaterials, type ReferenceMaterialView } from '../materials';
-import { normalize } from '../text';
 import {
   getDraft,
   getJob,
   getMaster,
   reviseDraft,
+  saveDraftAgentSessionOnly,
   syncDraftWithLatestMaster,
 } from '../service';
 import type {
@@ -18,10 +18,24 @@ import type {
   HolisticSelectedMaterialItem,
   ManualItem,
   Overrides,
+  ResumeAgentMessage,
+  ResumeAgentSession,
+  ResumeAgentSnapshot,
+  SectionProvenanceItem,
+  SynthesisScaleId,
+  SynthesisStrategyDefinition,
 } from '../types';
-import { loadSelectedMaterials } from './context';
-import { findMetricPlaceholders, stripMetricPlaceholders } from './pm-rubric';
+import { loadSelectedMaterials, searchMaterialsInPool } from './context';
 import { buildWritingGuardPrompt, resolveEffectivePromptPack } from './prompts';
+import {
+  cleanBulletText,
+  parseJsonObjectRobust,
+  streamModelPromptWithTelemetry,
+  stripThinkBlocks,
+} from './stream-runner';
+import {
+  resolveSynthesisStrategy,
+} from './synthesis-presets';
 import {
   buildTelemetrySnapshot,
   type CustomModelPricingOverride,
@@ -36,6 +50,9 @@ export interface ComposeTailoredResumeInput {
   draftId: string;
   model?: LanguageModel;
   materialIds?: string[];
+  pinnedMaterialIds?: string[];
+  synthesisScaleId?: SynthesisScaleId;
+  customSynthesisStrategy?: SynthesisStrategyDefinition;
   customInstruction?: string;
   expectedRevision?: number;
   allowLocalFallback?: boolean;
@@ -65,56 +82,27 @@ interface WorkAnchor {
   oldBullets: string[];
 }
 
-function parseJsonObject(raw: string): Record<string, unknown> | null {
-  const start = raw.indexOf('{');
-  const end = raw.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try {
-    const parsed = JSON.parse(raw.slice(start, end + 1));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
+function materialRoleTag(positioning: string): string {
+  if (positioning === 'verified_work') return '📘亲历项目底稿';
+  if (positioning === 'unassigned') return '🧩业务/方案素材';
+  if (positioning === 'portfolio_case') return '📙个人方案/作品集';
+  return '📙行业/标杆参考';
 }
 
-function cleanBulletText(raw: string): { text: string; strippedPlaceholders: string[] } {
-  const trimmed = raw.trim();
-  const placeholders = findMetricPlaceholders(trimmed);
-  const cleaned = placeholders.length > 0 ? stripMetricPlaceholders(trimmed) : trimmed;
-  return { text: cleaned, strippedPlaceholders: placeholders };
-}
-
-function scoreMaterialForJob(
-  m: ReferenceMaterialView,
-  jobText: string,
-  jobConcepts: Set<string>,
-  jobSkills: Set<string>,
-): number {
-  const hay = `${m.title} ${m.summary} ${m.category} ${m.domains.join(' ')} ${m.contentSnippet.slice(0, 600)}`;
-  const hayNorm = normalize(hay);
-  let score = Math.round(m.valueScore * 0.2);
-  if (m.positioning === 'verified_work') score += 12;
-  else if (m.positioning === 'portfolio_case') score += 6;
-
-  const matConcepts = new Set(conceptsOf(hay));
-  let conceptHits = 0;
-  for (const c of jobConcepts) {
-    if (matConcepts.has(c)) conceptHits += 1;
+function defaultMaterialUsageNote(positioning: string, pinned: boolean, matchedTerms: string[] = []): string {
+  const termHint = matchedTerms.length > 0 ? `（命中：${matchedTerms.slice(0, 3).join('、')}）` : '';
+  if (pinned) {
+    return positioning === 'verified_work'
+      ? `手动钉住 · 亲历项目素材${termHint}`
+      : `手动钉住 · 跨库融合素材${termHint}`;
   }
-  score += Math.min(28, conceptHits * 7);
-
-  let skillHits = 0;
-  for (const sk of jobSkills) {
-    if (sk.length >= 2 && hayNorm.includes(sk)) skillHits += 1;
+  if (positioning === 'verified_work') {
+    return `高相关亲历项目底稿，深化工作与项目实绩${termHint}`;
   }
-  score += Math.min(20, skillHits * 5);
-
-  const titleNorm = normalize(m.title);
-  if (titleNorm && normalize(jobText).includes(titleNorm)) score += 10;
-  if (m.status === 'shortlisted' || m.status === 'learning') score += 4;
-  return Math.min(100, score);
+  if (positioning === 'unassigned') {
+    return `高相关业务/方案切片，跨库融合拼入工作与项目经历${termHint}`;
+  }
+  return `高相关行业/标杆参考，融合架构设计与专业表达${termHint}`;
 }
 
 async function selectCoreMaterials(input: {
@@ -123,73 +111,70 @@ async function selectCoreMaterials(input: {
   jobJd: string;
   customInstruction?: string;
   explicitMaterialIds?: string[];
+  pinnedMaterialIds?: string[];
   workAnchors: WorkAnchor[];
   model?: LanguageModel;
 }): Promise<{ materials: ContextMaterialItem[]; reasonMap: Map<string, string> }> {
   const reasonMap = new Map<string, string>();
   const queryText = [input.jobTitle, input.jobJd, input.customInstruction].filter(Boolean).join('\n');
 
-  if (Array.isArray(input.explicitMaterialIds) && input.explicitMaterialIds.length > 0) {
+  if (
+    Array.isArray(input.explicitMaterialIds) &&
+    input.explicitMaterialIds.length > 0 &&
+    input.pinnedMaterialIds === undefined
+  ) {
     const cleanIds = Array.from(new Set(input.explicitMaterialIds.map((x) => x.trim()).filter(Boolean))).slice(0, 8);
-    const loaded = await loadSelectedMaterials(input.userId, cleanIds, 8, { queryText });
+    const loaded = await loadSelectedMaterials(input.userId, cleanIds, 8, {
+      queryText,
+      maxCharsPerItem: 3200,
+    });
     for (const m of loaded) {
-      reasonMap.set(m.id, m.positioning === 'verified_work' ? '手动指定 · 亲历项目素材' : '手动指定 · 参考素材');
+      reasonMap.set(m.id, defaultMaterialUsageNote(m.positioning, true));
     }
     return { materials: loaded, reasonMap };
   }
 
-  const poolRes = await listReferenceMaterials(input.userId, { limit: 200 });
-  const activePool = poolRes.items.filter((m) => m.status !== 'archived');
-  if (activePool.length === 0) {
+  const cleanPinned = Array.from(
+    new Set((input.pinnedMaterialIds ?? []).map((x) => x.trim()).filter(Boolean)),
+  ).slice(0, 8);
+
+  const remainingSlots = Math.max(0, 8 - cleanPinned.length);
+  const hits =
+    remainingSlots > 0
+      ? await searchMaterialsInPool({
+          userId: input.userId,
+          query: queryText,
+          excludeIds: cleanPinned,
+          topK: Math.max(remainingSlots, 12),
+        })
+      : [];
+
+  if (cleanPinned.length === 0 && hits.length === 0) {
     return { materials: [], reasonMap };
   }
 
-  const jobConcepts = new Set(conceptsOf(queryText));
-  const jobSkills = new Set(extractNamedSkills(queryText).map((s) => normalize(s)));
-  const ranked = activePool
-    .map((m) => ({
-      material: m,
-      score: scoreMaterialForJob(m, queryText, jobConcepts, jobSkills),
-    }))
-    .sort((a, b) => b.score - a.score || b.material.valueScore - a.material.valueScore);
+  const hitMap = new Map(hits.map((h) => [h.material.id, h]));
+  const chosenAutoIds = hits.slice(0, remainingSlots).map((h) => h.material.id);
+  const chosenIds = [...cleanPinned, ...chosenAutoIds].slice(0, 8);
 
-  const shortlist = ranked.slice(0, 20).map((r) => r.material);
-  // 极速确定性预选（<15ms）：优先亲历素材（verified_work）并搭配高相关行业/方案参考（domain_study），消除旧 Stage-1 LLM 20s 阻塞与超时风险
-  const verifiedTop = shortlist.filter((m) => m.positioning === 'verified_work').slice(0, 5);
-  const complementTop = shortlist
-    .filter((m) => !verifiedTop.some((v) => v.id === m.id))
-    .slice(0, Math.max(2, 7 - verifiedTop.length));
-  const chosenIds = [...verifiedTop, ...complementTop]
-    .slice(0, 8)
-    .map((m) => m.id);
-
-  const loaded = await loadSelectedMaterials(input.userId, chosenIds, 8, { queryText });
+  const loaded = await loadSelectedMaterials(input.userId, chosenIds, 8, {
+    queryText,
+    maxCharsPerItem: 3200,
+  });
+  const pinnedSet = new Set(cleanPinned);
   for (const m of loaded) {
-    if (!reasonMap.has(m.id)) {
-      reasonMap.set(
-        m.id,
-        m.positioning === 'verified_work'
-          ? '高相关亲历项目素材，用于深化工作与项目实绩'
-          : '高相关专题/参考素材，用于校准行业术语与方案逻辑',
-      );
-    }
+    const hit = hitMap.get(m.id);
+    reasonMap.set(m.id, defaultMaterialUsageNote(m.positioning, pinnedSet.has(m.id), hit?.matchedTerms ?? []));
   }
   return { materials: loaded, reasonMap };
 }
 
-const STREAM_IDLE_TIMEOUT_MS = 90_000;
-const STREAM_MAX_TOTAL_TIMEOUT_MS = 360_000;
-const DELTA_THROTTLE_MS = 85;
-
-function stripThinkBlocks(raw: string): string {
-  return raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-}
-
 function detectLiveSectionHint(outputText: string): string {
   const keys: Array<[string, string]> = [
+    ['"provenance"', '正在整理每段经历的素材溯源配方…'],
     ['"metricsToVerify"', '正在整理待核对量化指标清单…'],
     ['"projects"', '正在跨素材融合高匹配项目经历…'],
-    ['"workExperiences"', '正在锁定锚点并重写工作经历要点…'],
+    ['"workExperiences"', '正在锁定锚点并融合嫁接工作经历要点…'],
     ['"skills"', '正在按 JD 优先级重组专业技能…'],
     ['"summary"', '正在撰写针对性个人简介…'],
     ['"strategySummary"', '正在构思排兵布阵与取舍策略…'],
@@ -204,34 +189,6 @@ function detectLiveSectionHint(outputText: string): string {
     }
   }
   return hint;
-}
-
-function asObj(val: unknown): Record<string, unknown> | null {
-  if (!val) return null;
-  if (typeof val === 'string') {
-    try {
-      const parsed = JSON.parse(val);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
-  }
-  return typeof val === 'object' && !Array.isArray(val)
-    ? (val as Record<string, unknown>)
-    : null;
-}
-
-function extractRawReasoningDelta(rawObj: Record<string, unknown> | null): string {
-  if (!rawObj) return '';
-  const choices = Array.isArray(rawObj.choices) ? rawObj.choices : [];
-  const first = asObj(choices[0]);
-  const delta = asObj(first?.delta);
-  if (!delta) return '';
-  if (typeof delta.reasoning_content === 'string') return delta.reasoning_content;
-  if (typeof delta.reasoning === 'string') return delta.reasoning;
-  return '';
 }
 
 function buildWorkAnchors(facts: Fact[]): WorkAnchor[] {
@@ -410,13 +367,30 @@ export async function composeTailoredResumeForDraft(
     elapsedMs: Date.now() - startedAt,
   });
 
-  // Stage 1: Select Top 5~8 materials from A-library (fast deterministic selection)
+  const activeStrategy = resolveSynthesisStrategy(
+    input.synthesisScaleId ?? current.overrides.agentSession?.synthesisScaleId,
+    input.customSynthesisStrategy ? [input.customSynthesisStrategy] : undefined,
+  );
+  const pinnedIds = Array.from(
+    new Set(
+      (
+        input.pinnedMaterialIds ??
+        current.overrides.agentSession?.pinnedMaterialIds ??
+        []
+      )
+        .map((x) => x.trim())
+        .filter(Boolean),
+    ),
+  );
+
+  // Stage 1: Select Top 5~8 materials from A-library (fast deterministic full-pool + .md search)
   const { materials, reasonMap } = await selectCoreMaterials({
     userId: input.userId,
     jobTitle: job.title,
     jobJd: job.jd ?? '',
     customInstruction: input.customInstruction,
     explicitMaterialIds: input.materialIds,
+    pinnedMaterialIds: input.pinnedMaterialIds ?? (input.materialIds ? undefined : pinnedIds),
     workAnchors,
   });
 
@@ -445,6 +419,8 @@ export async function composeTailoredResumeForDraft(
   }
 
   let composed: ReturnType<typeof composeLocalFallback>;
+  let parsedProvenance: SectionProvenanceItem[] = [];
+  let parsedFollowUps: string[] = [];
   let usedModel = false;
   let finalTelemetry: HolisticTelemetrySnapshot | undefined;
   let thinkingSummary: string | undefined;
@@ -481,8 +457,9 @@ export async function composeTailoredResumeForDraft(
       index: idx + 1,
       id: m.id,
       title: m.title,
-      role: m.positioning === 'verified_work' ? '📘亲历项目素材' : '📙行业/方案参考',
-      excerpt: m.contentSnippet.slice(0, 1200),
+      role: materialRoleTag(m.positioning),
+      domains: m.domains.slice(0, 6),
+      excerpt: m.contentSnippet.slice(0, 3000),
     }));
     const anchorsPayload = workAnchors.map((w) => ({
       anchorId: w.headerId,
@@ -497,15 +474,16 @@ export async function composeTailoredResumeForDraft(
       : '';
 
     const prompt = [
-      `你是一位资深求职简历主笔，正在为候选人面向「${job.company} · ${job.title}」一步撰写整份高匹配定制简历，并附带选材与写法诊断单。`,
+      `你是一位资深求职简历主笔 Agent，正在为候选人面向「${job.company} · ${job.title}」在拼接尺度【${activeStrategy.name}】下撰写整份高匹配定制简历，并输出选材溯源账本与后续微调建议。`,
       guardPrompt,
       '必须严格遵守以下边界与规则：',
-      '1. 【硬锚点锁死】基本信息、教育背景、以及每段工作/实习经历的「公司名称、岗位头衔、在职时间」绝对锁死保留（不要修改或编造新公司名），你只需为每个传入的 anchorId 重写其名下工作要点（每段 3~5 条，使用「小标题：正文」结构）。',
-      '2. 【项目经历跨素材大刀阔斧重塑】把下方选出的多份个人项目素材与原履历经历打通融合，围绕目标岗位 JD 综合提炼编排出 2~3 段最匹配的项目经历（header 必须为「项目名称｜担任角色｜YYYY.MM–YYYY.MM」或「项目名称｜担任角色｜近期专项」；每段 3~4 条按「场景痛点与需求定义 → 方案架构与规则边界 → 落地验证与量化结果」递进的要点）。严禁每份素材机械写 1 条要点！参考类素材（📙）只能借鉴架构思路与专业术语，不能把竞品公司当成候选人自己的工作单位。',
-      '3. 【个人简介与专业技能】结合 JD 考察重点重写 2~3 句个人简介，并按 JD 优先级重组 3~4 行专业技能（每行格式为「技能类别：技能1、技能2…」）。',
-      '4. 【量化数字策略（不留方括号占位符）】优先使用素材与原履历中的真实数字；若某处缺乏量化结果，请直接给出符合行业业务常识的合理参考数值写入正文（绝对不要输出 `[建议核填...]` 等方括号占位符），同时必须把所有由你补充/推算的参考数字登记在 `metricsToVerify` 数组里提醒用户核对！',
-      '5. 【禁止冗余输出】绝对不要输出任何面试圆场话术、防追问提示或模拟面试问题。',
-      '6. 只输出一个合法 JSON 对象，格式如下：',
+      `1. 【硬锚点锁死】基本信息、教育背景、以及每段工作/实习经历的「公司名称、岗位头衔、在职时间」100% 绝对锁死保留（不要修改或编造新公司名），你只需为每个传入的 anchorId 生成其名下工作要点（每段 3~5 条，使用「小标题：正文」结构）。`,
+      `2. ${activeStrategy.workPolicyPrompt}`,
+      `3. ${activeStrategy.projectPolicyPrompt}`,
+      '4. 【个人简介与专业技能】结合 JD 考察重点重写 2~3 句个人简介，并按 JD 优先级重组 3~4 行专业技能（每行格式为「技能类别：技能1、技能2…」）。',
+      '5. 【量化数字策略（不留方括号占位符）】优先使用素材与原履历中的真实数字；若某处缺乏量化结果，请直接给出符合行业业务常识的合理参考数值写入正文（绝对不要输出 `[建议核填...]` 等方括号占位符），同时必须把所有由你补充/推算的参考数字登记在 `metricsToVerify` 数组里提醒用户核对！',
+      '6. 【溯源账本与禁止冗余】禁止输出面试圆场话术。请在 `provenance` 中逐段说明每段工作/项目经历结合了哪些素材 ID、借鉴了什么架构或细节，以及为什么这么拼；在 `followUpSuggestions` 给出 2~3 条用户接下来最值得追问或微调的建议指令。',
+      '7. 只输出一个合法 JSON 对象，格式如下：',
       JSON.stringify({
         strategySummary: ['2~4条本岗简历排兵布阵与写法策略说明'],
         summary: '重写的2~3句个人简介正文',
@@ -522,6 +500,21 @@ export async function composeTailoredResumeForDraft(
             bullets: ['小标题：具体动作、规则边界与结果'],
           },
         ],
+        provenance: [
+          {
+            section: '项目经历',
+            heading: '项目名称',
+            anchorId: '',
+            masterBasis: '结合原履历核心业务域',
+            materialIds: ['引用的素材id'],
+            borrowedSummary: '具体融合了哪几篇素材的架构设计、规则状态机或落地机制',
+            rationale: '围绕目标JD核心考察点这样拼接的原因',
+          },
+        ],
+        followUpSuggestions: [
+          '追问：刚才第2段项目用了哪几篇素材？为什么这样拼接？',
+          '微调：去素材库检索更多高相关切片强化第一段工作经历',
+        ],
         metricsToVerify: [
           {
             section: '项目经历',
@@ -534,18 +527,18 @@ export async function composeTailoredResumeForDraft(
       }),
       '',
       `目标岗位：${job.company} · ${job.title}`,
-      `目标岗位 JD：\n${(job.jd ?? '').slice(0, 2200)}`,
+      `目标岗位 JD：\n${(job.jd ?? '').slice(0, 2600)}`,
       input.customInstruction?.trim()
         ? `【用户本次一句话修改/返工指令（最高优先级执行）】\n${input.customInstruction.trim()}`
         : '',
       currentDraftPreview,
       `锁死的工作/实习经历锚点：\n${JSON.stringify(anchorsPayload)}`,
       `原简历简介：${existingSummary || '无'}\n原专业技能：${existingSkills.join('；') || '无'}\n原项目经历：${JSON.stringify(existingProjects.slice(0, 4))}`,
-      `已选核心 A 库素材（共 ${materialsContext.length} 份）：\n${JSON.stringify(materialsContext)}`,
+      `已选核心 A 库素材（共 ${materialsContext.length} 份，包含亲历底稿📘、业务方案切片🧩与行业参考📙）：\n${JSON.stringify(materialsContext)}`,
     ]
       .filter(Boolean)
       .join('\n\n')
-      .slice(0, 18000);
+      .slice(0, 28000);
 
     const modelId =
       input.modelMeta?.modelId ||
@@ -572,242 +565,29 @@ export async function composeTailoredResumeForDraft(
       }),
     });
 
-    // Idle-watchdog abort controller: resets on every streamed token so slow-thinking reasoning models don't timeout at 75s
-    const streamAbort = new AbortController();
-    let abortReason: 'USER_ABORTED' | 'IDLE_TIMEOUT' | 'MAX_TIMEOUT' | null = null;
-    let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    let maxTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const resetIdleTimer = () => {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        abortReason = 'IDLE_TIMEOUT';
-        streamAbort.abort(new Error('IDLE_TIMEOUT'));
-      }, STREAM_IDLE_TIMEOUT_MS);
-    };
-
-    const onExternalAbort = () => {
-      abortReason = 'USER_ABORTED';
-      streamAbort.abort(new Error('USER_ABORTED'));
-    };
-
-    if (input.signal) {
-      if (input.signal.aborted) {
-        onExternalAbort();
-      } else {
-        input.signal.addEventListener('abort', onExternalAbort, { once: true });
-      }
-    }
-
-    resetIdleTimer();
-    maxTimer = setTimeout(() => {
-      abortReason = 'MAX_TIMEOUT';
-      streamAbort.abort(new Error('MAX_TIMEOUT'));
-    }, STREAM_MAX_TOTAL_TIMEOUT_MS);
-
-    let reasoningText = '';
-    let outputText = '';
-    let finalUsage: Partial<LanguageModelUsage> | null = null;
-    let latestRawUsage: unknown = undefined;
-    let ttftMs: number | undefined = undefined;
-    const llmStartedAt = Date.now();
-
-    try {
-      const streamRes =
-        typeof streamText === 'function'
-          ? streamText({
-              model: input.model,
-              prompt,
-              includeRawChunks: true,
-              abortSignal: streamAbort.signal,
-            })
-          : undefined;
-
-      if (streamRes && streamRes.fullStream) {
-        let sawNativeReasoning = false;
-        let sawGeneratingStage = false;
-        let sawReasoningStage = false;
-        let inInlineThinkTag = false;
-        let pendingReasoningDelta = '';
-        let pendingTextDelta = '';
-        let pendingPhase: 'reasoning' | 'generating' = 'generating';
-        let lastDeltaEmitAt = 0;
-
-        const flushDelta = (force = false) => {
-          if (!pendingReasoningDelta && !pendingTextDelta) return;
-          const now = Date.now();
-          if (!force && now - lastDeltaEmitAt < DELTA_THROTTLE_MS) return;
-          lastDeltaEmitAt = now;
-          const liveTelemetry = buildTelemetrySnapshot({
-            provider,
-            modelId,
-            baseURL,
-            customPricing: input.customPricing,
-            promptText: prompt,
-            reasoningText,
-            outputText,
-            usage: finalUsage,
-            rawUsage: latestRawUsage,
-            durationMs: now - llmStartedAt,
-            ttftMs,
-          });
-          emit({
-            type: 'delta',
-            phase: pendingReasoningDelta && !pendingTextDelta ? 'reasoning' : pendingPhase,
-            ...(pendingReasoningDelta ? { reasoningDelta: pendingReasoningDelta } : {}),
-            ...(pendingTextDelta ? { textDelta: pendingTextDelta } : {}),
-            liveSectionHint:
-              pendingReasoningDelta && !pendingTextDelta
-                ? '正在深度思考岗位匹配策略与经历重组结构…'
-                : detectLiveSectionHint(outputText),
-            telemetry: liveTelemetry,
-          });
-          pendingReasoningDelta = '';
-          pendingTextDelta = '';
-        };
-
-        const appendReasoning = (chunk: string) => {
-          if (!chunk) return;
-          if (ttftMs === undefined) ttftMs = Date.now() - llmStartedAt;
-          if (!sawReasoningStage) {
-            sawReasoningStage = true;
-            emit({
-              type: 'stage',
-              stage: 'reasoning',
-              message: '模型正在深度推理与构思定制简历策略…',
-              elapsedMs: Date.now() - startedAt,
-            });
-          }
-          reasoningText += chunk;
-          pendingReasoningDelta += chunk;
-          pendingPhase = 'reasoning';
-          flushDelta(false);
-        };
-
-        const appendText = (chunk: string) => {
-          if (!chunk) return;
-          if (ttftMs === undefined) ttftMs = Date.now() - llmStartedAt;
-          if (!sawGeneratingStage) {
-            sawGeneratingStage = true;
-            emit({
-              type: 'stage',
-              stage: 'generating',
-              message: '正在流式主笔撰写整份定制简历…',
-              elapsedMs: Date.now() - startedAt,
-            });
-          }
-          outputText += chunk;
-          pendingTextDelta += chunk;
-          pendingPhase = 'generating';
-          flushDelta(false);
-        };
-
-        for await (const part of streamRes.fullStream) {
-          resetIdleTimer();
-          if (part.type === 'reasoning-delta') {
-            sawNativeReasoning = true;
-            appendReasoning(part.text);
-          } else if (part.type === 'raw') {
-            const rawObj = asObj(part.rawValue);
-            if (rawObj?.usage) {
-              latestRawUsage = rawObj.usage;
-            }
-            if (!sawNativeReasoning) {
-              const rawReasoning = extractRawReasoningDelta(rawObj);
-              if (rawReasoning) {
-                appendReasoning(rawReasoning);
-              }
-            }
-          } else if (part.type === 'text-delta') {
-            let chunk = part.text;
-            // Handle models/relays that emit inline <think>...</think> tags inside text content
-            if (!inInlineThinkTag && outputText.length === 0 && chunk.trimStart().startsWith('<think>')) {
-              inInlineThinkTag = true;
-              chunk = chunk.replace(/^\s*<think>/i, '');
-            }
-            if (inInlineThinkTag) {
-              const closeIdx = chunk.indexOf('</think>');
-              if (closeIdx >= 0) {
-                const thinkPart = chunk.slice(0, closeIdx);
-                const restPart = chunk.slice(closeIdx + '</think>'.length);
-                appendReasoning(thinkPart);
-                inInlineThinkTag = false;
-                if (restPart) appendText(restPart);
-              } else {
-                appendReasoning(chunk);
-              }
-            } else {
-              appendText(chunk);
-            }
-          } else if (part.type === 'finish-step') {
-            if (part.usage) finalUsage = part.usage;
-          } else if (part.type === 'finish') {
-            if (part.totalUsage) finalUsage = part.totalUsage;
-          } else if (part.type === 'error') {
-            throw part.error instanceof Error ? part.error : new Error(String(part.error));
-          }
-        }
-
-        flushDelta(true);
-      } else {
-        // Fallback for unit-test mocks that only stub generateText
-        emit({
-          type: 'stage',
-          stage: 'generating',
-          message: '正在调用 AI 主笔撰写整份定制简历…',
-          elapsedMs: Date.now() - startedAt,
-        });
-        const aiRes = await generateText({
-          model: input.model,
-          prompt,
-          abortSignal: streamAbort.signal,
-        });
-        outputText = aiRes.text;
-        finalUsage = aiRes.usage;
-      }
-    } catch (err) {
-      if (abortReason === 'USER_ABORTED' || input.signal?.aborted) {
-        throw Object.assign(new Error('已手动停止本次 AI 定制生成'), {
-          status: 499,
-          code: 'ABORTED_BY_USER',
-        });
-      }
-      if (
-        abortReason === 'IDLE_TIMEOUT' ||
-        abortReason === 'MAX_TIMEOUT' ||
-        (err instanceof Error &&
-          (err.name === 'TimeoutError' || /aborted due to timeout|timed out/i.test(err.message)))
-      ) {
-        throw Object.assign(
-          new Error(
-            'AI 流式响应长时间无新输出，已自动保护中止。建议检查网络、切换更稳定的 API 中转站，或缩短自定义指令后重试。',
-          ),
-          { status: 504 },
-        );
-      }
-      throw err;
-    } finally {
-      if (idleTimer) clearTimeout(idleTimer);
-      if (maxTimer) clearTimeout(maxTimer);
-      input.signal?.removeEventListener('abort', onExternalAbort);
-    }
-
-    finalTelemetry = buildTelemetrySnapshot({
-      provider,
-      modelId,
-      baseURL,
+    const streamResult = await streamModelPromptWithTelemetry({
+      model: input.model,
+      prompt,
+      modelMeta: input.modelMeta,
       customPricing: input.customPricing,
-      promptText: prompt,
-      reasoningText,
-      outputText,
-      usage: finalUsage,
-      rawUsage: latestRawUsage,
-      durationMs: Date.now() - llmStartedAt,
-      ttftMs,
+      signal: input.signal,
+      startedAt,
+      reasoningHint: '模型正在深度推理并规划跨素材融合方案…',
+      fallbackGeneratingMsg: '正在流式主笔撰写整份定制简历…',
+      detectSectionHint: detectLiveSectionHint,
+      onStage: (stage, message, elapsedMs) => {
+        emit({ type: 'stage', stage, message, elapsedMs });
+      },
+      onDelta: (delta) => {
+        emit({ type: 'delta', ...delta });
+      },
     });
-    thinkingSummary = reasoningText.trim() ? reasoningText.trim().slice(0, 4000) : undefined;
 
-    const parsed = parseJsonObject(stripThinkBlocks(outputText));
+    const outputText = streamResult.outputText;
+    finalTelemetry = streamResult.telemetry;
+    thinkingSummary = streamResult.thinkingSummary;
+
+    const parsed = parseJsonObjectRobust(stripThinkBlocks(outputText));
     const fallback = composeLocalFallback({
       jobTitle: job.title,
       jobJd: job.jd ?? '',
@@ -920,6 +700,51 @@ export async function composeTailoredResumeForDraft(
         ? parsed.strategySummary.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 6)
         : fallback.strategySummary;
 
+      if (Array.isArray(parsed.provenance)) {
+        const matLookup = new Map(materials.map((m) => [m.id, m] as const));
+        const matByTitle = new Map(materials.map((m) => [m.title.trim(), m] as const));
+        parsedProvenance = parsed.provenance
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .slice(0, 12)
+          .map((item, idx) => {
+            const secRaw = String(item.section ?? '项目经历').trim();
+            const section: SectionProvenanceItem['section'] =
+              secRaw === '工作经历' || secRaw === '实习经历' || secRaw === '个人简介' || secRaw === '专业技能'
+                ? secRaw
+                : '项目经历';
+            const matIds = Array.isArray(item.materialIds)
+              ? item.materialIds.map(String)
+              : [];
+            const borrowedSummary = String(item.borrowedSummary ?? item.borrowedPoints ?? '').trim();
+            const materialRefs = matIds
+              .map((mid) => matLookup.get(mid) ?? matByTitle.get(mid))
+              .filter((m): m is ContextMaterialItem => Boolean(m))
+              .map((m) => ({
+                id: m.id,
+                title: m.title,
+                positioning: m.positioning,
+                borrowedPoints: borrowedSummary || (reasonMap.get(m.id) ?? '跨素材融合核心架构与业务闭环'),
+              }));
+            return {
+              id: `prov-${idx + 1}`,
+              section,
+              heading: String(item.heading ?? '').trim() || section,
+              ...(typeof item.anchorId === 'string' && item.anchorId.trim() ? { anchorId: item.anchorId.trim() } : {}),
+              ...(typeof item.masterBasis === 'string' && item.masterBasis.trim()
+                ? { masterBasis: item.masterBasis.trim() }
+                : {}),
+              materialRefs,
+              rationale: String(item.rationale ?? '').trim() || '结合目标 JD 核心考察重点综合重构',
+            };
+          });
+      }
+
+      if (Array.isArray(parsed.followUpSuggestions)) {
+        parsedFollowUps = parsed.followUpSuggestions
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .slice(0, 4);
+      }
+
       composed = {
         strategySummary: strategySummary.length > 0 ? strategySummary : fallback.strategySummary,
         summary: summaryCleaned.text || fallback.summary,
@@ -1029,17 +854,74 @@ export async function composeTailoredResumeForDraft(
 
   const selectedMaterials = initialSelectedMaterials;
 
+  // Deterministic fallback provenance & follow-up suggestions whenever omitted
+  const finalProvenance: SectionProvenanceItem[] =
+    parsedProvenance.length > 0
+      ? parsedProvenance
+      : [
+          ...workAnchors.map((anchor, idx) => ({
+            id: `prov-work-${idx + 1}`,
+            section: anchor.section,
+            heading: `${anchor.org}${anchor.role ? ` · ${anchor.role}` : ''}`,
+            anchorId: anchor.headerId,
+            masterBasis: anchor.oldBullets.length > 0 ? `基于底稿 ${anchor.oldBullets.length} 条原经历要点锁壳优化` : '基于在职硬锚点补充职责',
+            materialRefs: materials
+              .slice(0, Math.min(2, materials.length))
+              .map((m) => ({
+                id: m.id,
+                title: m.title,
+                positioning: m.positioning,
+                borrowedPoints: reasonMap.get(m.id) ?? '补充贴合 JD 的业务动作与规则闭环',
+              })),
+            rationale:
+              activeStrategy.id === 'faithful'
+                ? '稳健写实模式：保持原工作要点主线精炼表达'
+                : `${activeStrategy.name}：锁定雇主时间与头衔，融合高相关素材强化岗位胜任力`,
+          })),
+          ...composed.projects.map((proj, pIdx) => ({
+            id: `prov-proj-${pIdx + 1}`,
+            section: '项目经历' as const,
+            heading: proj.header.split(/[｜|]/)[0]?.trim() || proj.header,
+            masterBasis: existingProjects[pIdx]?.header || '跨库融合项目经历',
+            materialRefs: materials
+              .slice(pIdx * 2, pIdx * 2 + 3)
+              .concat(materials.length > 0 && pIdx * 2 >= materials.length ? [materials[0]] : [])
+              .map((m) => ({
+                id: m.id,
+                title: m.title,
+                positioning: m.positioning,
+                borrowedPoints: reasonMap.get(m.id) ?? '融合核心产品方案设计与验收闭环',
+              })),
+            rationale: composed.strategySummary[pIdx % Math.max(1, composed.strategySummary.length)] || `围绕「${job.title}」痛点综合拼接`,
+          })),
+        ];
+
+  const followUpSuggestions: string[] =
+    parsedFollowUps.length > 0
+      ? parsedFollowUps
+      : [
+          composed.projects[0]
+            ? `追问：刚才「${composed.projects[0].header.split(/[｜|]/)[0]}」具体用了哪几篇素材？为什么这样拼？`
+            : '追问：这一版主要参考了哪些素材，各拼成了什么内容？',
+          '追问：对照这份 JD，我现在的简历还有哪些考察点比较薄弱？',
+          '微调：去素材库搜更多高相关资料，单独重构第 2 段项目经历',
+        ];
+
   const holisticPlan: HolisticPlanSnapshot = {
     generatedAt: new Date().toISOString(),
     usedModel,
     strategySummary: composed.strategySummary,
     selectedMaterials,
     metricsToVerify: composed.metricsToVerify,
+    synthesisScaleId: activeStrategy.id,
+    provenance: finalProvenance,
+    followUpSuggestions,
     ...(input.customInstruction?.trim() ? { customInstruction: input.customInstruction.trim() } : {}),
     ...(finalTelemetry ? { telemetry: finalTelemetry } : {}),
     ...(thinkingSummary ? { thinkingSummary } : {}),
   };
 
+  const prevSession = current.overrides.agentSession;
   const nextOverrides: Overrides = {
     pinned,
     removed,
@@ -1047,6 +929,7 @@ export async function composeTailoredResumeForDraft(
     holisticPlan,
     initialContext: current.overrides.initialContext,
     stretchLedger: [],
+    ...(prevSession ? { agentSession: prevSession } : {}),
   };
 
   const updatedDraft = await reviseDraft(
@@ -1060,8 +943,74 @@ export async function composeTailoredResumeForDraft(
     throw new Error('保存定制简历草稿失败');
   }
 
+  // Record vN snapshot & initial Agent briefing message in persistent agentSession
+  const liveResume = await resumeRepository.findById(updatedDraft.resumeId);
+  const nowIso = new Date().toISOString();
+  const prevSnapshots = prevSession?.snapshots ?? [];
+  const snapSeq = prevSnapshots.length + 1;
+  const snapshotId = `snap-${crypto.randomUUID().slice(0, 8)}`;
+  const msgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
+
+  const newSnapshot: ResumeAgentSnapshot = {
+    id: snapshotId,
+    label: `S${snapSeq} · ${input.customInstruction?.trim() ? '通盘重构' : '通盘定制初稿'}（${activeStrategy.shortLabel}）`,
+    createdAt: nowIso,
+    turnMessageId: msgId,
+    changedScopes: ['整份简历'],
+    sections: (liveResume?.sections ?? []) as unknown[],
+    holisticPlan,
+  };
+
+  const matListSummary = selectedMaterials
+    .slice(0, 5)
+    .map((m) => `- ${materialRoleTag(m.positioning)} **${m.title}**：${m.usageNote}`)
+    .join('\n');
+
+  const briefingContent = [
+    `已按 **【${activeStrategy.name}】** 尺度为 **${job.company} · ${job.title}** 生成通盘定制简历（${selectedMaterials.length} 份核心素材参与融合，锁定 ${workAnchors.length} 段真实在职公司与时间硬锚点）。`,
+    '',
+    '**核心排兵布阵：**',
+    ...composed.strategySummary.map((s) => `- ${s}`),
+    ...(selectedMaterials.length > 0 ? ['', '**本版主要选用素材：**', matListSummary] : []),
+    ...(composed.metricsToVerify.length > 0
+      ? [
+          '',
+          `> ⚠️ 有 **${composed.metricsToVerify.length} 处** 量化数值已作为参考值填入正文（未留方括号占位符），可在上方「待核数字」胶囊或右侧直接确认修改。`,
+        ]
+      : []),
+    '',
+    '你可以继续在下方**仅追问溯源**（如问我哪段用了什么素材、为什么这样拼，不会改动右侧正文），或直接让我**局部微调指定段落**。',
+  ].join('\n');
+
+  const initialAssistantMessage: ResumeAgentMessage = {
+    id: msgId,
+    role: 'assistant',
+    content: briefingContent,
+    createdAt: nowIso,
+    chatMode: 'auto',
+    mutatedResume: true,
+    changedScopes: ['整份简历'],
+    snapshotId,
+    ...(prevSession?.activeSnapshotId ? { previousSnapshotId: prevSession.activeSnapshotId } : {}),
+    provenanceHighlights: finalProvenance.slice(0, 5),
+    followUpSuggestions,
+    ...(thinkingSummary ? { thinkingSummary } : {}),
+    ...(finalTelemetry ? { telemetry: finalTelemetry } : {}),
+  };
+
+  const nextSession: ResumeAgentSession = {
+    synthesisScaleId: activeStrategy.id,
+    pinnedMaterialIds: pinnedIds,
+    activeSnapshotId: snapshotId,
+    messages: [...(prevSession?.messages ?? []), initialAssistantMessage],
+    snapshots: [...prevSnapshots, newSnapshot].slice(-15),
+    updatedAt: nowIso,
+  };
+
+  const finalDraft = await saveDraftAgentSessionOnly(input.userId, updatedDraft.id, nextSession);
+
   return {
-    draft: updatedDraft,
+    draft: finalDraft,
     holisticPlan,
   };
 }

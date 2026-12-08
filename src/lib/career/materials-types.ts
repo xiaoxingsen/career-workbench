@@ -312,11 +312,11 @@ export const MATERIAL_ROLE_BADGE: Record<
     desc: '个人方案作品集或竞品重构稿（可借鉴机制设计或在 3 档拔高深度时嫁接闭环）',
   },
   unassigned: {
-    label: '📄 待分类素材',
-    shortLabel: '📄待分类',
-    icon: '📄',
-    badgeClass: 'border-zinc-200 bg-zinc-50 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300',
-    desc: '尚未标记为项目底稿或参考案例，仅作背景术语参考',
+    label: '🧩 业务/方案素材',
+    shortLabel: '🧩方案素材',
+    icon: '🧩',
+    badgeClass: 'border-indigo-200 bg-indigo-50 text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-200',
+    desc: '批量导入或未单独分类的业务/方案切片，可参与跨素材融合拼接项目与职责要点',
   },
 };
 

@@ -373,7 +373,105 @@ export interface Overrides {
   };
   /** Holistic AI composition plan snapshot for the A->B->C studio. */
   holisticPlan?: HolisticPlanSnapshot;
+  /** Persistent multi-turn Resume Agent conversation & snapshot history. */
+  agentSession?: ResumeAgentSession;
 }
+
+export type BuiltinSynthesisScaleId = 'faithful' | 'graft' | 'reconstruct';
+export type SynthesisScaleId = BuiltinSynthesisScaleId | (string & {});
+
+export interface SynthesisStrategyDefinition {
+  id: SynthesisScaleId;
+  name: string;
+  shortLabel: string;
+  description: string;
+  builtin?: boolean;
+  workPolicyPrompt: string;
+  projectPolicyPrompt: string;
+}
+
+export interface SectionProvenanceMaterialRef {
+  id: string;
+  title: string;
+  positioning: string;
+  borrowedPoints: string;
+}
+
+export interface SectionProvenanceItem {
+  id: string;
+  section: '工作经历' | '实习经历' | '项目经历' | '个人简介' | '专业技能';
+  heading: string;
+  anchorId?: string;
+  masterBasis?: string;
+  materialRefs: SectionProvenanceMaterialRef[];
+  rationale: string;
+}
+
+export interface ResumeAgentToolTrace {
+  tool: 'inspect_draft_and_provenance' | 'search_materials' | 'read_material_detail' | 'patch_resume';
+  summary: string;
+  detail?: string;
+  elapsedMs?: number;
+}
+
+export interface ResumeAgentSnapshot {
+  id: string;
+  label: string;
+  createdAt: string;
+  turnMessageId?: string;
+  changedScopes: string[];
+  sections: unknown[];
+  holisticPlan?: HolisticPlanSnapshot;
+}
+
+export type ResumeAgentChatMode = 'auto' | 'qa_only';
+
+export interface ResumeAgentMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: string;
+  chatMode?: ResumeAgentChatMode;
+  mutatedResume?: boolean;
+  changedScopes?: string[];
+  snapshotId?: string;
+  previousSnapshotId?: string;
+  provenanceHighlights?: SectionProvenanceItem[];
+  followUpSuggestions?: string[];
+  toolTraces?: ResumeAgentToolTrace[];
+  thinkingSummary?: string;
+  telemetry?: HolisticTelemetrySnapshot;
+}
+
+export interface ResumeAgentSession {
+  synthesisScaleId: SynthesisScaleId;
+  pinnedMaterialIds: string[];
+  activeSnapshotId?: string;
+  messages: ResumeAgentMessage[];
+  snapshots: ResumeAgentSnapshot[];
+  updatedAt: string;
+}
+
+export type ResumeAgentStreamEvent =
+  | {
+      type: 'stage';
+      stage: 'selecting' | 'reasoning' | 'generating' | 'applying';
+      message: string;
+      elapsedMs: number;
+    }
+  | {
+      type: 'tool';
+      trace: ResumeAgentToolTrace;
+      elapsedMs: number;
+    }
+  | {
+      type: 'delta';
+      phase: 'reasoning' | 'generating';
+      reasoningDelta?: string;
+      textDelta?: string;
+      liveSectionHint: string;
+      telemetry: HolisticTelemetrySnapshot;
+    };
 
 export interface HolisticMetricCheckItem {
   id: string;
@@ -400,6 +498,9 @@ export interface HolisticPlanSnapshot {
   selectedMaterials: HolisticSelectedMaterialItem[];
   metricsToVerify: HolisticMetricCheckItem[];
   customInstruction?: string;
+  synthesisScaleId?: SynthesisScaleId;
+  provenance?: SectionProvenanceItem[];
+  followUpSuggestions?: string[];
   telemetry?: HolisticTelemetrySnapshot;
   thinkingSummary?: string;
 }

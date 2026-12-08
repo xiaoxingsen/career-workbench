@@ -1,25 +1,31 @@
 import { extname } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { eq } from 'drizzle-orm';
 import { db, dbReady } from '@/lib/db';
 import { careerReferenceMaterials } from '@/lib/db/schema-career';
+import { extractNamedSkills } from '../growth';
 import { conceptsOf } from '../lexicon';
 import {
   listMaterialsLinkedToTarget,
+  listReferenceMaterials,
   recommendMaterialsForTarget,
   resolveMaterialLocalPath,
 } from '../materials';
-import { MATERIAL_POSITIONING_META, type MaterialPositioning } from '../materials-types';
+import {
+  MATERIAL_POSITIONING_META,
+  type MaterialPositioning,
+  type ReferenceMaterialView,
+} from '../materials-types';
 import { normalize, similarity } from '../text';
 import { matchTrackDictionaries } from './pm-rubric';
 import type { ContextMaterialItem, PersonalCandidateItem, ResumeSkeleton } from './types';
 import type { Draft, Fact, Requirement, RewriteDepth } from '../types';
 
 const POSITIONING_PERMISSION_MAP: Record<MaterialPositioning, string> = {
-  verified_work: '本人已核实参与：可补全本人真实动作与口径，仍须人工确认后采纳',
-  domain_study: '行业/业务专题拆解：仅限借鉴行业术语、业务视角或起草专题研究，严禁引入其中数字作个人业绩',
-  portfolio_case: '个人方案/作品集：仅限借鉴结构表达或起草个人方案作品集，严禁冒充线上生产战绩',
-  unassigned: '未定性参考素材：仅作背景术语词典参考，严禁引用其中任何动作、状态与指标',
+  verified_work: '本人已核实参与：可直接补全真实业务场景、产品动作与实测结果（仍须避免夸大头衔）',
+  domain_study: '行业/标杆方案参考：单句精修严禁偷渡数字；整体跨库定制（嫁接/重构模式）可借鉴其标准产品架构、规则闭环与业务流程融入经历（严禁冒充竞品雇主）',
+  portfolio_case: '个人方案/作品集：可融合产品设计思路、状态机规则与结构表达拼接为个人项目经历或作品方案（注明真实角色/校验状态）',
+  unassigned: '业务/方案切片素材：批量导入的可融合业务素材，整体跨库定制（嫁接/重构模式）可参与按 JD 召回并融合拼入工作要点与项目经历',
 };
 
 export function formatMaterialPermission(positioning: MaterialPositioning): string {
@@ -63,20 +69,42 @@ export function buildResumeSkeleton(facts: Fact[], excludeGroup?: string): Resum
   };
 }
 
-function readFullLocalMaterialText(relPath: string): string {
+const LOCAL_TEXT_CACHE = new Map<string, { mtimeMs: number; text: string }>();
+const MAX_LOCAL_TEXT_CACHE = 300;
+
+export function getCachedLocalMaterialText(relPath: string): string {
   const trimmed = relPath.trim();
   if (!trimmed) return '';
   const ext = extname(trimmed).toLowerCase();
   if (ext !== '.md' && ext !== '.markdown' && ext !== '.txt') return '';
   try {
     const abs = resolveMaterialLocalPath(trimmed);
-    if (abs && existsSync(abs)) {
-      return readFileSync(abs, 'utf-8').slice(0, 60000);
+    if (!abs || !existsSync(abs)) return '';
+    let mtimeMs = 0;
+    try {
+      mtimeMs = statSync(abs).mtimeMs;
+    } catch {
+      mtimeMs = 0;
     }
+    const cached = LOCAL_TEXT_CACHE.get(abs);
+    if (cached && cached.mtimeMs === mtimeMs && mtimeMs > 0) {
+      return cached.text;
+    }
+    const text = readFileSync(abs, 'utf-8').slice(0, 60000);
+    if (LOCAL_TEXT_CACHE.size >= MAX_LOCAL_TEXT_CACHE) {
+      const oldestKey = LOCAL_TEXT_CACHE.keys().next().value;
+      if (oldestKey) LOCAL_TEXT_CACHE.delete(oldestKey);
+    }
+    LOCAL_TEXT_CACHE.set(abs, { mtimeMs, text });
+    return text;
   } catch {
     // ignore unreachable local files
   }
   return '';
+}
+
+function readFullLocalMaterialText(relPath: string): string {
+  return getCachedLocalMaterialText(relPath);
 }
 
 function splitMarkdownParagraphs(raw: string): string[] {
@@ -129,7 +157,7 @@ export function extractRelevantMaterialSnippet(input: {
   queryText?: string;
   maxChars?: number;
 }): string {
-  const maxChars = Math.max(200, Math.min(2400, input.maxChars ?? 1400));
+  const maxChars = Math.max(200, Math.min(4000, input.maxChars ?? 1600));
   const localFull = input.relPath ? readFullLocalMaterialText(input.relPath) : '';
   const fallbackPool = [input.currentSnippet?.trim(), input.summary?.trim(), input.learningNotes?.trim()]
     .filter(Boolean)
@@ -172,10 +200,11 @@ export function extractRelevantMaterialSnippet(input: {
     return { idx, p, score };
   });
 
+  const maxParagraphs = maxChars >= 2400 ? 7 : 4;
   const hasMatches = scored.some((s) => s.score > 3);
   const ranked = (
     hasMatches ? scored.filter((s) => s.score > 3).sort((a, b) => b.score - a.score) : scored
-  ).slice(0, 4);
+  ).slice(0, maxParagraphs);
 
   const chosen: typeof ranked = [];
   let total = 0;
@@ -192,6 +221,181 @@ export function extractRelevantMaterialSnippet(input: {
     .slice(0, maxChars);
 }
 
+function tokenizeSearchQuery(query: string): string[] {
+  const clean = query.trim();
+  if (!clean) return [];
+  const tokens = new Set<string>();
+  for (const c of conceptsOf(clean)) {
+    const nc = normalize(c);
+    if (nc.length >= 2) tokens.add(nc);
+  }
+  for (const tok of clean.match(/[A-Za-z][A-Za-z0-9._-]{1,24}/g) ?? []) {
+    tokens.add(tok.toLowerCase());
+  }
+  for (const seg of clean.split(/[\s、，,。；;：:（）()【】「」|/+\n]+/)) {
+    const s = seg.trim();
+    if (/^[\u4e00-\u9fff]{2,12}$/.test(s) && !TERM_STOPWORDS.has(s)) {
+      const ns = normalize(s);
+      if (ns.length >= 2) tokens.add(ns);
+      // Extract 2-3 char bigrams/phrases inside long Chinese clauses
+      if (s.length >= 4 && s.length <= 12) {
+        for (let i = 0; i <= s.length - 2; i += 1) {
+          const sub = s.slice(i, i + 2);
+          if (!TERM_STOPWORDS.has(sub)) tokens.add(normalize(sub));
+        }
+      }
+    }
+  }
+  return Array.from(tokens).slice(0, 60);
+}
+
+export interface MaterialPoolSearchHit {
+  material: ReferenceMaterialView;
+  score: number;
+  matchedTerms: string[];
+  previewExcerpt: string;
+}
+
+/**
+ * Full-pool relevance search across SQLite metadata AND cached disk `.md/.txt` slice text.
+ * Treats `verified_work`, `unassigned`, `portfolio_case`, and `domain_study` fairly with only
+ * a modest +8 tie-breaker for `verified_work`, so high-relevance industry/project slices are never starved.
+ */
+export async function searchMaterialsInPool(input: {
+  userId: string;
+  query: string;
+  positioning?: string;
+  excludeIds?: string[];
+  topK?: number;
+}): Promise<MaterialPoolSearchHit[]> {
+  await dbReady;
+  const poolRes = await listReferenceMaterials(input.userId, { limit: 400 });
+  const excludeSet = new Set((input.excludeIds ?? []).map((x) => x.trim()).filter(Boolean));
+  const targetPos = input.positioning?.trim();
+  const activePool = poolRes.items.filter(
+    (m) => m.status !== 'archived' && !excludeSet.has(m.id) && (!targetPos || m.positioning === targetPos),
+  );
+  if (activePool.length === 0) return [];
+
+  const queryText = input.query.trim();
+  const queryNorm = normalize(queryText);
+  const queryConcepts = new Set(conceptsOf(queryText));
+  const querySkills = new Set(extractNamedSkills(queryText).map((s) => normalize(s)));
+  const queryTokens = tokenizeSearchQuery(queryText);
+  const topK = Math.max(1, Math.min(30, input.topK ?? 12));
+
+  const scored: MaterialPoolSearchHit[] = activePool.map((m) => {
+    const diskText = m.relPath ? getCachedLocalMaterialText(m.relPath).slice(0, 12000) : '';
+    const metaHay = `${m.title} ${m.summary} ${m.category} ${m.sourceGroup} ${m.pmTracks.join(' ')} ${m.domains.join(' ')} ${m.learningNotes}`;
+    const fullHay = `${metaHay}\n${m.contentSnippet.slice(0, 1600)}\n${diskText}`;
+    const metaNorm = normalize(metaHay);
+    const fullNorm = normalize(fullHay);
+
+    let score = Math.round(m.valueScore * 0.2);
+    // Gentle tie-breaker for verified_work without starving unassigned/domain_study slices
+    if (m.positioning === 'verified_work') score += 8;
+    else if (m.positioning === 'portfolio_case') score += 4;
+    if (m.status === 'shortlisted' || m.status === 'learning') score += 3;
+
+    const matchedTerms = new Set<string>();
+
+    const matConcepts = new Set(conceptsOf(fullHay));
+    let conceptHits = 0;
+    for (const c of queryConcepts) {
+      if (matConcepts.has(c)) {
+        conceptHits += 1;
+        matchedTerms.add(c);
+      }
+    }
+    score += Math.min(36, conceptHits * 8);
+
+    let skillHits = 0;
+    for (const sk of querySkills) {
+      if (sk.length >= 2 && fullNorm.includes(sk)) {
+        skillHits += 1;
+        matchedTerms.add(sk);
+      }
+    }
+    score += Math.min(24, skillHits * 6);
+
+    let tokenHits = 0;
+    for (const tok of queryTokens) {
+      if (tok && fullNorm.includes(tok)) {
+        tokenHits += metaNorm.includes(tok) ? 1.5 : 1;
+        if (matchedTerms.size < 8) matchedTerms.add(tok);
+      }
+    }
+    score += Math.min(28, Math.round(tokenHits * 3.5));
+
+    const titleNorm = normalize(m.title);
+    if (titleNorm && queryNorm.includes(titleNorm)) {
+      score += 14;
+      matchedTerms.add(m.title);
+    }
+
+    const previewExcerpt = extractRelevantMaterialSnippet({
+      relPath: m.relPath,
+      currentSnippet: m.contentSnippet,
+      summary: m.summary,
+      learningNotes: m.learningNotes,
+      queryText,
+      maxChars: 420,
+    });
+
+    return {
+      material: m,
+      score: Math.min(120, score),
+      matchedTerms: Array.from(matchedTerms).slice(0, 6),
+      previewExcerpt,
+    };
+  });
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.material.valueScore - a.material.valueScore ||
+      a.material.title.localeCompare(b.material.title, 'zh-CN'),
+  );
+  return scored.slice(0, topK);
+}
+
+export interface DeepMaterialDetail {
+  id: string;
+  title: string;
+  positioning: MaterialPositioning;
+  category: string;
+  sourceGroup: string;
+  domains: string[];
+  summary: string;
+  fullExcerpt: string;
+}
+
+/** Reads deep query-focused excerpts (default 3200 chars) from up to 5 specified materials. */
+export async function readMaterialsDeepDetail(input: {
+  userId: string;
+  materialIds: string[];
+  queryText?: string;
+  maxCharsPerItem?: number;
+}): Promise<DeepMaterialDetail[]> {
+  const maxChars = Math.max(400, Math.min(4000, input.maxCharsPerItem ?? 3200));
+  const cleanIds = Array.from(new Set(input.materialIds.map((x) => x.trim()).filter(Boolean))).slice(0, 5);
+  if (cleanIds.length === 0) return [];
+  const loaded = await loadSelectedMaterials(input.userId, cleanIds, cleanIds.length, {
+    queryText: input.queryText,
+    maxCharsPerItem: maxChars,
+  });
+  return loaded.map((item) => ({
+    id: item.id,
+    title: item.title,
+    positioning: item.positioning,
+    category: item.category,
+    sourceGroup: item.sourceGroup,
+    domains: item.domains,
+    summary: item.summary,
+    fullExcerpt: item.contentSnippet,
+  }));
+}
+
 export async function loadSelectedMaterials(
   userId: string,
   materialIds: string[] = [],
@@ -200,6 +404,7 @@ export async function loadSelectedMaterials(
     queryText?: string;
     autoLinkGroup?: string;
     autoLinkFactId?: string;
+    maxCharsPerItem?: number;
   } = {},
 ): Promise<ContextMaterialItem[]> {
   await dbReady;
@@ -260,7 +465,7 @@ export async function loadSelectedMaterials(
         summary,
         learningNotes,
         queryText: options.queryText,
-        maxChars: 1400,
+        maxChars: options.maxCharsPerItem ?? 2400,
       }),
       domains: Array.isArray(row.domains) ? row.domains.map(String) : [],
       linkedGroups: Array.isArray(row.linkedGroups) ? row.linkedGroups.map(String) : [],

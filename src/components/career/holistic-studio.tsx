@@ -3,7 +3,6 @@
 import type { DraftPageProps } from './draft-page';
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   Archive,
   BookmarkCheck,
   Check,
@@ -17,7 +16,6 @@ import {
   Lock,
   Pencil,
   Plus,
-  RefreshCw,
   Send,
   Sparkles,
   Trash2,
@@ -29,6 +27,7 @@ import { ResumePreview } from '@/components/preview/resume-preview';
 import { InterviewStarter } from './draft-editor';
 import { Notice } from './notice';
 import { QuickApplyModal } from './quick-apply-modal';
+import { ResumeAgentPanel } from './resume-agent-panel';
 import { emitSummaryRefresh } from './use-dirty-guard';
 import {
   downloadDraftResume,
@@ -41,12 +40,12 @@ import {
   request,
 } from '@/lib/career/client';
 import { ALL_TEMPLATES, TEMPLATE_GROUPS } from '@/lib/career/templates';
-import {
-  MATERIAL_ROLE_BADGE,
-  type MaterialsListResponse,
-  type ReferenceMaterialView,
+import type {
+  MaterialsListResponse,
+  ReferenceMaterialView,
 } from '@/lib/career/materials-types';
-import { HolisticTelemetryPanel, type HolisticStreamStage } from './holistic-telemetry-panel';
+import { type HolisticStreamStage } from './holistic-telemetry-panel';
+import { resolveSynthesisStrategy } from '@/lib/career/optimizer/synthesis-presets';
 import {
   loadCustomModelPricing,
   normalizePricingKey,
@@ -54,6 +53,7 @@ import {
   type CustomModelPricingOverride,
   type HolisticTelemetrySnapshot,
 } from '@/lib/career/optimizer/telemetry';
+import { useSettingsStore } from '@/stores/settings-store';
 import type {
   Draft,
   FinalRecord,
@@ -61,6 +61,11 @@ import type {
   HolisticPlanSnapshot,
   HolisticSelectedMaterialItem,
   Job,
+  ResumeAgentChatMode,
+  ResumeAgentMessage,
+  ResumeAgentStreamEvent,
+  ResumeAgentToolTrace,
+  SynthesisScaleId,
 } from '@/lib/career/types';
 import type {
   ProjectsContent,
@@ -346,10 +351,16 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Left strategy & material control
-  const [selectedMatIds, setSelectedMatIds] = useState<string[]>([]);
-  const [showMatPicker, setShowMatPicker] = useState(false);
-  const [customInstruction, setCustomInstruction] = useState('');
+  // Left interactive Agent & strategy control
+  const defaultSynthesisScaleId = useSettingsStore((s) => s.defaultSynthesisScaleId);
+  const customSynthesisStrategies = useSettingsStore((s) => s.customSynthesisStrategies);
+  const [pinnedMaterialIds, setPinnedMaterialIds] = useState<string[]>([]);
+  const [synthesisScaleId, setSynthesisScaleId] = useState<SynthesisScaleId>(
+    defaultSynthesisScaleId || 'graft',
+  );
+  const [agentRunning, setAgentRunning] = useState(false);
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  const [liveToolTraces, setLiveToolTraces] = useState<ResumeAgentToolTrace[]>([]);
 
   // Right editor / preview control
   const [rightView, setRightView] = useState<'edit' | 'preview'>('edit');
@@ -358,14 +369,15 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [promotedKeys, setPromotedKeys] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    // A successful composition is persisted. Keep a background error until its owner sees it.
-    if (composing || active || !error) onRetain(draftId, composing);
-  }, [active, composing, draftId, error, onRetain]);
+    // A successful composition or agent turn is persisted. Keep a background error until its owner sees it.
+    if (composing || agentRunning || active || !error) {
+      onRetain(draftId, composing || agentRunning);
+    }
+  }, [active, agentRunning, composing, draftId, error, onRetain]);
 
   const autoComposeTriggeredRef = useRef(false);
   const latestRevisionRef = useRef<number>(0);
   const composeAbortRef = useRef<AbortController | null>(null);
-  const userToggledExpandRef = useRef(false);
 
   // Streaming progress & 5-metric telemetry state
   const [streamStage, setStreamStage] = useState<HolisticStreamStage>('idle');
@@ -376,7 +388,6 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [outputStream, setOutputStream] = useState('');
   const [streamMaterials, setStreamMaterials] = useState<HolisticSelectedMaterialItem[]>([]);
   const [liveTelemetry, setLiveTelemetry] = useState<HolisticTelemetrySnapshot | null>(null);
-  const [progressExpanded, setProgressExpanded] = useState(false);
   const [customRate, setCustomRate] = useState<CustomModelPricingOverride | null>(null);
 
   const [aiModelMeta, setAiModelMeta] = useState<{ modelId: string; baseURL: string }>({
@@ -389,7 +400,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       modelId: hdrs['x-model'] ?? '',
       baseURL: hdrs['x-base-url'] ?? '',
     });
-  }, [composing, draft?.id]);
+  }, [composing, agentRunning, draft?.id]);
 
   const activeModelId =
     liveTelemetry?.modelId || draft?.overrides?.holisticPlan?.telemetry?.modelId || aiModelMeta.modelId;
@@ -417,16 +428,16 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   );
 
   useEffect(() => {
-    if (!composing) return;
+    if (!composing && !agentRunning) return;
     const start = Date.now();
     setElapsedMs(0);
     const timer = window.setInterval(() => {
       setElapsedMs(Date.now() - start);
     }, 250);
     return () => window.clearInterval(timer);
-  }, [composing]);
+  }, [composing, agentRunning]);
 
-  const stopCompose = useCallback(() => {
+  const stopActiveRun = useCallback(() => {
     composeAbortRef.current?.abort();
   }, []);
 
@@ -440,7 +451,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         request<Job>(`/api/career/jobs/${loadedDraft.jobId}`).catch(() => null),
         request<Resume>(`/api/resume/${loadedDraft.resumeId}`).catch(() => null),
         request<FinalRecord[]>('/api/career/finals').catch(() => []),
-        request<MaterialsListResponse>('/api/career/materials?limit=100').catch(() => null),
+        request<MaterialsListResponse>('/api/career/materials?limit=200').catch(() => null),
       ]);
 
       setJob(loadedJob);
@@ -454,11 +465,18 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         setAllMaterials(matRes.items);
       }
 
-      const plan = loadedDraft.overrides?.holisticPlan;
-      if (plan?.selectedMaterials?.length) {
-        setSelectedMatIds(plan.selectedMaterials.map((m) => m.id));
-      } else if (matRes?.items?.length) {
-        setSelectedMatIds(matRes.items.slice(0, 6).map((m) => m.id));
+      // Never pre-fill static pool items: empty pinnedMaterialIds enables full-pool JD recall!
+      const savedSession = loadedDraft.overrides?.agentSession;
+      if (savedSession?.pinnedMaterialIds) {
+        setPinnedMaterialIds(savedSession.pinnedMaterialIds);
+      } else {
+        setPinnedMaterialIds([]);
+      }
+      const savedScale =
+        savedSession?.synthesisScaleId ??
+        loadedDraft.overrides?.holisticPlan?.synthesisScaleId;
+      if (savedScale) {
+        setSynthesisScaleId(savedScale);
       }
       setError(null);
       return loadedDraft;
@@ -472,7 +490,6 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
   const runCompose = useCallback(
     async (opts?: {
-      materialIds?: string[];
       instruction?: string;
       allowLocalFallback?: boolean;
       silentAuto?: boolean;
@@ -480,17 +497,16 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       composeAbortRef.current?.abort();
       const controller = new AbortController();
       composeAbortRef.current = controller;
-      userToggledExpandRef.current = false;
 
       setComposing(true);
       setStreamStage('selecting');
-      setStageMessage('正在连接 AI 并扫描 A 库素材…');
+      setStageMessage('正在连接 AI 并扫描全库底稿与项目/行业素材…');
       setLiveSectionHint('');
       setReasoningStream('');
       setOutputStream('');
       setStreamMaterials([]);
+      setLiveToolTraces([]);
       setLiveTelemetry(null);
-      setProgressExpanded(true);
       if (!opts?.silentAuto) setError(null);
 
       try {
@@ -499,6 +515,9 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         const pricingMap = loadCustomModelPricing();
         const activePricing =
           pricingMap[normalizePricingKey(aiHdrs['x-model'])] ?? pricingMap['*'] ?? undefined;
+        const customStrategyObj = useSettingsStore
+          .getState()
+          .customSynthesisStrategies.find((s) => s.id === synthesisScaleId);
 
         const res = await fetch(`/api/career/drafts/${draftId}/compose`, {
           method: 'POST',
@@ -509,9 +528,9 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             ...aiHdrs,
           },
           body: JSON.stringify({
-            ...(opts?.materialIds && opts.materialIds.length > 0
-              ? { materialIds: opts.materialIds }
-              : {}),
+            pinnedMaterialIds,
+            synthesisScaleId,
+            ...(customStrategyObj ? { customSynthesisStrategy: customStrategyObj } : {}),
             ...(opts?.instruction?.trim()
               ? { customInstruction: opts.instruction.trim() }
               : {}),
@@ -549,9 +568,6 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             } else if (evt.type === 'materials') {
               setStreamMaterials(evt.selectedMaterials);
               setLiveTelemetry(evt.telemetry);
-              if (evt.selectedMaterials.length > 0) {
-                setSelectedMatIds(evt.selectedMaterials.map((m) => m.id));
-              }
             } else if (evt.type === 'delta') {
               setStreamStage(evt.phase);
               if (evt.reasoningDelta) {
@@ -602,9 +618,6 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         const completed = finalResult as { draft: DraftDetail; holisticPlan: HolisticPlanSnapshot };
         setDraft(completed.draft);
         latestRevisionRef.current = completed.draft.revision;
-        if (completed.holisticPlan?.selectedMaterials?.length) {
-          setSelectedMatIds(completed.holisticPlan.selectedMaterials.map((m) => m.id));
-        }
         const refreshedResume = await request<Resume>(
           `/api/resume/${completed.draft.resumeId}`,
         ).catch(() => null);
@@ -620,12 +633,6 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         setNotice(msg);
         if (!opts?.silentAuto) toast.success(msg);
         emitSummaryRefresh();
-
-        window.setTimeout(() => {
-          if (!userToggledExpandRef.current) {
-            setProgressExpanded(false);
-          }
-        }, 1200);
       } catch (err) {
         const isAbort =
           controller.signal.aborted ||
@@ -647,6 +654,224 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           composeAbortRef.current = null;
         }
         setComposing(false);
+      }
+    },
+    [draftId, pinnedMaterialIds, synthesisScaleId],
+  );
+
+  const runAgentChat = useCallback(
+    async (userMessage: string, chatMode: ResumeAgentChatMode) => {
+      const cleanMsg = userMessage.trim();
+      if (!cleanMsg) return;
+      composeAbortRef.current?.abort();
+      const controller = new AbortController();
+      composeAbortRef.current = controller;
+
+      setAgentRunning(true);
+      setStreamStage('selecting');
+      setStageMessage('Agent 正在读取当前简历、用料配方并检索匹配素材…');
+      setLiveSectionHint('');
+      setReasoningStream('');
+      setOutputStream('');
+      setLiveToolTraces([]);
+      setLiveTelemetry(null);
+      setError(null);
+
+      try {
+        const aiHdrs = modelHeaders();
+        const fp = typeof window !== 'undefined' ? window.localStorage.getItem('jade_fingerprint') : null;
+        const pricingMap = loadCustomModelPricing();
+        const activePricing =
+          pricingMap[normalizePricingKey(aiHdrs['x-model'])] ?? pricingMap['*'] ?? undefined;
+        const customStrategyObj = useSettingsStore
+          .getState()
+          .customSynthesisStrategies.find((s) => s.id === synthesisScaleId);
+
+        const res = await fetch(`/api/career/drafts/${draftId}/agent-chat`, {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(fp ? { 'x-fingerprint': fp } : {}),
+            ...aiHdrs,
+          },
+          body: JSON.stringify({
+            message: cleanMsg,
+            chatMode,
+            pinnedMaterialIds,
+            synthesisScaleId,
+            ...(customStrategyObj ? { customSynthesisStrategy: customStrategyObj } : {}),
+            expectedRevision: latestRevisionRef.current || undefined,
+            allowLocalFallback: !hasModel(),
+            stream: true,
+            ...(activePricing ? { customPricing: activePricing } : {}),
+          }),
+        });
+
+        if (!res.ok) {
+          const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errPayload.error || `Agent 请求失败（${res.status}）`);
+        }
+
+        let donePayload: {
+          draft: DraftDetail;
+          resume?: Resume;
+          message: ResumeAgentMessage;
+          mutatedResume: boolean;
+        } | null = null;
+        const contentType = res.headers.get('content-type') || '';
+
+        if (contentType.includes('application/x-ndjson') && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+
+          const handleLine = (rawLine: string) => {
+            const line = rawLine.trim();
+            if (!line) return;
+            const evt = JSON.parse(line) as
+              | ResumeAgentStreamEvent
+              | {
+                  type: 'done';
+                  draft: DraftDetail;
+                  resume?: Resume;
+                  message: ResumeAgentMessage;
+                  mutatedResume: boolean;
+                }
+              | { type: 'error'; error: string };
+
+            if (evt.type === 'stage') {
+              setStreamStage(evt.stage);
+              setStageMessage(evt.message);
+            } else if (evt.type === 'tool') {
+              setLiveToolTraces((prev) => [...prev, evt.trace]);
+            } else if (evt.type === 'delta') {
+              setStreamStage(evt.phase);
+              if (evt.reasoningDelta) {
+                setReasoningStream((prev) => prev + evt.reasoningDelta);
+              }
+              if (evt.textDelta) {
+                setOutputStream((prev) => prev + evt.textDelta);
+              }
+              if (evt.liveSectionHint) {
+                setLiveSectionHint(evt.liveSectionHint);
+              }
+              setLiveTelemetry(evt.telemetry);
+            } else if (evt.type === 'done') {
+              donePayload = {
+                draft: evt.draft,
+                resume: evt.resume,
+                message: evt.message,
+                mutatedResume: evt.mutatedResume,
+              };
+            } else if (evt.type === 'error') {
+              throw new Error(evt.error || 'Agent 响应失败');
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              handleLine(line);
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) handleLine(buffer);
+        } else {
+          donePayload = (await res.json()) as {
+            draft: DraftDetail;
+            resume?: Resume;
+            message: ResumeAgentMessage;
+            mutatedResume: boolean;
+          };
+        }
+
+        if (!donePayload) {
+          throw new Error('未收到完整的 Agent 回复');
+        }
+
+        const completed = donePayload;
+        setDraft(completed.draft);
+        latestRevisionRef.current = completed.draft.revision;
+        if (completed.mutatedResume) {
+          if (completed.resume) {
+            setResume(completed.resume);
+          } else {
+            const refreshedResume = await request<Resume>(
+              `/api/resume/${completed.draft.resumeId}`,
+            ).catch(() => null);
+            if (refreshedResume) setResume(refreshedResume);
+          }
+          toast.success(
+            `✍️ 已按指令更新：${(completed.message.changedScopes ?? ['简历内容']).join('、')}`,
+          );
+          emitSummaryRefresh();
+        }
+        setStreamStage('done');
+        setStageMessage('Agent 回复完成');
+        setLiveSectionHint('');
+      } catch (err) {
+        const isAbort =
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError');
+        if (isAbort) {
+          setStreamStage('error');
+          setStageMessage('已手动停止 Agent 响应');
+          toast.info('已停止本轮对话响应');
+        } else {
+          const msg = err instanceof Error ? err.message : 'Agent 对话失败';
+          setStreamStage('error');
+          setStageMessage(msg);
+          setError(msg);
+          toast.error(msg);
+        }
+      } finally {
+        if (composeAbortRef.current === controller) {
+          composeAbortRef.current = null;
+        }
+        setAgentRunning(false);
+      }
+    },
+    [draftId, pinnedMaterialIds, synthesisScaleId],
+  );
+
+  const runRollbackSnapshot = useCallback(
+    async (snapshotId: string) => {
+      if (!snapshotId) return;
+      setRollingBackId(snapshotId);
+      setError(null);
+      try {
+        const res = await post<{
+          draft: DraftDetail;
+          resume?: Resume;
+          restoredSnapshot: { id: string; label: string };
+        }>(`/api/career/drafts/${draftId}/agent-rollback`, {
+          snapshotId,
+          expectedRevision: latestRevisionRef.current || undefined,
+        });
+        setDraft(res.draft);
+        latestRevisionRef.current = res.draft.revision;
+        if (res.resume) {
+          setResume(res.resume);
+        } else {
+          const refreshedResume = await request<Resume>(
+            `/api/resume/${res.draft.resumeId}`,
+          ).catch(() => null);
+          if (refreshedResume) setResume(refreshedResume);
+        }
+        toast.success(`已回退到版本「${res.restoredSnapshot.label}」`);
+        emitSummaryRefresh();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '回退版本失败';
+        setError(msg);
+        toast.error(msg);
+      } finally {
+        setRollingBackId(null);
       }
     },
     [draftId],
@@ -813,20 +1038,26 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                   {plan.usedModel ? '✨ AI 整份定制完成' : '本地初排'}
                 </span>
               )}
+              <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
+                {resolveSynthesisStrategy(synthesisScaleId, customSynthesisStrategies).name}
+              </span>
+              {latestFinal && (
+                <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-900 dark:bg-emerald-950/70 dark:text-emerald-200">
+                  已定版 v{latestFinal.version}
+                </span>
+              )}
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              当前稿件与 A 库底稿隔离修改；满意后可直接导出 PDF/Word，或单独把新合成的项目收入 A 库。
+              当前稿件与 A 库底稿隔离修改；可在左侧与 Agent 多轮追问溯源或精准微调，满意后点击确认生成最终方案。
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
-              disabled={composing}
+              disabled={composing || agentRunning}
               onClick={() =>
                 void runCompose({
-                  materialIds: selectedMatIds,
-                  instruction: customInstruction,
                   allowLocalFallback: !hasModel(),
                 })
               }
@@ -851,7 +1082,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3.5 py-2.5 text-xs text-sky-950 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200">
             <span>
               {hasModel()
-                ? '尚未运行整份定制重构，点击「立即让 AI 通盘定制」让模型读取您的 A 库与全部项目素材重写本份简历。'
+                ? '尚未运行整份定制重构，点击「立即让 AI 通盘定制」让 Agent 读取你的 A 库与全部项目/行业素材生成初稿。'
                 : '尚未配置 AI 模型密钥。点击右上角「设置」配好 API 后即可一键定制，或点击右侧先生成本地规则初排版。'}
             </span>
             {!hasModel() && (
@@ -867,256 +1098,43 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         )}
       </section>
 
-      {(composing ||
-        liveTelemetry ||
-        plan?.telemetry ||
-        reasoningStream ||
-        plan?.thinkingSummary ||
-        streamStage === 'error') && (
-        <HolisticTelemetryPanel
-          composing={composing}
-          streamStage={composing ? streamStage : streamStage === 'idle' ? 'done' : streamStage}
-          stageMessage={stageMessage}
-          liveSectionHint={liveSectionHint}
-          elapsedMs={elapsedMs}
-          reasoningText={reasoningStream || plan?.thinkingSummary || ''}
-          outputText={outputStream}
-          selectedMaterials={
-            streamMaterials.length > 0 ? streamMaterials : plan?.selectedMaterials ?? []
-          }
-          telemetry={liveTelemetry ?? plan?.telemetry ?? null}
-          expanded={progressExpanded}
-          onToggleExpanded={() => {
-            userToggledExpandRef.current = true;
-            setProgressExpanded((v) => !v);
-          }}
-          onStop={stopCompose}
-          activeModelId={activeModelId}
-          activeBaseURL={activeBaseURL}
-          customRate={customRate}
-          onSaveCustomRate={handleSaveCustomRate}
-        />
-      )}
-
       {error && <Notice tone="error">{error}</Notice>}
       {notice && <Notice tone="ok">{notice}</Notice>}
 
       {/* Two-Column Workbench */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Left Column: AI Strategy, Metrics To Verify, Material Picker, One-sentence Rework, JD */}
-        <aside className="space-y-4 lg:col-span-5">
-          {/* Strategy Diagnosis Card */}
-          <div className="rounded-xl border border-border bg-card p-4 text-card-foreground shadow-xs">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-foreground">AI 写作思路与取舍建议</h2>
-              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
-                <Lock className="h-3 w-3" />
-                硬锚点 100% 锁死
-              </span>
-            </div>
-            <div className="mt-2 space-y-1.5 text-xs leading-6 text-foreground/90">
-              {composing ? (
-                <p>正在扫描您的 A 库结构化履历与全部亲历/行业参考素材，筛选核心论据并重构整份简历…</p>
-              ) : plan && plan.strategySummary.length > 0 ? (
-                plan.strategySummary.map((line, i) => (
-                  <p key={i} className="flex items-start gap-1.5">
-                    <span className="mt-1 text-muted-foreground">•</span>
-                    <span>{line}</span>
-                  </p>
-                ))
-              ) : (
-                <p>点击右上角「立即让 AI 通盘定制」，此处将生成针对该岗位的重点取舍诊断。</p>
-              )}
-            </div>
-          </div>
-
-          {/* Metrics To Verify */}
-          {plan && plan.metricsToVerify.length > 0 && (
-            <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-4 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/35 dark:text-amber-100">
-              <div className="flex items-center gap-1.5 font-semibold">
-                <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                建议在右侧核对的量化数值（{plan.metricsToVerify.length} 处）
-              </div>
-              <p className="mt-1 text-[11px] opacity-85">
-                为保持导出简历干净可读，AI 已填入参考估值，请结合实际情况在右侧直接微调：
-              </p>
-              <div className="mt-2.5 space-y-2">
-                {plan.metricsToVerify.map((m) => (
-                  <div
-                    key={m.id}
-                    className="rounded-lg border border-amber-200/80 bg-white/80 p-2.5 dark:border-amber-800/70 dark:bg-zinc-900/60"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-1 font-medium text-foreground">
-                      <span>
-                        {m.section} · {m.label}
-                      </span>
-                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800 dark:bg-amber-900/60 dark:text-amber-200">
-                        {m.sourceType === 'from_material' ? '来自素材' : '参考估值'}
-                      </span>
-                    </div>
-                    <div className="mt-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                      数值：{m.metricText}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground">{m.context}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Selected Core Materials & Override Picker */}
-          <div className="rounded-xl border border-border bg-card p-4 text-xs text-card-foreground shadow-xs">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-foreground">
-                本次挑中的核心素材（{plan?.selectedMaterials.length ?? selectedMatIds.length} 份）
-              </h2>
-              <button
-                type="button"
-                onClick={() => setShowMatPicker((v) => !v)}
-                className="inline-flex items-center gap-1 font-medium text-sky-700 hover:underline dark:text-sky-300"
-              >
-                {showMatPicker ? (
-                  <>
-                    收起全库勾选 <ChevronUp className="h-3.5 w-3.5" />
-                  </>
-                ) : (
-                  <>
-                    自选调整素材 ({allMaterials.length}) <ChevronDown className="h-3.5 w-3.5" />
-                  </>
-                )}
-              </button>
-            </div>
-
-            {plan && plan.selectedMaterials.length > 0 && !showMatPicker && (
-              <div className="mt-2.5 space-y-1.5">
-                {plan.selectedMaterials.map((m) => {
-                  const posKey =
-                    m.positioning === 'domain_study' ? 'domain_study' : 'verified_work';
-                  const badge = MATERIAL_ROLE_BADGE[posKey];
-                  return (
-                    <div
-                      key={m.id}
-                      className="rounded-lg border border-border/70 bg-background px-3 py-2"
-                    >
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${badge.badgeClass}`}
-                        >
-                          {badge.icon} {badge.shortLabel}
-                        </span>
-                        <span className="truncate font-medium text-foreground">{m.title}</span>
-                      </div>
-                      <p className="mt-1 text-[11px] text-muted-foreground">{m.usageNote}</p>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {showMatPicker && (
-              <div className="mt-3 space-y-2">
-                <div className="max-h-56 space-y-1 overflow-y-auto rounded-md border border-border bg-background p-2">
-                  {allMaterials.length === 0 ? (
-                    <div className="py-4 text-center text-muted-foreground">
-                      A 库暂未导入参考素材，可在「A · 个人资料库」拖入项目复盘或行业资料。
-                    </div>
-                  ) : (
-                    allMaterials.map((m) => {
-                      const checked = selectedMatIds.includes(m.id);
-                      const badge =
-                        MATERIAL_ROLE_BADGE[m.positioning] ?? MATERIAL_ROLE_BADGE.verified_work;
-                      return (
-                        <label
-                          key={m.id}
-                          className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 hover:bg-muted/50"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={(e) => {
-                                setSelectedMatIds((prev) =>
-                                  e.target.checked
-                                    ? Array.from(new Set([...prev, m.id]))
-                                    : prev.filter((id) => id !== m.id),
-                                );
-                              }}
-                            />
-                            <span className="truncate text-foreground">{m.title}</span>
-                          </div>
-                          <span
-                            className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${badge.badgeClass}`}
-                          >
-                            {badge.icon}
-                          </span>
-                        </label>
-                      );
-                    })
-                  )}
-                </div>
-                <div className="flex justify-end">
-                  <Button
-                    size="xs"
-                    disabled={composing}
-                    onClick={() =>
-                      void runCompose({
-                        materialIds: selectedMatIds,
-                        instruction: customInstruction,
-                        allowLocalFallback: !hasModel(),
-                      })
-                    }
-                    className="bg-brand text-brand-foreground hover:bg-brand-hover"
-                  >
-                    按勾选题材重新定制
-                  </Button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* One-sentence AI Rework Instruction */}
-          <div className="rounded-xl border border-border bg-card p-4 text-xs text-card-foreground shadow-xs">
-            <h2 className="text-sm font-semibold text-foreground">一句话让 AI 调整这版简历</h2>
-            <p className="mt-1 text-[11px] text-muted-foreground">
-              无需逐条点改，直接告诉 AI 整体微调要求（硬锚点依然保持锁死）：
-            </p>
-            <textarea
-              rows={3}
-              value={customInstruction}
-              onChange={(e) => setCustomInstruction(e.target.value)}
-              placeholder="例如：重点突出第 1 个项目的调度算法协同，砍掉较弱的早期经历，尽量压到 1 页内"
-              className="mt-2 w-full rounded-md border border-border bg-background p-2.5 text-xs text-foreground"
-            />
-            <div className="mt-2 flex justify-end">
-              <Button
-                size="xs"
-                disabled={composing || !customInstruction.trim()}
-                onClick={() =>
-                  void runCompose({
-                    materialIds: selectedMatIds,
-                    instruction: customInstruction,
-                    allowLocalFallback: !hasModel(),
-                  })
-                }
-              >
-                <RefreshCw className="mr-1 h-3 w-3" />
-                按指令重新生成
-              </Button>
-            </div>
-          </div>
-
-          {/* Collapsible Original JD */}
-          {job && (
-            <details className="rounded-xl border border-border bg-card p-4 text-xs text-card-foreground shadow-xs">
-              <summary className="cursor-pointer font-semibold text-foreground">
-                查看目标岗位原 JD（{job.company} · {job.title}）
-              </summary>
-              <pre className="mt-3 max-h-72 overflow-y-auto whitespace-pre-wrap rounded-md bg-muted/40 p-3 font-sans text-xs leading-5 text-foreground/90">
-                {job.jd}
-              </pre>
-            </details>
-          )}
-        </aside>
+        {/* Left Column: Persistent Interactive Resume Agent Workbench */}
+        <ResumeAgentPanel
+          draft={draft}
+          job={job}
+          allMaterials={allMaterials}
+          pinnedMaterialIds={pinnedMaterialIds}
+          onChangePinnedMaterialIds={setPinnedMaterialIds}
+          synthesisScaleId={synthesisScaleId}
+          onChangeSynthesisScaleId={setSynthesisScaleId}
+          composing={composing}
+          agentRunning={agentRunning}
+          rollingBackId={rollingBackId}
+          finalizing={busyKey === 'finalize'}
+          streamStage={composing || agentRunning ? streamStage : streamStage === 'idle' ? 'done' : streamStage}
+          stageMessage={stageMessage}
+          liveSectionHint={liveSectionHint}
+          elapsedMs={elapsedMs}
+          reasoningStream={reasoningStream}
+          outputStream={outputStream}
+          streamMaterials={streamMaterials}
+          liveTelemetry={liveTelemetry}
+          liveToolTraces={liveToolTraces}
+          activeModelId={activeModelId}
+          activeBaseURL={activeBaseURL}
+          customRate={customRate}
+          onSaveCustomRate={handleSaveCustomRate}
+          onRunCompose={(opts) => void runCompose(opts)}
+          onSendAgentMessage={(msg, mode) => void runAgentChat(msg, mode)}
+          onStopActiveRun={stopActiveRun}
+          onRollbackSnapshot={(sid) => void runRollbackSnapshot(sid)}
+          onFinalize={() => void runFinalize()}
+        />
 
         {/* Right Column: Direct Inline Editor + Live ResumePreview + Export & Apply */}
         <section className="flex flex-col rounded-xl border border-border bg-card text-card-foreground shadow-xs lg:col-span-7">
@@ -1194,20 +1212,20 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
               </Button>
               <Button
                 size="xs"
-                variant="outline"
-                disabled={busyKey === 'finalize'}
+                disabled={busyKey === 'finalize' || composing || agentRunning}
                 onClick={() => void runFinalize()}
+                className="bg-emerald-600 text-white hover:bg-emerald-700"
               >
                 <FileCheck2 className="mr-1 h-3 w-3" />
-                {busyKey === 'finalize' ? '定稿中…' : '定稿存档'}
+                {busyKey === 'finalize' ? '生成中…' : '确认生成最终方案'}
               </Button>
               <Button
                 size="xs"
+                variant="outline"
                 onClick={() => {
                   setApplyFinalId(latestFinal?.id ?? null);
                   setApplyOpen(true);
                 }}
-                className="bg-emerald-600 text-white hover:bg-emerald-700"
               >
                 <Send className="mr-1 h-3 w-3" />
                 记录投递
