@@ -396,4 +396,79 @@ describe('v0.14.1 material-to-experience generation & selective batch proposals'
     expect(out.generated).toHaveLength(1);
     expect(out.generated[0].factId).toBe('fact-b2');
   });
+
+  it('5. 跨素材综合编排：4 份素材生成 3 条按闭环维度融合的要点，1 份素材也能生成 3 条骨架', async () => {
+    await importReferenceMaterials(TEST_USER_ID, {
+      items: [
+        {
+          id: 'mat-synth-3',
+          title: '客户现场调研纪要',
+          sourceGroup: '项目资料',
+          summary: '整理现场搬运节拍与安全护栏需求。',
+          positioning: 'verified_work',
+        },
+        {
+          id: 'mat-synth-4',
+          title: '上位机异常恢复流程',
+          sourceGroup: '项目资料',
+          summary: '梳理急停复位、任务续传与降级状态机。',
+          positioning: 'verified_work',
+        },
+      ],
+    });
+    const allPool = await listReferenceMaterials(TEST_USER_ID, { limit: 30 });
+    const synthIds = [
+      verifiedMatId,
+      blueprintMatId,
+      allPool.items.find((m) => m.externalId === 'mat-synth-3')!.id,
+      allPool.items.find((m) => m.externalId === 'mat-synth-4')!.id,
+    ];
+
+    const fallback4 = await generateExperienceFromMaterials({
+      userId: TEST_USER_ID,
+      materialIds: synthIds,
+      section: '项目经历',
+      bulletCount: 3,
+      allowLocalFallback: true,
+    });
+    expect(fallback4.usedModel).toBe(false);
+    expect(fallback4.bullets).toHaveLength(3);
+    expect(fallback4.bullets[0].text.startsWith('需求与场景定义：')).toBe(true);
+    expect(fallback4.bullets[1].text.startsWith('方案架构与规则边界：')).toBe(true);
+    expect(fallback4.bullets[2].text.startsWith('落地验证与验收复盘：')).toBe(true);
+    expect(fallback4.bullets[0].elaboratedPoints.length).toBeGreaterThanOrEqual(2);
+
+    const fallback1 = await generateExperienceFromMaterials({
+      userId: TEST_USER_ID,
+      materialIds: [verifiedMatId],
+      section: '项目经历',
+      bulletCount: 3,
+      allowLocalFallback: true,
+    });
+    expect(fallback1.bullets).toHaveLength(3);
+
+    mockGenerateText.mockResolvedValueOnce({
+      text: JSON.stringify({
+        header: '具身智能调度系统｜产品经理｜[建议核填时间: YYYY.MM–YYYY.MM]',
+        summary: '跨 4 份素材融合形成完整项目闭环',
+        bullets: [
+          {
+            text: '需求与场景定义：综合现场调研与审批路由需求，明确节拍与人工闸门边界。',
+            reason: '融合多份素材需求维度',
+            elaboratedPoints: ['综合引用《内部智能审批路由方案原档》《客户现场调研纪要》'],
+          },
+        ],
+      }),
+    });
+    await generateExperienceFromMaterials({
+      userId: TEST_USER_ID,
+      model: STUB_MODEL,
+      materialIds: synthIds,
+      section: '项目经历',
+      bulletCount: 3,
+    });
+    const lastPrompt = String(mockGenerateText.mock.calls.at(-1)?.[0]?.prompt ?? '');
+    expect(lastPrompt).toContain('跨素材综合融合成 1 段完整经历');
+    expect(lastPrompt).toContain('严禁“每份素材对应写 1 条要点”');
+  });
 });

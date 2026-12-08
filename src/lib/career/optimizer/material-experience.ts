@@ -71,22 +71,48 @@ function buildFallbackHeader(input: {
   return `${orgOrProj}｜${role}｜${period}`;
 }
 
+const SYNTHESIS_DIMENSIONS = [
+  { label: '需求与场景定义', focus: '梳理真实业务场景约束、核心痛点与产品边界' },
+  { label: '方案架构与规则边界', focus: '设计核心系统架构、状态机流转及人工复核兜底机制' },
+  { label: '落地验证与验收复盘', focus: '推进评测验证、跨团队联调交付及关键指标验收复盘' },
+  { label: '跨团队协同与SOP沉淀', focus: '拉通研发/测试/业务角色对齐口径，沉淀可复用标准文档' },
+  { label: '风险兜底与持续迭代', focus: '识别现场边界异常并建立降级策略与回归闭环' },
+] as const;
+
 function buildLocalFallbackBullets(
   materials: ContextMaterialItem[],
   bulletCount: number,
   rewriteDepth: RewriteDepth,
   jdText?: string,
 ): GeneratedMaterialExperienceBullet[] {
-  return materials.slice(0, bulletCount).map((m, idx) => {
-    const snippet = (m.contentSnippet || m.summary || m.learningNotes || m.title)
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 96);
-    const label = m.title.replace(/\.[^.]+$/, '').slice(0, 14) || `核心模块 ${idx + 1}`;
-    const placeholder = rewriteDepth === 'elevate' ? '，将核心处理效果提升至 [建议核填量级: XX%]' : '';
-    const text = `${label}：结合「${m.title}」沉淀落地业务流程与规则边界，推进${snippet || '需求拆解与异常兜底验收'}${placeholder}。`;
+  const matTitles = materials.map((m) => `《${m.title.replace(/\.[^.]+$/, '')}》`);
+  const allHighlights = materials
+    .map((m) =>
+      (m.contentSnippet || m.summary || m.learningNotes || m.title)
+        .replace(/[#|`>*\r\n]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 48),
+    )
+    .filter(Boolean);
+  const combinedSource = materials.map((m) => `${m.title} ${m.summary} ${m.contentSnippet}`).join('\n');
+
+  return SYNTHESIS_DIMENSIONS.slice(0, bulletCount).map((dim, idx) => {
+    const primaryMat = materials[idx % materials.length];
+    const secondaryMat = materials.length > 1 ? materials[(idx + 1) % materials.length] : null;
+    const refTitles = secondaryMat
+      ? `《${primaryMat.title.replace(/\.[^.]+$/, '')}》与《${secondaryMat.title.replace(/\.[^.]+$/, '')}》`
+      : `《${primaryMat.title.replace(/\.[^.]+$/, '')}》`;
+    const highlightA = allHighlights[idx % allHighlights.length] || primaryMat.title;
+    const highlightB =
+      allHighlights.length > 1 ? allHighlights[(idx + 1) % allHighlights.length] : '';
+    const detailText = highlightB && highlightB !== highlightA
+      ? `${highlightA}，并结合${highlightB}`
+      : highlightA;
+    const placeholder = rewriteDepth === 'elevate' ? '，核心指标达成 [建议核填量级: XX%]' : '';
+    const text = `${dim.label}：综合${refTitles}围绕${dim.focus}，推进${detailText}${placeholder}。`;
     const riskFlags = verifyProposalHonesty({
-      original: m.contentSnippet || m.summary || m.title,
+      original: combinedSource,
       suggested: text,
       jdText,
       personalFacts: [],
@@ -95,11 +121,11 @@ function buildLocalFallbackBullets(
     }).filter((f) => f.code !== 'topic_drift' && f.code !== 'scope_changed');
     return {
       text,
-      reason: `基于素材《${m.title}》提取关键任务骨架`,
-      elaboratedPoints: [`引用素材：《${m.title}》(${m.positioning})`],
+      reason: `跨素材综合（${dim.label}）：融合 ${matTitles.slice(0, 3).join('、')} 提炼`,
+      elaboratedPoints: materials.slice(0, 3).map((m) => `综合引用：《${m.title}》(${m.positioning})`),
       defenseTip:
         rewriteDepth === 'elevate'
-          ? `围绕《${m.title}》中的核心流程、规则边界与人工兜底机制展开说明实际参与范围。`
+          ? `围绕「${dim.label}」讲清跨 ${refTitles} 的统一业务主线、个人决策边界与人工兜底机制。`
           : undefined,
       riskFlags,
     };
@@ -188,7 +214,7 @@ export async function generateExperienceFromMaterials(
     depthPolicy,
     buildWritingGuardPrompt(pack.writingGuard, rewriteDepth),
     '生成规则（必须严格遵守）：',
-    `1. 严格基于下方 <linked_project_materials> 的真实项目/业务内容生成 1 个规范经历标题和 ${bulletCount} 条分工清晰、互不重复的简历要点（每条使用「小标题：正文」结构，80 字左右）。`,
+    `1. 跨素材综合融合成 1 段完整经历：把下方 <linked_project_materials> 中的全部所选素材视为同一段经历的不同侧面（场景需求、产品规划、系统/控制设计、评测验收、复盘等），提炼一条统一主线，综合编写出 1 个规范经历标题和 ${bulletCount} 条层层递进、分工清晰的简历要点（每条使用「小标题：正文」结构，80 字左右）。严禁“每份素材对应写 1 条要点”的机械罗列或逐篇摘要！请按产品闭环维度拆分要点（如：① 需求与场景定义 → ② 方案架构与规则边界 → ③ 落地验证、跨团队协同与验收复盘），单条要点应自然融合多份相关素材的真实细节，并在 elaboratedPoints 中标注综合引用的素材依据。`,
     `2. header 格式必须为「${
       section === '工作经历' ? '公司或业务线｜岗位｜YYYY.MM–YYYY.MM' : '项目名称｜担任角色｜YYYY.MM–YYYY.MM'
     }」。若用户未提供时间段且素材中无明确起止年月，必须输出 \`[建议核填时间: YYYY.MM–YYYY.MM]\`，严禁编造时间！`,

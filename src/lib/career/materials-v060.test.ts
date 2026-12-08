@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -33,6 +33,7 @@ import {
   listReferenceMaterials,
   listTargetDirections,
   recommendMaterialsForTarget,
+  resolveMaterialLocalPath,
   sendMaterialToGrowth,
   upsertTargetDirection,
 } from './materials';
@@ -344,5 +345,40 @@ describe('v0.6.0 target directions, reference materials & learning superposition
     const localImport = await importReferenceMaterials(TEST_USER_ID, { filePath: indexPath });
     expect(localImport.imported).toBe(1);
     expect(localImport.inferredBaseDir).toBe(rootDir);
+
+    // JSON index with positioning, status, and relative .md copies slices into portable career-materials
+    const portableDir = join(tempDir, 'portable-index');
+    const sliceDir = join(portableDir, 'slices');
+    mkdirSync(sliceDir, { recursive: true });
+    writeFileSync(join(sliceDir, 'project-spec.md'), '# 示例客户场景\n\n窄过道轮式双臂搬运规格说明与人工兜底机制。', 'utf8');
+    const richIndexPath = join(portableDir, 'sample_index.json');
+    writeFileSync(
+      richIndexPath,
+      JSON.stringify({
+        items: [
+          {
+            id: 'mat_rich_portable_1',
+            title: '窄过道搬运方案示例',
+            positioning: 'verified_work',
+            status: 'shortlisted',
+            rel_path: 'slices/project-spec.md',
+            pm_tracks: ['具身智能'],
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const richRes = await importReferenceMaterials(TEST_USER_ID, { filePath: richIndexPath });
+    expect(richRes.imported).toBe(1);
+    const refreshedPool = await listReferenceMaterials(TEST_USER_ID, { search: '窄过道搬运方案示例', limit: 10 });
+    const importedMat = refreshedPool.items.find((m) => m.externalId === 'mat_rich_portable_1')!;
+    expect(importedMat).toBeTruthy();
+    expect(importedMat.positioning).toBe('verified_work');
+    expect(importedMat.status).toBe('shortlisted');
+    expect(importedMat.relPath.startsWith('career-materials/')).toBe(true);
+    const resolvedLocal = resolveMaterialLocalPath(importedMat.relPath);
+    expect(resolvedLocal).toBeTruthy();
+    expect(existsSync(resolvedLocal!)).toBe(true);
+    expect(readFileSync(resolvedLocal!, 'utf8')).toContain('窄过道轮式双臂搬运规格说明');
   });
 });

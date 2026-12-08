@@ -1,4 +1,5 @@
 import { generateText, type LanguageModel } from 'ai';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { and, asc, desc, eq } from 'drizzle-orm';
@@ -545,6 +546,8 @@ export interface RawMaterialInput {
   rel_path?: string;
   relPath?: string;
   contentSnippet?: string;
+  positioning?: MaterialPositioning | string;
+  status?: MaterialStatus | string;
 }
 
 function normalizeRawMaterial(raw: RawMaterialInput) {
@@ -561,6 +564,10 @@ function normalizeRawMaterial(raw: RawMaterialInput) {
   const valueScore = Number.isFinite(valueRaw) ? Math.max(0, Math.min(100, Math.round(valueRaw))) : 60;
   const relPath = String(raw.relPath ?? raw.rel_path ?? '').trim();
   const contentSnippet = String(raw.contentSnippet ?? '').trim();
+  const posRaw = String(raw.positioning ?? '').trim() as MaterialPositioning;
+  const positioning: MaterialPositioning = VALID_POSITIONINGS.has(posRaw) ? posRaw : 'unassigned';
+  const statusRaw = String(raw.status ?? '').trim() as MaterialStatus;
+  const status: MaterialStatus = statusRaw === 'shortlisted' ? 'shortlisted' : 'pool';
   return {
     externalId,
     sourceGroup,
@@ -574,6 +581,8 @@ function normalizeRawMaterial(raw: RawMaterialInput) {
     valueScore,
     relPath,
     contentSnippet,
+    positioning,
+    status,
   };
 }
 
@@ -650,6 +659,39 @@ export async function importReferenceMaterials(
   const now = new Date();
   const seenBatch = new Set<string>();
 
+  // Pre-stage portable copies for relative .md/.txt files referenced in JSON index (outside SQLite sync transaction)
+  const portableRelMap = new Map<string, string>();
+  if (inferredBaseDir) {
+    const destDir = userMaterialsDir();
+    for (const raw of rawItems) {
+      const rawRel = String(raw.relPath ?? raw.rel_path ?? '').trim().replace(/^["']|["']$/g, '');
+      if (!rawRel || isAbsolute(rawRel) || rawRel.replace(/\\/g, '/').startsWith('career-materials/')) {
+        continue;
+      }
+      if (!/\.(md|markdown|txt)$/i.test(rawRel) || portableRelMap.has(rawRel)) {
+        continue;
+      }
+      const srcAbs = resolvePath(inferredBaseDir, rawRel);
+      if (!existsSync(srcAbs)) continue;
+      try {
+        const text = readFileSync(srcAbs, 'utf8');
+        if (!text.trim()) continue;
+        const rawTitle = String(raw.title ?? '').trim() || basename(rawRel, extname(rawRel));
+        const safeSlug =
+          rawTitle
+            .replace(/[^\u4e00-\u9fffA-Za-z0-9_-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 32) || 'material';
+        const hash8 = createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 8);
+        const fileName = `idx-${safeSlug}-${hash8}.md`;
+        writeFileSync(join(destDir, fileName), text, 'utf8');
+        portableRelMap.set(rawRel, `career-materials/${fileName}`);
+      } catch {
+        // Keep original relPath on read/write error
+      }
+    }
+  }
+
   const CHUNK_SIZE = 400;
   for (let start = 0; start < rawItems.length; start += CHUNK_SIZE) {
     const chunk = rawItems.slice(start, start + CHUNK_SIZE);
@@ -660,6 +702,7 @@ export async function importReferenceMaterials(
           skipped += 1;
           continue;
         }
+        const effectiveRelPath = portableRelMap.get(norm.relPath) ?? norm.relPath;
         const dedupKey = norm.externalId || normalize(norm.title);
         if (seenBatch.has(dedupKey)) {
           skipped += 1;
@@ -672,6 +715,9 @@ export async function importReferenceMaterials(
 
         if (match) {
           if (String(match.status) === 'pool') {
+            const existingPos = String(match.positioning ?? 'unassigned') as MaterialPositioning;
+            const nextPos =
+              existingPos === 'unassigned' && norm.positioning !== 'unassigned' ? norm.positioning : existingPos;
             tx.update(careerReferenceMaterials)
               .set({
                 sourceGroup: norm.sourceGroup,
@@ -682,8 +728,10 @@ export async function importReferenceMaterials(
                 pmTracks: norm.pmTracks,
                 domains: norm.domains,
                 valueScore: norm.valueScore,
-                relPath: norm.relPath || String(match.relPath ?? ''),
+                relPath: effectiveRelPath || String(match.relPath ?? ''),
                 contentSnippet: norm.contentSnippet || String(match.contentSnippet ?? ''),
+                positioning: nextPos,
+                status: norm.status,
                 updatedAt: now,
               })
               .where(eq(careerReferenceMaterials.id, String(match.id)))
@@ -710,11 +758,11 @@ export async function importReferenceMaterials(
             pmTracks: norm.pmTracks,
             domains: norm.domains,
             valueScore: norm.valueScore,
-            relPath: norm.relPath,
+            relPath: effectiveRelPath,
             contentSnippet: norm.contentSnippet,
-            status: 'pool',
+            status: norm.status,
             learningNotes: '',
-            positioning: 'unassigned',
+            positioning: norm.positioning,
             linkedSkillId: null,
             linkedFactId: '',
             createdAt: now,

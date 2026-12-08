@@ -1069,12 +1069,17 @@ export function DraftEditor({ draftId, onRegenerate }: { draftId: string; onRege
           <button
             type="button"
             onClick={() => {
-              setExpModalMaterialIds(jobRecommendations.slice(0, 2).map((r) => r.material.id));
+              const pickedIds =
+                materialIds.length > 0
+                  ? materialIds
+                  : jobRecommendations.slice(0, 3).map((r) => r.material.id);
+              setExpModalMaterialIds(pickedIds);
               setExpModalOpen(true);
             }}
+            title="综合已挂载/推荐的多份素材，融合编排生成 1 段完整经历"
             className="shrink-0 rounded-md border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-zinc-900 dark:text-sky-200"
           >
-            + 由推荐素材新建经历
+            + 综合推荐素材新建经历
           </button>
         </div>
       )}

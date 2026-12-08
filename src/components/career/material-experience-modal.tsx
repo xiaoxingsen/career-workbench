@@ -332,6 +332,9 @@ function MaterialExperienceModalBody(props: MaterialExperienceModalProps) {
             className="h-7 w-56 bg-white text-xs dark:bg-zinc-950"
           />
         </div>
+        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+          AI 会综合所选全部素材，按「需求定义 → 方案设计 → 落地验收」融合编排为 <strong>1 段完整经历</strong>（而非每份素材机械写 1 条）。
+        </p>
         {matsLoading ? (
           <p className="py-2 text-zinc-500">正在加载素材库…</p>
         ) : filteredMaterials.length === 0 ? (
