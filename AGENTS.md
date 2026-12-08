@@ -1,6 +1,6 @@
 # CareerWorkbench（岗位简历工作台）— AGENTS.md
 
-面向求职者的桌面端个人岗位简历工作台（Electron 43.3.0 + Next.js 16.1.6 Standalone + SQLite WAL），当前版本 **`v0.16.0`**。核心 **A → B → C 三步闭环**：**A · 个人资料库（`/career/master`，统一拖拽 `.docx/.pdf/.pptx/.xlsx/.md/.txt/.json` 自动归类为底稿/亲历素材/行业参考，同屏管理结构化履历底稿与项目素材库，[office-extract.ts](src/lib/career/office-extract.ts) / [vault-classify.ts](src/lib/career/vault-classify.ts) / [vault-page.tsx](src/components/career/vault-page.tsx)） → B · 意向采岗（`/career/discover`，简洁意向过滤条 + 桌面内置浏览窗采岗 + 手动粘贴 JD 单岗直达定制 + 双栏洁净挑岗，[intent-discover-page.tsx](src/components/career/intent-discover-page.tsx)） → C · AI 简历定制（`/career/jobs` 与 `/career/jobs/[id]`，两阶段全库扫描 Top 5–8 选材整份主笔 [holistic-composer.ts](src/lib/career/optimizer/holistic-composer.ts)，100% 锁死教育与公司/时间/职位硬锚点、大胆跨素材合成项目经历、正文零方括号占位符并单列 `metricsToVerify`，右侧在线直编 + 50 模板实时预览导出 + 按需 `收入 A 库底稿`，[holistic-studio.tsx](src/components/career/holistic-studio.tsx)）** + 顶栏右侧滑出式 **「投递记录」抽屉（[applications-drawer.tsx](src/components/career/applications-drawer.tsx)）** 与全量备份。
+面向求职者的桌面端个人岗位简历工作台（Electron 43.3.0 + Next.js 16.1.6 Standalone + SQLite WAL），当前版本 **`v0.16.1`**。核心 **A → B → C 三步闭环**：**A · 个人资料库（`/career/master`，统一拖拽 `.docx/.pdf/.pptx/.xlsx/.md/.txt/.json` 自动归类为底稿/亲历素材/行业参考，同屏管理结构化履历底稿与项目素材库，[office-extract.ts](src/lib/career/office-extract.ts) / [vault-classify.ts](src/lib/career/vault-classify.ts) / [vault-page.tsx](src/components/career/vault-page.tsx)） → B · 意向采岗（`/career/discover`，与 BOSS直聘/猎聘 参数联动的多维筛选 + 自动滚动翻页突破单页 15 条上限 + 队列多选删除/清理 + 手动粘贴 JD 单岗直达定制，[intent-discover-page.tsx](src/components/career/intent-discover-page.tsx)） → C · AI 简历定制（`/career/jobs` 与 `/career/jobs/[id]`，两阶段全库扫描 Top 5–8 选材整份主笔 [holistic-composer.ts](src/lib/career/optimizer/holistic-composer.ts)，100% 锁死教育与公司/时间/职位硬锚点、大胆跨素材合成项目经历、正文零方括号占位符并单列 `metricsToVerify`，右侧在线直编 + 50 模板实时预览导出 + 按需 `收入 A 库底稿`，[holistic-studio.tsx](src/components/career/holistic-studio.tsx)）** + 顶栏右侧滑出式 **「投递记录」抽屉（[applications-drawer.tsx](src/components/career/applications-drawer.tsx)）** 与全量备份。
 
 ---
 
@@ -32,7 +32,7 @@
 1. **功能拓展优先采用“内置预设 + 自定义扩展/插件化”**：
    * 新增模型供应商、优化风格、求职方向、招聘平台适配器或导出模板时，统一设计为“内置预设 + 用户可扩展/配置”，避免硬编码单一固定选项。
 2. **每次功能迭代同步递增版本号与文档徽章**：
-   * 哪怕小改动或补丁修复，提交前都必须递增 [package.json](package.json) 的 `version`（当前 `0.16.0`；同步反映在窗口标题栏与安装包文件名），并**同步更新 [README.md](README.md) 顶部版本徽章/正文版本号与 [AGENTS.md](AGENTS.md) 中的当前版本号**。
+   * 哪怕小改动或补丁修复，提交前都必须递增 [package.json](package.json) 的 `version`（当前 `0.16.1`；同步反映在窗口标题栏与安装包文件名），并**同步更新 [README.md](README.md) 顶部版本徽章/正文版本号与 [AGENTS.md](AGENTS.md) 中的当前版本号**。
 3. **构建与样式严格保持离线可用**：
    * [layout.tsx](src/app/layout.tsx) 严禁重新引入 `next/font/google` 等构建期外网字体抓取；界面字体栈统一由 [globals.css](src/app/globals.css) 中本地系统字体变量定义。
 4. **PDF 中文字体防乱码不可退化**：

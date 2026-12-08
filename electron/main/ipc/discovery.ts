@@ -9,8 +9,27 @@ import type {
   LiveCaptureInput,
   LiveSearchInput,
   LiveSearchResult,
+  PlatformSearchFilters,
   PlatformSessionInfo,
 } from '../discovery/types';
+
+function sanitizeSearchFilters(raw: unknown): PlatformSearchFilters | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const pickStr = (k: string) =>
+    typeof obj[k] === 'string' && obj[k].trim() ? obj[k].trim() : undefined;
+  return {
+    experience: pickStr('experience') as PlatformSearchFilters['experience'],
+    degree: pickStr('degree') as PlatformSearchFilters['degree'],
+    salaryBand: pickStr('salaryBand') as PlatformSearchFilters['salaryBand'],
+    companyScale: pickStr('companyScale') as PlatformSearchFilters['companyScale'],
+    financingStage: pickStr('financingStage') as PlatformSearchFilters['financingStage'],
+    jobType: pickStr('jobType') as PlatformSearchFilters['jobType'],
+    publishTime: pickStr('publishTime') as PlatformSearchFilters['publishTime'],
+    directRecruitOnly: typeof obj.directRecruitOnly === 'boolean' ? obj.directRecruitOnly : undefined,
+    extraQueryParams: pickStr('extraQueryParams'),
+  };
+}
 
 export function registerDiscoveryIpc(
   manager: DiscoveryManager,
@@ -64,6 +83,7 @@ export function registerDiscoveryIpc(
         maxCount: typeof payload.maxCount === 'number' ? payload.maxCount : 15,
         enrichDetails: payload.enrichDetails !== false,
         customBaseUrl: typeof payload.customBaseUrl === 'string' ? payload.customBaseUrl : undefined,
+        filters: sanitizeSearchFilters(payload.filters),
       };
       return manager.runSearch(searchInput);
     },
@@ -75,6 +95,7 @@ export function registerDiscoveryIpc(
       const payload = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
       const captureInput: LiveCaptureInput = {
         platform: typeof payload.platform === 'string' ? payload.platform : undefined,
+        maxCount: typeof payload.maxCount === 'number' ? payload.maxCount : undefined,
         enrichDetails: payload.enrichDetails !== false,
         customBaseUrl: typeof payload.customBaseUrl === 'string' ? payload.customBaseUrl : undefined,
       };

@@ -1,4 +1,4 @@
-import type { LiveDiscoveryAdapter, LiveJobRecord } from '../types';
+import type { LiveDiscoveryAdapter, LiveJobRecord, PlatformSearchFilters } from '../types';
 import { sanitizeJobSalary, sanitizeJobTitle } from '../utils';
 
 export const BOSS_CITY_CODES: Record<string, string> = {
@@ -36,10 +36,94 @@ export function resolveBossCityCode(city?: string): string {
   return BOSS_CITY_CODES[clean] ?? BOSS_CITY_CODES['全国'];
 }
 
-export function buildBossSearchUrl(query: { keyword: string; city?: string }): string {
+const BOSS_EXPERIENCE_CODES: Record<string, string> = {
+  student: '108',
+  fresh: '102',
+  lt1: '103',
+  y1_3: '104',
+  y3_5: '105',
+  y5_10: '106',
+  gt10: '107',
+};
+
+const BOSS_DEGREE_CODES: Record<string, string> = {
+  associate: '202',
+  bachelor: '203',
+  master: '204',
+  phd: '205',
+};
+
+const BOSS_SALARY_CODES: Record<string, string> = {
+  lt10k: '404',
+  k10_20: '405',
+  k20_35: '406',
+  k20_50: '406',
+  gt50k: '407',
+};
+
+const BOSS_SCALE_CODES: Record<string, string> = {
+  s0_99: '301,302',
+  s100_499: '303',
+  s500_999: '304',
+  s1000_9999: '305',
+  gt10000: '306',
+};
+
+const BOSS_STAGE_CODES: Record<string, string> = {
+  angel: '801,802',
+  a: '803',
+  b: '804',
+  c: '805',
+  d_plus: '806',
+  listed: '807',
+  no_need: '808',
+};
+
+const BOSS_JOB_TYPE_CODES: Record<string, string> = {
+  fulltime: '1901',
+  parttime: '1903',
+};
+
+export function buildBossSearchUrl(query: {
+  keyword: string;
+  city?: string;
+  filters?: PlatformSearchFilters;
+  page?: number;
+}): string {
   const params = new URLSearchParams();
   if (query.keyword.trim()) params.set('query', query.keyword.trim());
   params.set('city', resolveBossCityCode(query.city));
+
+  const f = query.filters;
+  if (f) {
+    if (f.experience && f.experience !== 'any' && BOSS_EXPERIENCE_CODES[f.experience]) {
+      params.set('experience', BOSS_EXPERIENCE_CODES[f.experience]);
+    }
+    if (f.degree && f.degree !== 'any' && BOSS_DEGREE_CODES[f.degree]) {
+      params.set('degree', BOSS_DEGREE_CODES[f.degree]);
+    }
+    if (f.salaryBand && f.salaryBand !== 'any' && BOSS_SALARY_CODES[f.salaryBand]) {
+      params.set('salary', BOSS_SALARY_CODES[f.salaryBand]);
+    }
+    if (f.companyScale && f.companyScale !== 'any' && BOSS_SCALE_CODES[f.companyScale]) {
+      params.set('scale', BOSS_SCALE_CODES[f.companyScale]);
+    }
+    if (f.financingStage && f.financingStage !== 'any' && BOSS_STAGE_CODES[f.financingStage]) {
+      params.set('stage', BOSS_STAGE_CODES[f.financingStage]);
+    }
+    if (f.jobType && f.jobType !== 'any' && BOSS_JOB_TYPE_CODES[f.jobType]) {
+      params.set('jobType', BOSS_JOB_TYPE_CODES[f.jobType]);
+    }
+    if (f.extraQueryParams?.trim()) {
+      const extra = new URLSearchParams(f.extraQueryParams.trim().replace(/^\?/, ''));
+      extra.forEach((v, k) => {
+        if (k && v) params.set(k, v);
+      });
+    }
+  }
+  if (typeof query.page === 'number' && query.page > 1) {
+    params.set('page', String(Math.floor(query.page)));
+  }
   return `https://www.zhipin.com/web/geek/job?${params.toString()}`;
 }
 
@@ -363,7 +447,7 @@ function bossListScript(): string {
       try { seenObjects.add(val); } catch { return; }
 
       if (Array.isArray(val)) {
-        const limit = Math.min(val.length, 45);
+        const limit = Math.min(val.length, 120);
         for (let i = 0; i < limit; i++) {
           inspectObject(val[i], depth + 1);
         }

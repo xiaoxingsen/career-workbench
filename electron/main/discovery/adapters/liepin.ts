@@ -1,4 +1,4 @@
-import type { LiveDiscoveryAdapter, LiveJobRecord } from '../types';
+import type { LiveDiscoveryAdapter, LiveJobRecord, PlatformSearchFilters } from '../types';
 import { stripHtmlToText } from '../utils';
 
 export const LIEPIN_CITY_CODES: Record<string, string> = {
@@ -32,12 +32,101 @@ export function resolveLiepinCityCode(city?: string): string {
   return LIEPIN_CITY_CODES[clean] ?? LIEPIN_CITY_CODES['全国'];
 }
 
-export function buildLiepinSearchUrl(query: { keyword: string; city?: string }): string {
+const LIEPIN_EXPERIENCE_CODES: Record<string, string> = {
+  student: '2',
+  fresh: '1',
+  lt1: '0$1',
+  y1_3: '1$3',
+  y3_5: '3$5',
+  y5_10: '5$10',
+  gt10: '10$999',
+};
+
+const LIEPIN_DEGREE_CODES: Record<string, string> = {
+  associate: '040',
+  bachelor: '030',
+  master: '020',
+  phd: '010',
+};
+
+const LIEPIN_SALARY_CODES: Record<string, string> = {
+  lt10k: '0$15',
+  k10_20: '15$30',
+  k20_35: '25$50',
+  k20_50: '30$70',
+  gt50k: '70$999',
+};
+
+const LIEPIN_SCALE_CODES: Record<string, string> = {
+  s0_99: '010,020',
+  s100_499: '030',
+  s500_999: '040',
+  s1000_9999: '050,060,070',
+  gt10000: '080',
+};
+
+const LIEPIN_STAGE_CODES: Record<string, string> = {
+  angel: '01',
+  a: '02',
+  b: '03',
+  c: '04',
+  d_plus: '05',
+  listed: '06',
+  no_need: '99',
+};
+
+const LIEPIN_PUBTIME_CODES: Record<string, string> = {
+  d1: '1',
+  d3: '3',
+  d7: '7',
+  d30: '30',
+};
+
+export function buildLiepinSearchUrl(query: {
+  keyword: string;
+  city?: string;
+  filters?: PlatformSearchFilters;
+  page?: number;
+}): string {
   const code = resolveLiepinCityCode(query.city);
   const params = new URLSearchParams();
   if (query.keyword.trim()) params.set('key', query.keyword.trim());
   params.set('dq', code);
   params.set('city', code);
+
+  const f = query.filters;
+  if (f) {
+    if (f.experience && f.experience !== 'any' && LIEPIN_EXPERIENCE_CODES[f.experience]) {
+      params.set('workYearCode', LIEPIN_EXPERIENCE_CODES[f.experience]);
+    }
+    if (f.degree && f.degree !== 'any' && LIEPIN_DEGREE_CODES[f.degree]) {
+      params.set('eduLevel', LIEPIN_DEGREE_CODES[f.degree]);
+    }
+    if (f.salaryBand && f.salaryBand !== 'any' && LIEPIN_SALARY_CODES[f.salaryBand]) {
+      params.set('salary', LIEPIN_SALARY_CODES[f.salaryBand]);
+    }
+    if (f.companyScale && f.companyScale !== 'any' && LIEPIN_SCALE_CODES[f.companyScale]) {
+      params.set('compScale', LIEPIN_SCALE_CODES[f.companyScale]);
+    }
+    if (f.financingStage && f.financingStage !== 'any' && LIEPIN_STAGE_CODES[f.financingStage]) {
+      params.set('compStage', LIEPIN_STAGE_CODES[f.financingStage]);
+    }
+    if (f.publishTime && f.publishTime !== 'any' && LIEPIN_PUBTIME_CODES[f.publishTime]) {
+      params.set('pubTime', LIEPIN_PUBTIME_CODES[f.publishTime]);
+    }
+    if (f.directRecruitOnly) {
+      params.set('jobKind', '2');
+    }
+    if (f.extraQueryParams?.trim()) {
+      const extra = new URLSearchParams(f.extraQueryParams.trim().replace(/^\?/, ''));
+      extra.forEach((v, k) => {
+        if (k && v) params.set(k, v);
+      });
+    }
+  }
+  if (typeof query.page === 'number' && query.page > 1) {
+    params.set('currentPage', String(Math.floor(query.page) - 1));
+  }
   return `https://www.liepin.com/zhaopin/?${params.toString()}`;
 }
 
@@ -257,7 +346,7 @@ function liepinListScript(): string {
       try { visitedObjects.add(val); } catch { return; }
 
       if (Array.isArray(val)) {
-        const limit = Math.min(val.length, 45);
+        const limit = Math.min(val.length, 120);
         for (let i = 0; i < limit; i++) {
           const el = val[i];
           if (el && typeof el === 'object' && (el.job || (el.jobId && el.title))) {
@@ -381,7 +470,7 @@ function liepinListScript(): string {
 
     // Append any remaining current-page React jobCardList items not rendered in DOM
     for (const rEntry of reactOrdered) {
-      if (jobs.length >= 40) break;
+      if (jobs.length >= 120) break;
       const rJob = rEntry.job || {};
       const rComp = rEntry.comp || {};
       const rRec = rEntry.recruiter || {};

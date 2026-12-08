@@ -338,4 +338,58 @@ describe('M2 Liepin & Registry Adapters', () => {
     expect(custom.id).toBe('nowcoder');
     expect(custom.domains).toEqual(['nowcoder.com']);
   });
+
+  it('maps platform-aligned search filters into BOSS and Liepin search URLs cleanly', () => {
+    const bossFiltered = buildBossSearchUrl({
+      keyword: 'AI 产品经理',
+      city: '上海',
+      page: 2,
+      filters: {
+        experience: 'y3_5',
+        degree: 'bachelor',
+        salaryBand: 'k20_35',
+        companyScale: 's100_499',
+        financingStage: 'b',
+        jobType: 'fulltime',
+        extraQueryParams: 'industry=100020',
+      },
+    });
+    const bossParams = new URL(bossFiltered).searchParams;
+    expect(bossParams.get('query')).toBe('AI 产品经理');
+    expect(bossParams.get('city')).toBe('101020100');
+    expect(bossParams.get('experience')).toBe('105');
+    expect(bossParams.get('degree')).toBe('203');
+    expect(bossParams.get('salary')).toBe('406');
+    expect(bossParams.get('scale')).toBe('303');
+    expect(bossParams.get('stage')).toBe('804');
+    expect(bossParams.get('jobType')).toBe('1901');
+    expect(bossParams.get('industry')).toBe('100020');
+    expect(bossParams.get('page')).toBe('2');
+
+    const liepinFiltered = buildLiepinSearchUrl({
+      keyword: 'Agent 产品',
+      city: '北京',
+      page: 2,
+      filters: {
+        experience: 'y3_5',
+        degree: 'master',
+        salaryBand: 'k20_50',
+        companyScale: 's1000_9999',
+        financingStage: 'listed',
+        publishTime: 'd7',
+        directRecruitOnly: true,
+      },
+    });
+    const lpParams = new URL(liepinFiltered).searchParams;
+    expect(lpParams.get('key')).toBe('Agent 产品');
+    expect(lpParams.get('dq')).toBe('010');
+    expect(lpParams.get('workYearCode')).toBe('3$5');
+    expect(lpParams.get('eduLevel')).toBe('020');
+    expect(lpParams.get('salary')).toBe('30$70');
+    expect(lpParams.get('compScale')).toBe('050,060,070');
+    expect(lpParams.get('compStage')).toBe('06');
+    expect(lpParams.get('pubTime')).toBe('7');
+    expect(lpParams.get('jobKind')).toBe('2');
+    expect(lpParams.get('currentPage')).toBe('1');
+  });
 });

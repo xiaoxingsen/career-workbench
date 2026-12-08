@@ -36,6 +36,12 @@ import { adapter, db, dbReady } from '@/lib/db';
 import { users } from '@/lib/db/schema';
 import { careerMasterRevisions, careerReferenceMaterials } from '@/lib/db/schema-career';
 import {
+  batchMutateDiscoveredJobs,
+  getDiscoverySettings,
+  importDiscoveredJobs,
+  listDiscoveredJobs,
+} from './discovery';
+import {
   importReferenceMaterials,
   listReferenceMaterials,
   updateReferenceMaterial,
@@ -599,5 +605,78 @@ describe('v0.16.0 A-B-C workflow: office upload, vault classifier, holistic comp
     expect(
       updatedMaster?.facts.some((f: Fact) => f.text.includes('将调度策略拆分为硬规则过滤与动态评分')),
     ).toBe(true);
+  });
+
+  it('5. batchMutateDiscoveredJobs 支持批量修改状态、拉黑公司以及按勾选/作用域批量删除', async () => {
+    const imported = await importDiscoveredJobs(TEST_USER_ID, {
+      format: 'json',
+      platform: 'boss',
+      json: [
+        {
+          externalId: 'b-1',
+          company: '示例科技甲',
+          title: 'AI 产品经理',
+          salary: '25-35K',
+          city: '上海',
+          jd: '负责大模型调度策略与工作台设计落地，协同算法完成业务闭环。',
+        },
+        {
+          externalId: 'b-2',
+          company: '示例外包乙',
+          title: '中台产品经理',
+          salary: '20-30K',
+          city: '北京',
+          jd: '负责多端协同业务中台建设与审批规则引擎改造。',
+        },
+        {
+          externalId: 'b-3',
+          company: '示例科技丙',
+          title: '产品助理',
+          salary: '12-18K',
+          city: '深圳',
+          jd: '短',
+        },
+      ],
+    });
+    expect(imported.items).toHaveLength(3);
+    const id1 = imported.items.find((i) => i.externalId === 'b-1')!.id;
+    const id2 = imported.items.find((i) => i.externalId === 'b-2')!.id;
+
+    // 批量收藏 & 批量忽略
+    const starred = await batchMutateDiscoveredJobs(TEST_USER_ID, {
+      action: 'set_status',
+      ids: [id1],
+      status: 'shortlisted',
+    });
+    expect(starred.affected).toBe(1);
+
+    // 批量拉黑公司（不删岗位，设为已忽略并加入公司黑名单）
+    const blacklisted = await batchMutateDiscoveredJobs(TEST_USER_ID, {
+      action: 'blacklist_companies',
+      ids: [id2],
+      removeJobs: false,
+    });
+    expect(blacklisted.affected).toBe(1);
+    expect(blacklisted.blacklistedCompanies).toContain('示例外包乙');
+    const settings = await getDiscoverySettings(TEST_USER_ID);
+    expect(settings.companyBlacklist).toContain('示例外包乙');
+
+    // 按作用域清理「已忽略」与「无JD空壳」
+    const delIgnored = await batchMutateDiscoveredJobs(TEST_USER_ID, {
+      action: 'delete',
+      scope: 'ignored',
+    });
+    expect(delIgnored.affected).toBe(1);
+
+    const delEmpty = await batchMutateDiscoveredJobs(TEST_USER_ID, {
+      action: 'delete',
+      scope: 'empty_jd',
+    });
+    expect(delEmpty.affected).toBe(1);
+
+    const remaining = await listDiscoveredJobs(TEST_USER_ID);
+    expect(remaining.items).toHaveLength(1);
+    expect(remaining.items[0].id).toBe(id1);
+    expect(remaining.items[0].status).toBe('shortlisted');
   });
 });

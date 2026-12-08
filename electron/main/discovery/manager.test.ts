@@ -412,5 +412,83 @@ describe('DiscoveryManager Lifecycle & Live Capture Regression Guards', () => {
       experience: '5-10年',
       education: '硕士',
     });
-  });
+  }, 15000);
+
+  it('collects past the initial 15-job page via scroll and next-page pagination up to maxCount', async () => {
+    const manager = new DiscoveryManager();
+    const searchPromise = manager.runSearch({
+      platform: 'boss',
+      keyword: 'AI 产品经理',
+      city: '上海',
+      maxCount: 25,
+      enrichDetails: false,
+      filters: { experience: 'y3_5', degree: 'bachelor' },
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    const win = createdWindows[0];
+    const searchUrl = String(win.webContents.loadURL.mock.calls[0]?.[0] ?? '');
+    expect(searchUrl).toContain('experience=105');
+    expect(searchUrl).toContain('degree=203');
+    win.webContents.setURL(searchUrl);
+
+    const makeBatch = (start: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = start + idx;
+        return {
+          platform: 'boss',
+          externalId: `job-${n}`,
+          company: `示例科技${n}`,
+          title: `AI 产品经理 ${n}`,
+          salary: '25-35K',
+          city: '上海',
+          url: `https://www.zhipin.com/job_detail/job-${n}.html`,
+        };
+      });
+
+    let page = 1;
+    let scrolledOnce = false;
+    win.webContents.executeJavaScriptImpl = async (script: string) => {
+      if (script.includes('hasLoginPrompt')) {
+        if (page === 1) {
+          return {
+            url: searchUrl,
+            title: 'BOSS直聘 - AI 产品经理',
+            bodySample: 'AI 产品经理',
+            hasLoginPrompt: false,
+            jobs: scrolledOnce ? makeBatch(1, 20) : makeBatch(1, 15),
+          };
+        }
+        return {
+          url: searchUrl,
+          title: 'BOSS直聘 - AI 产品经理 - 第2页',
+          bodySample: 'AI 产品经理',
+          hasLoginPrompt: false,
+          jobs: makeBatch(21, 10),
+        };
+      }
+      if (script.includes('window.scrollBy')) {
+        if (!scrolledOnce) {
+          scrolledOnce = true;
+          return { scrolled: true };
+        }
+        return { scrolled: false };
+      }
+      if (script.includes('available:')) {
+        return { available: page === 1 };
+      }
+      if (script.includes('clickedNext: true')) {
+        page = 2;
+        return { clickedNext: true };
+      }
+      return null;
+    };
+
+    win.webContents.emit('did-finish-load');
+    const result = await searchPromise;
+    expect(result.status).toBe('ok');
+    expect(result.jobs).toHaveLength(25);
+    expect(result.jobs[0]?.externalId).toBe('job-1');
+    expect(result.jobs[24]?.externalId).toBe('job-25');
+  }, 15000);
 });

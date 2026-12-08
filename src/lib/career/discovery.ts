@@ -2019,6 +2019,172 @@ export async function deleteDiscoveredJob(userId: string, id: string): Promise<v
     .where(and(eq(careerDiscoveredJobs.id, id), eq(careerDiscoveredJobs.userId, userId)));
 }
 
+export type BatchDiscoveryInput =
+  | { action: 'delete'; ids?: string[]; scope?: 'selected' | 'ignored' | 'filtered' | 'empty_jd' }
+  | { action: 'set_status'; ids: string[]; status: DiscoveryJobStatus }
+  | { action: 'blacklist_companies'; ids: string[]; removeJobs?: boolean };
+
+function chunkIds(ids: string[], size = 200): string[][] {
+  const clean = Array.from(new Set(ids.map((id) => String(id).trim()).filter(Boolean)));
+  const out: string[][] = [];
+  for (let i = 0; i < clean.length; i += size) {
+    out.push(clean.slice(i, i + size));
+  }
+  return out;
+}
+
+/** Applies batch queue adjustments (multi-delete, cleanup by scope, status updates, or company blacklisting). */
+export async function batchMutateDiscoveredJobs(
+  userId: string,
+  input: BatchDiscoveryInput,
+): Promise<{ affected: number; blacklistedCompanies?: string[] }> {
+  await dbReady;
+  const now = new Date();
+
+  if (input.action === 'set_status') {
+    if (!ALLOWED_DISCOVERY_STATUSES.has(input.status)) {
+      throw Object.assign(new Error('不支持的岗位状态'), { status: 400 });
+    }
+    const chunks = chunkIds(input.ids);
+    if (chunks.length === 0) return { affected: 0 };
+    let affected = 0;
+    db.transaction((tx: { update: typeof db.update }) => {
+      for (const batch of chunks) {
+        const res = tx
+          .update(careerDiscoveredJobs)
+          .set({ status: input.status, updatedAt: now })
+          .where(and(eq(careerDiscoveredJobs.userId, userId), inArray(careerDiscoveredJobs.id, batch)))
+          .run() as { changes?: number } | undefined;
+        affected += Number(res?.changes ?? 0);
+      }
+    });
+    return { affected };
+  }
+
+  if (input.action === 'delete') {
+    const scope = input.scope ?? 'selected';
+    if (scope === 'selected') {
+      const chunks = chunkIds(input.ids ?? []);
+      if (chunks.length === 0) return { affected: 0 };
+      let affected = 0;
+      db.transaction((tx: { delete: typeof db.delete }) => {
+        for (const batch of chunks) {
+          const res = tx
+            .delete(careerDiscoveredJobs)
+            .where(and(eq(careerDiscoveredJobs.userId, userId), inArray(careerDiscoveredJobs.id, batch)))
+            .run() as { changes?: number } | undefined;
+          affected += Number(res?.changes ?? 0);
+        }
+      });
+      return { affected };
+    }
+
+    if (scope === 'ignored') {
+      let affected = 0;
+      db.transaction((tx: { delete: typeof db.delete }) => {
+        const res = tx
+          .delete(careerDiscoveredJobs)
+          .where(and(eq(careerDiscoveredJobs.userId, userId), eq(careerDiscoveredJobs.status, 'ignored')))
+          .run() as { changes?: number } | undefined;
+        affected = Number(res?.changes ?? 0);
+      });
+      return { affected };
+    }
+
+    const rows = (await db
+      .select({
+        id: careerDiscoveredJobs.id,
+        jd: careerDiscoveredJobs.jd,
+        linkedJobId: careerDiscoveredJobs.linkedJobId,
+        filterReasons: careerDiscoveredJobs.filterReasons,
+      })
+      .from(careerDiscoveredJobs)
+      .where(eq(careerDiscoveredJobs.userId, userId))) as Array<{
+      id: string;
+      jd: string;
+      linkedJobId: string | null;
+      filterReasons: unknown;
+    }>;
+
+    const targetIds = rows
+      .filter((r) => {
+        if (scope === 'filtered') {
+          return Array.isArray(r.filterReasons) && r.filterReasons.length > 0;
+        }
+        // scope === 'empty_jd'
+        const jdText = typeof r.jd === 'string' ? r.jd.trim() : '';
+        return jdText.length < 20 && !r.linkedJobId;
+      })
+      .map((r) => r.id);
+
+    const chunks = chunkIds(targetIds);
+    if (chunks.length === 0) return { affected: 0 };
+    let affected = 0;
+    db.transaction((tx: { delete: typeof db.delete }) => {
+      for (const batch of chunks) {
+        const res = tx
+          .delete(careerDiscoveredJobs)
+          .where(and(eq(careerDiscoveredJobs.userId, userId), inArray(careerDiscoveredJobs.id, batch)))
+          .run() as { changes?: number } | undefined;
+        affected += Number(res?.changes ?? 0);
+      }
+    });
+    return { affected };
+  }
+
+  if (input.action === 'blacklist_companies') {
+    const chunks = chunkIds(input.ids);
+    if (chunks.length === 0) return { affected: 0, blacklistedCompanies: [] };
+
+    const companiesSet = new Set<string>();
+    for (const batch of chunks) {
+      const rows = await db
+        .select({ company: careerDiscoveredJobs.company })
+        .from(careerDiscoveredJobs)
+        .where(and(eq(careerDiscoveredJobs.userId, userId), inArray(careerDiscoveredJobs.id, batch)));
+      for (const r of rows) {
+        const clean = String(r.company ?? '').trim();
+        if (clean && clean !== '未标注公司') {
+          companiesSet.add(clean);
+        }
+      }
+    }
+
+    const blacklistedCompanies = Array.from(companiesSet);
+    if (blacklistedCompanies.length > 0) {
+      const current = await getDiscoverySettings(userId);
+      const mergedBlacklist = Array.from(
+        new Set([...current.companyBlacklist, ...blacklistedCompanies]),
+      );
+      await saveDiscoverySettings(userId, { companyBlacklist: mergedBlacklist });
+    }
+
+    let affected = 0;
+    db.transaction((tx: { delete: typeof db.delete; update: typeof db.update }) => {
+      for (const batch of chunks) {
+        if (input.removeJobs) {
+          const res = tx
+            .delete(careerDiscoveredJobs)
+            .where(and(eq(careerDiscoveredJobs.userId, userId), inArray(careerDiscoveredJobs.id, batch)))
+            .run() as { changes?: number } | undefined;
+          affected += Number(res?.changes ?? 0);
+        } else {
+          const res = tx
+            .update(careerDiscoveredJobs)
+            .set({ status: 'ignored', updatedAt: now })
+            .where(and(eq(careerDiscoveredJobs.userId, userId), inArray(careerDiscoveredJobs.id, batch)))
+            .run() as { changes?: number } | undefined;
+          affected += Number(res?.changes ?? 0);
+        }
+      }
+    });
+
+    return { affected, blacklistedCompanies };
+  }
+
+  throw Object.assign(new Error('不支持的批量操作'), { status: 400 });
+}
+
 export async function promoteDiscoveredJobToJob(
   userId: string,
   discoveredId: string,

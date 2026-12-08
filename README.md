@@ -7,7 +7,7 @@
 母简历资产沉淀 · 求职方向与素材隔离 · 可视化搜岗与 4 维评分视角 · 提示词中心与双路径查证 · 零乱码导出 · 受控投递台账 · 技能成长反哺
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v0.16.0-emerald.svg)](package.json)
+[![Version](https://img.shields.io/badge/Version-v0.16.1-emerald.svg)](package.json)
 [![Electron](https://img.shields.io/badge/Electron-43.3-47848f.svg)](https://www.electronjs.org/)
 [![Next.js](https://img.shields.io/badge/Next.js-16-black.svg)](https://nextjs.org/)
 [![SQLite](https://img.shields.io/badge/Storage-SQLite%20WAL%20Local-003b57.svg)](src/lib/db)
@@ -23,7 +23,7 @@
 1. **A · 个人资料库（`/career/master`）**
    统一拖拽上传 `.docx` / `.pdf` / `.pptx` / `.xlsx` / `.md` / `.txt` 与 `.json` 素材索引包，自动识别归类为「简历底稿」「📘 亲历项目素材」与「📙 行业参考」，同屏管理 **结构化履历底稿** 与 **项目/行业素材库**；无需强制学习或手动逐条绑定即可随时进入下一步。
 2. **B · 意向采岗（`/career/discover`）**
-   通过简洁的意向筛选栏（关键词、城市、最低薪资、屏蔽词与黑名单）与桌面内置隔离浏览窗采集 BOSS直聘 / 猎聘 / 自定义渠道岗位，或一键「手动粘贴 JD」直达定制；干净的双栏列表 + 详情阅读器挑中岗位后一键点击 **`✨ 去 AI 定制这份简历 →`**。
+   通过与招聘网站（BOSS直聘 / 猎聘 / 自定义渠道）参数联动的多维筛选栏（经验、学历、薪资档位、公司规模、融资阶段、求职类型、发布时效、仅企业直招）与内置隔离浏览窗自动滚动/翻页采岗，支持 5–100 条批量采集与中断停止；同时提供已采队列二次筛选排序、Shift 连选、批量收藏/忽略/拉黑企业/多选删除及一键清理空壳或拦截项，挑中岗位后一键点击 **`✨ 去 AI 定制这份简历 →`**。
 3. **C · AI 简历定制（`/career/jobs` · `/career/jobs/[id]`）**
    进入岗位即由 AI 通读 A 库全部个人履历与项目/行业素材，自动甄选 Top 5–8 份核心素材并整份重构简历：**100% 锁死教育背景与工作经历（公司/时间/职位）硬锚点**，大胆跨素材合成 2–3 段项目经历并重写个人简介与技能；左侧提供写作思路诊断、参考数值核对提示（正文零方括号占位符）、参选素材勾选与一句话返工指令，右侧支持在线直编 + 50 套模板实时预览、一键导出 Word/PDF、定稿存档、按需将新项目 **`📥 收入 A 库底稿`** 及快速发起模拟面试。
 4. **顶栏常驻「投递记录」抽屉 & 全量备份**
@@ -50,7 +50,7 @@
 ### 4. 本地隐私优先 · `v3` 全量迁移备份 · 覆盖升级保留数据
 * **全部数据只存在本机**：桌面端数据统一保存在 `%APPDATA%\CareerWorkbench`（SQLite WAL + `jade-settings.json` + `career-exports/`），模型密钥仅存本机。
 * **全量便携备份（`v3 career-workbench/bundle`）**：一键导出/恢复全部 13 张 `career_*` 业务表（含母简历修订、岗位与定稿、发现岗位、职业画像、评分视角、提示词库、方向预设、参考素材、投递队列、投递台账与技能成长），自动重映射跨账号内置 ID，排除密钥与本机绝对路径，并向下兼容 `v1`/`v2` 备份包。
-* **防关窗丢稿 & 原地覆盖安装**：窗口关闭/切换前自动冲刷未保存修改；Windows NSIS 安装包支持双击原地覆盖升级，标题栏实时读取当前版本号（`v0.16.0`）。
+* **防关窗丢稿 & 原地覆盖安装**：窗口关闭/切换前自动冲刷未保存修改；Windows NSIS 安装包支持双击原地覆盖升级，标题栏实时读取当前版本号（`v0.16.1`）。
 
 ---
 

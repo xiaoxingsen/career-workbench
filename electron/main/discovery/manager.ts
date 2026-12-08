@@ -874,7 +874,7 @@ export class DiscoveryManager {
 
     const adapter = resolveAdapter(input.platform, { baseUrl: input.customBaseUrl });
     this.activePlatform = adapter.id;
-    const maxCount = Math.min(Math.max(1, Number(input.maxCount) || 15), 40);
+    const maxCount = Math.min(Math.max(1, Number(input.maxCount) || 15), 100);
     const enrichDetails = input.enrichDetails !== false;
 
     const win = this.ensureWindow(adapter);
@@ -938,7 +938,11 @@ export class DiscoveryManager {
     }
 
     try {
-      const searchUrl = adapter.buildSearchUrl({ keyword: input.keyword, city: input.city });
+      const searchUrl = adapter.buildSearchUrl({
+        keyword: input.keyword,
+        city: input.city,
+        filters: input.filters,
+      });
       this.emitProgress({
         phase: 'loading',
         platform: adapter.id,
@@ -1010,34 +1014,199 @@ export class DiscoveryManager {
         };
       }
 
-      // Gently scroll multiple rounds as needed to load virtualized list items up to maxCount
-      const maxScrollRounds = Math.min(6, Math.max(2, Math.ceil(maxCount / 8)));
+      let preEnrichedCount = 0;
+      let preEnrichWarnings: string[] = [];
+      let preEnrichHaltedBy: 'challenge' | 'circuit_broken' | null = null;
+
+      // Scroll virtualized/infinite containers & paginate next pages until reaching maxCount
+      const maxScrollRounds = Math.min(18, Math.max(3, Math.ceil(maxCount / 6)));
       let stagnantRounds = 0;
       this.suppressPopupNavigation = true;
       try {
         for (let round = 0; round < maxScrollRounds && collectedMap.size < maxCount && collectedMap.size > 0; round++) {
           const beforeSize = collectedMap.size;
-          await safeExecuteJs(
+          const scrollRes = await safeExecuteJs<{ scrolled?: boolean } | null>(
             win,
             `(() => {
-              const step = Math.floor(window.innerHeight * 0.85);
+              let scrolled = false;
+              const step = Math.max(480, Math.floor(window.innerHeight * 0.9));
+              const beforeWinY = window.scrollY;
               window.scrollBy(0, step);
-              const box = document.querySelector('.job-list-box, [class*="job-list"], [class*="left-list-box"]');
-              if (box && box.scrollHeight > box.clientHeight) box.scrollTop += step;
+              if (window.scrollY > beforeWinY + 2) scrolled = true;
+
+              const cardSel = 'li.job-card-box, .job-card-box, .job-card-wrap, .job-card-wrapper, div[class*="jobCardPcContainer"], .job-card, .job-card-item, a[href*="/job_detail/"], a[href*="/job/"]';
+              const cards = Array.from(document.querySelectorAll(cardSel));
+              const lastCard = cards[cards.length - 1];
+              if (lastCard && typeof lastCard.scrollIntoView === 'function') {
+                lastCard.scrollIntoView({ block: 'end', behavior: 'instant' });
+              }
+
+              const boxes = new Set();
+              const addBox = (el) => {
+                if (el && el.nodeType === 1 && el !== document.documentElement && el !== document.body) {
+                  boxes.add(el);
+                }
+              };
+              if (lastCard) {
+                let p = lastCard.parentElement;
+                while (p) { addBox(p); p = p.parentElement; }
+              }
+              document.querySelectorAll('.job-list-container, .rec-job-list, .card-area, .job-list-box, [class*="job-list"], [class*="left-list-box"], [class*="search-job"]').forEach(addBox);
+
+              boxes.forEach((el) => {
+                if (el.scrollHeight > el.clientHeight + 4) {
+                  const prevTop = el.scrollTop;
+                  const delta = Math.max(step, Math.floor(el.clientHeight * 0.9));
+                  el.scrollTop = prevTop + delta;
+                  if (el.scrollTop > prevTop + 2) {
+                    scrolled = true;
+                    el.dispatchEvent(new Event('scroll', { bubbles: true }));
+                    el.dispatchEvent(new WheelEvent('wheel', { deltaY: delta, bubbles: true }));
+                  }
+                }
+              });
+
+              return { scrolled };
             })()`,
           );
-          await sleepAbortable(randomDelayMs(1100, 1700), signal);
+          await sleepAbortable(randomDelayMs(1100, 1600), signal);
           snap = await this.extractListWithWait(win, adapter, signal, 2500);
           if (detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
             safeFocusWindow(win);
             break;
           }
           pushJobs(snap.jobs ?? []);
-          if (collectedMap.size <= beforeSize) {
+
+          this.emitProgress({
+            phase: 'extracting',
+            platform: adapter.id,
+            message: `已收集 ${Math.min(collectedMap.size, maxCount)} / 目标 ${maxCount} 条岗位卡片…`,
+            collected: Math.min(collectedMap.size, maxCount),
+            enriched: preEnrichedCount,
+            total: maxCount,
+          });
+
+          if (collectedMap.size > beforeSize) {
+            stagnantRounds = 0;
+            continue;
+          }
+
+          if (collectedMap.size < maxCount) {
+            const hasNext = await safeExecuteJs<{ available?: boolean } | null>(
+              win,
+              `(() => {
+                const isEnabled = (el) => {
+                  if (!el) return false;
+                  const cls = String(el.className || '');
+                  if (/disabled/i.test(cls)) return false;
+                  if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+                  if (el.hasAttribute && el.hasAttribute('disabled')) return false;
+                  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                  return Boolean(!rect || (rect.width > 0 && rect.height > 0));
+                };
+                const selectors = [
+                  '.options-pages a:not(.disabled) .ui-icon-arrow-right',
+                  'a[ka="page-next"]:not(.disabled)',
+                  '.ant-pagination-next:not(.ant-pagination-disabled):not([aria-disabled="true"]) button, .ant-pagination-next:not(.ant-pagination-disabled):not([aria-disabled="true"]) a, .ant-pagination-next:not(.ant-pagination-disabled):not([aria-disabled="true"])',
+                  '.ui-pager .next:not(.disabled)',
+                ];
+                for (const sel of selectors) {
+                  const found = document.querySelector(sel);
+                  const btn = found ? (found.closest('a, button, li') || found) : null;
+                  if (isEnabled(btn)) return { available: true };
+                }
+                const textBtns = Array.from(document.querySelectorAll('a, button'));
+                const nextBtn = textBtns.find((el) => {
+                  const txt = (el.innerText || el.textContent || '').trim();
+                  return (txt === '下一页' || txt === 'Next') && isEnabled(el);
+                });
+                return { available: Boolean(nextBtn) };
+              })()`,
+            );
+
+            if (hasNext?.available) {
+              // Enrich current page cards before navigating to next page so inline split-pane clicks succeed
+              if (enrichDetails && !preEnrichHaltedBy) {
+                const batchForPage = Array.from(collectedMap.values())
+                  .slice(0, maxCount)
+                  .filter((j) => !j.jd || j.jd.trim().length <= 40 || !j.salary?.trim());
+                if (batchForPage.length > 0) {
+                  const pageEnrich = await this.enrichCollectedJobs(win, adapter, batchForPage, signal);
+                  preEnrichedCount += pageEnrich.enrichedCount;
+                  if (pageEnrich.warnings.length > 0) {
+                    preEnrichWarnings.push(...pageEnrich.warnings);
+                  }
+                  if (pageEnrich.haltedBy) {
+                    preEnrichHaltedBy = pageEnrich.haltedBy;
+                    if (preEnrichHaltedBy === 'challenge') {
+                      safeFocusWindow(win);
+                      break;
+                    }
+                  }
+                }
+              }
+
+              const nextClick = await safeExecuteJs<{ clickedNext?: boolean } | null>(
+                win,
+                `(() => {
+                  const isEnabled = (el) => {
+                    if (!el) return false;
+                    const cls = String(el.className || '');
+                    if (/disabled/i.test(cls)) return false;
+                    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+                    if (el.hasAttribute && el.hasAttribute('disabled')) return false;
+                    return true;
+                  };
+                  const selectors = [
+                    '.options-pages a:not(.disabled) .ui-icon-arrow-right',
+                    'a[ka="page-next"]:not(.disabled)',
+                    '.ant-pagination-next:not(.ant-pagination-disabled):not([aria-disabled="true"]) button, .ant-pagination-next:not(.ant-pagination-disabled):not([aria-disabled="true"]) a, .ant-pagination-next:not(.ant-pagination-disabled):not([aria-disabled="true"])',
+                    '.ui-pager .next:not(.disabled)',
+                  ];
+                  for (const sel of selectors) {
+                    const found = document.querySelector(sel);
+                    const btn = found ? (found.closest('a, button, li') || found) : null;
+                    if (btn && isEnabled(btn)) {
+                      if (typeof btn.scrollIntoView === 'function') btn.scrollIntoView({ block: 'center' });
+                      btn.click();
+                      return { clickedNext: true };
+                    }
+                  }
+                  const nextBtn = Array.from(document.querySelectorAll('a, button')).find((el) => {
+                    const txt = (el.innerText || el.textContent || '').trim();
+                    return (txt === '下一页' || txt === 'Next') && isEnabled(el);
+                  });
+                  if (nextBtn) {
+                    if (typeof nextBtn.scrollIntoView === 'function') nextBtn.scrollIntoView({ block: 'center' });
+                    nextBtn.click();
+                    return { clickedNext: true };
+                  }
+                  return { clickedNext: false };
+                })()`,
+              );
+
+              if (nextClick?.clickedNext) {
+                await sleepAbortable(randomDelayMs(1600, 2200), signal);
+                snap = await this.extractListWithWait(win, adapter, signal, 4500);
+                if (detectChallengeText(snap.title ?? '', snap.url ?? '', snap.bodySample ?? '')) {
+                  safeFocusWindow(win);
+                  break;
+                }
+                pushJobs(snap.jobs ?? []);
+                if (collectedMap.size > beforeSize) {
+                  stagnantRounds = 0;
+                  continue;
+                }
+              }
+            }
+          }
+
+          if (!scrollRes?.scrolled) {
             stagnantRounds += 1;
             if (stagnantRounds >= 2) break;
           } else {
-            stagnantRounds = 0;
+            stagnantRounds += 1;
+            if (stagnantRounds >= 3) break;
           }
         }
       } finally {
@@ -1057,13 +1226,18 @@ export class DiscoveryManager {
         };
       }
 
-      let enrichedCount = jobs.filter((j) => Boolean(j.jd && j.jd.trim().length > 20)).length;
-      let warnings: string[] = [];
-      let status: LiveSearchResult['status'] = 'ok';
-      if (enrichDetails) {
+      let enrichedCount = jobs.filter((j) => Boolean(j.jd && j.jd.trim().length > 20 && j.salary?.trim())).length;
+      let warnings: string[] = [...preEnrichWarnings];
+      let status: LiveSearchResult['status'] =
+        preEnrichHaltedBy === 'challenge'
+          ? 'challenge'
+          : preEnrichHaltedBy === 'circuit_broken'
+            ? 'circuit_broken'
+            : 'ok';
+      if (enrichDetails && preEnrichHaltedBy !== 'challenge') {
         const enrichRes = await this.enrichCollectedJobs(win, adapter, jobs, signal);
         enrichedCount = enrichRes.enrichedCount;
-        warnings = enrichRes.warnings;
+        warnings = Array.from(new Set([...warnings, ...enrichRes.warnings]));
         if (enrichRes.haltedBy === 'challenge') {
           status = 'challenge';
           safeFocusWindow(win);
@@ -1221,14 +1395,16 @@ export class DiscoveryManager {
         };
       }
 
-      let enrichedCount = jobs.filter((j) => Boolean(j.jd && j.jd.trim().length > 20)).length;
+      const captureMax = Math.min(Math.max(1, Number(input.maxCount) || 50), 100);
+      const slicedJobs = jobs.slice(0, captureMax);
+      let enrichedCount = slicedJobs.filter((j) => Boolean(j.jd && j.jd.trim().length > 20)).length;
       let warnings: string[] = [];
       let status: LiveSearchResult['status'] = 'ok';
-      if (enrichDetails && jobs.some((j) => !j.jd || j.jd.length < 40 || !j.salary)) {
+      if (enrichDetails && slicedJobs.some((j) => !j.jd || j.jd.length < 40 || !j.salary)) {
         const res = await this.enrichCollectedJobs(
           win,
           adapter,
-          jobs.slice(0, 30),
+          slicedJobs,
           signal,
         );
         enrichedCount = res.enrichedCount;
@@ -1240,18 +1416,18 @@ export class DiscoveryManager {
       this.emitProgress({
         phase: 'done',
         platform: adapter.id,
-        message: `已抓取当前页面 ${jobs.length} 个岗位（含完整详情 ${enrichedCount} 个）`,
-        collected: jobs.length,
+        message: `已抓取当前页面 ${slicedJobs.length} 个岗位（含完整详情 ${enrichedCount} 个）`,
+        collected: slicedJobs.length,
         enriched: enrichedCount,
-        total: jobs.length,
+        total: slicedJobs.length,
       });
 
       return {
         status,
         platform: adapter.id,
-        jobs: jobs.slice(0, 30),
+        jobs: slicedJobs,
         enrichedCount,
-        message: `从当前浏览页抓取了 ${jobs.length} 个岗位（补齐完整 JD ${enrichedCount} 个）`,
+        message: `从当前浏览页抓取了 ${slicedJobs.length} 个岗位（补齐完整 JD ${enrichedCount} 个）`,
         warnings,
       };
     } catch (err) {
