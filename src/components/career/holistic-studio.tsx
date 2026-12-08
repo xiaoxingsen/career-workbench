@@ -16,6 +16,7 @@ import {
   Lock,
   Pencil,
   Plus,
+  RefreshCw,
   Send,
   Sparkles,
   Trash2,
@@ -374,13 +375,15 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [applyOpen, setApplyOpen] = useState(false);
   const [applyFinalId, setApplyFinalId] = useState<string | null>(null);
   const [promotedKeys, setPromotedKeys] = useState<Record<string, boolean>>({});
+  const [conflictSections, setConflictSections] = useState<ResumeSection[] | null>(null);
+  const [refreshingSync, setRefreshingSync] = useState(false);
+  const inlineDirtyRef = useRef(false);
+  const prevActiveRef = useRef(active);
 
   useEffect(() => {
-    // A successful composition or agent turn is persisted. Keep a background error until its owner sees it.
-    if (composing || agentRunning || active || !error) {
-      onRetain(draftId, composing || agentRunning);
-    }
-  }, [active, agentRunning, composing, draftId, error, onRetain]);
+    // Only keep a draft mounted in the background while a stream/AI run is actively executing.
+    onRetain(draftId, composing || agentRunning);
+  }, [agentRunning, composing, draftId, onRetain]);
 
   const autoComposeTriggeredRef = useRef(false);
   const loadedDraftIdRef = useRef<string | null>(null);
@@ -486,6 +489,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       if (savedScale) {
         setSynthesisScaleId(savedScale);
       }
+      setConflictSections(null);
       setError(null);
       return loadedDraft;
     } catch (err) {
@@ -496,12 +500,38 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     }
   }, [draftId]);
 
+  const syncRevision = useCallback((nextRev?: number) => {
+    if (typeof nextRev !== 'number' || !Number.isFinite(nextRev)) return;
+    latestRevisionRef.current = nextRev;
+    setDraft((prev) => (prev && prev.revision !== nextRev ? { ...prev, revision: nextRev } : prev));
+    setResume((prev) => (prev && prev.revision !== nextRev ? { ...prev, revision: nextRev } : prev));
+  }, []);
+
+  const manualSyncRefresh = useCallback(async () => {
+    setRefreshingSync(true);
+    setConflictSections(null);
+    await loadAll();
+    setRefreshingSync(false);
+    toast.success('已同步最新稿件状态');
+  }, [loadAll]);
+
   const persistAgentPrefs = useCallback(
     async (patch: { synthesisScaleId?: SynthesisScaleId; pinnedMaterialIds?: string[] }) => {
       try {
         const res = await post<{ draft: DraftDetail }>(`/api/career/drafts/${draftId}/agent-prefs`, patch);
-        if (res?.draft) {
-          setDraft(res.draft);
+        const latestSession = res?.draft?.overrides?.agentSession;
+        if (latestSession) {
+          setDraft((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  overrides: {
+                    ...prev.overrides,
+                    agentSession: latestSession,
+                  },
+                }
+              : res.draft,
+          );
         }
       } catch {
         // non-blocking preference sync
@@ -703,11 +733,14 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
         const completed = finalResult as { draft: DraftDetail; holisticPlan: HolisticPlanSnapshot };
         setDraft(completed.draft);
-        latestRevisionRef.current = completed.draft.revision;
+        syncRevision(completed.draft.revision);
+        setConflictSections(null);
         const refreshedResume = await request<Resume>(
           `/api/resume/${completed.draft.resumeId}`,
         ).catch(() => null);
-        if (refreshedResume) setResume(refreshedResume);
+        if (refreshedResume) {
+          setResume({ ...refreshedResume, revision: completed.draft.revision });
+        }
 
         setStreamStage('done');
         setStageMessage('已完成整份简历重构与锚点锁定');
@@ -896,15 +929,18 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
         const completed = donePayload;
         setDraft(completed.draft);
-        latestRevisionRef.current = completed.draft.revision;
+        syncRevision(completed.draft.revision);
         if (completed.mutatedResume) {
+          setConflictSections(null);
           if (completed.resume) {
-            setResume(completed.resume);
+            setResume({ ...completed.resume, revision: completed.draft.revision });
           } else {
             const refreshedResume = await request<Resume>(
               `/api/resume/${completed.draft.resumeId}`,
             ).catch(() => null);
-            if (refreshedResume) setResume(refreshedResume);
+            if (refreshedResume) {
+              setResume({ ...refreshedResume, revision: completed.draft.revision });
+            }
           }
           toast.success(
             `✍️ 已按指令更新：${(completed.message.changedScopes ?? ['简历内容']).join('、')}`,
@@ -956,14 +992,17 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           expectedRevision: latestRevisionRef.current || undefined,
         });
         setDraft(res.draft);
-        latestRevisionRef.current = res.draft.revision;
+        syncRevision(res.draft.revision);
+        setConflictSections(null);
         if (res.resume) {
-          setResume(res.resume);
+          setResume({ ...res.resume, revision: res.draft.revision });
         } else {
           const refreshedResume = await request<Resume>(
             `/api/resume/${res.draft.resumeId}`,
           ).catch(() => null);
-          if (refreshedResume) setResume(refreshedResume);
+          if (refreshedResume) {
+            setResume({ ...refreshedResume, revision: res.draft.revision });
+          }
         }
         toast.success(`已回退到版本「${res.restoredSnapshot.label}」`);
         emitSummaryRefresh();
@@ -998,32 +1037,125 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftId]);
 
-  const saveResumeSections = async (nextSections: ResumeSection[], successMsg?: string) => {
+  const handleInlineDirtyChange = useCallback((dirty: boolean) => {
+    inlineDirtyRef.current = dirty;
+  }, []);
+
+  // Silently re-sync revision & remote state when switching back to this tab in keep-alive workspace
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (!active || wasActive || composing || agentRunning || loadedDraftIdRef.current !== draftId) {
+      return;
+    }
+    let cancelled = false;
+    void request<DraftDetail>(`/api/career/drafts/${draftId}`)
+      .then(async (remoteDraft) => {
+        if (cancelled) return;
+        if (remoteDraft.revision !== latestRevisionRef.current) {
+          setDraft(remoteDraft);
+          syncRevision(remoteDraft.revision);
+          setError(null);
+          if (!inlineDirtyRef.current) {
+            const remoteResume = await request<Resume>(`/api/resume/${remoteDraft.resumeId}`).catch(
+              () => null,
+            );
+            if (!cancelled && remoteResume) {
+              setResume({ ...remoteResume, revision: remoteDraft.revision });
+            }
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [active, agentRunning, composing, draftId, syncRevision]);
+
+  const normalizeSectionsForCompare = (sectionsList: ResumeSection[] | undefined): string => {
+    if (!Array.isArray(sectionsList)) return '[]';
+    return JSON.stringify(
+      sectionsList.map((s) => ({
+        type: s.type,
+        title: s.title,
+        visible: s.visible !== false,
+        content: s.content ?? {},
+      })),
+    );
+  };
+
+  const saveResumeSections = async (
+    nextSections: ResumeSection[],
+    successMsg?: string,
+    opts?: { forceLatest?: boolean },
+  ) => {
     if (!resume || !draft) return;
     setSavingSections(true);
     setError(null);
-    try {
-      const updated = await put<Resume>(`/api/resume/${resume.id}`, {
-        sections: nextSections,
-        expectedRevision: resume.revision ?? latestRevisionRef.current,
-      });
-      setResume(updated);
-      if (typeof updated.revision === 'number') {
-        latestRevisionRef.current = updated.revision;
-      }
+    const applySavedState = async (savedResume: Resume) => {
+      const nextRev =
+        typeof savedResume.revision === 'number' ? savedResume.revision : latestRevisionRef.current;
+      setResume({ ...savedResume, revision: nextRev });
+      syncRevision(nextRev);
+      setConflictSections(null);
       const refreshedDraft = await request<DraftDetail>(`/api/career/drafts/${draft.id}`).catch(
         () => null,
       );
       if (refreshedDraft) {
         setDraft(refreshedDraft);
-        latestRevisionRef.current = refreshedDraft.revision;
+        syncRevision(refreshedDraft.revision);
       }
       if (successMsg) toast.success(successMsg);
       emitSummaryRefresh();
+    };
+
+    try {
+      const revToSend = latestRevisionRef.current || draft.revision || resume.revision;
+      const updated = await put<Resume>(`/api/resume/${resume.id}`, {
+        sections: nextSections,
+        expectedRevision: revToSend,
+      });
+      await applySavedState(updated);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '保存修改失败';
-      setError(msg);
-      toast.error(msg);
+      const status = (err as { status?: number })?.status;
+      const rawMsg = err instanceof Error ? err.message : '保存修改失败';
+      const isConflict =
+        status === 409 || rawMsg.includes('另一个窗口') || rawMsg.includes('已被其他操作');
+
+      if (isConflict) {
+        try {
+          const [serverDraft, serverResume] = await Promise.all([
+            request<DraftDetail>(`/api/career/drafts/${draft.id}`),
+            request<Resume>(`/api/resume/${resume.id}`).catch(() => null),
+          ]);
+          const loadedDigest = normalizeSectionsForCompare(resume.sections);
+          const serverDigest = normalizeSectionsForCompare(serverResume?.sections);
+
+          if (opts?.forceLatest || !serverResume || loadedDigest === serverDigest) {
+            const retried = await put<Resume>(`/api/resume/${resume.id}`, {
+              sections: nextSections,
+              expectedRevision: serverDraft.revision,
+            });
+            await applySavedState(retried);
+            return;
+          }
+
+          // Real concurrent content change on server: sync latest revision token & offer 1-click resolution
+          setDraft(serverDraft);
+          syncRevision(serverDraft.revision);
+          setConflictSections(nextSections);
+          const conflictMsg =
+            '检测到后台刚更新过简历正文（如 AI 改写或其它操作）。你当前输入的文字仍保留在编辑框中，请选择「以我当前修改为准直接保存」或「加载最新稿件」。';
+          setError(conflictMsg);
+          toast.warning('检测到版本变动，请点击上方按钮确认保存方式');
+          return;
+        } catch {
+          // Fall through to showing error + reload action
+        }
+      }
+
+      setError(rawMsg);
+      toast.error(rawMsg);
     } finally {
       setSavingSections(false);
     }
@@ -1038,11 +1170,11 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         expectedRevision: latestRevisionRef.current || draft.revision,
       });
       setDraft(updated);
-      latestRevisionRef.current = updated.revision;
+      syncRevision(updated.revision);
       const updatedResume = await request<Resume>(`/api/resume/${updated.resumeId}`).catch(
         () => null,
       );
-      if (updatedResume) setResume(updatedResume);
+      if (updatedResume) setResume({ ...updatedResume, revision: updated.revision });
       toast.success('模板样式已切换');
     } catch (err) {
       setError(err instanceof Error ? err.message : '切换模板失败');
@@ -1101,6 +1233,16 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
   const plan = draft?.overrides?.holisticPlan;
   const latestFinal = finals[0] ?? null;
+  const appliedScaleId = plan?.synthesisScaleId ?? synthesisScaleId;
+  const appliedScaleName = resolveSynthesisStrategy(
+    appliedScaleId,
+    customSynthesisStrategies,
+  ).name.replace('（推荐）', '');
+  const selectedScaleName = resolveSynthesisStrategy(
+    synthesisScaleId,
+    customSynthesisStrategies,
+  ).name.replace('（推荐）', '');
+  const hasPendingScaleSwitch = Boolean(plan && appliedScaleId !== synthesisScaleId);
 
   if (loading && !draft) {
     return (
@@ -1144,8 +1286,21 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                 </span>
               )}
               <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
-                {resolveSynthesisStrategy(synthesisScaleId, customSynthesisStrategies).name}
+                {plan ? `当前稿尺度：${appliedScaleName}` : `预设尺度：${selectedScaleName}`}
               </span>
+              {hasPendingScaleSwitch && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200">
+                  待切换为「{selectedScaleName}」
+                  <button
+                    type="button"
+                    disabled={composing || agentRunning}
+                    onClick={() => void runCompose({ allowLocalFallback: !hasModel() })}
+                    className="font-semibold underline hover:text-amber-700 dark:hover:text-amber-100"
+                  >
+                    立即重写
+                  </button>
+                </span>
+              )}
               {latestFinal && (
                 <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-900 dark:bg-emerald-950/70 dark:text-emerald-200">
                   已定版 v{latestFinal.version}
@@ -1158,6 +1313,16 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={refreshingSync || composing || agentRunning}
+              onClick={() => void manualSyncRefresh()}
+              title="从本地数据库重新同步最新草稿与预览"
+            >
+              <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${refreshingSync ? 'animate-spin' : ''}`} />
+              {refreshingSync ? '同步中…' : '同步刷新'}
+            </Button>
             <Button
               size="sm"
               disabled={composing || agentRunning}
@@ -1203,7 +1368,40 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         )}
       </section>
 
-      {error && <Notice tone="error">{error}</Notice>}
+      {error && (
+        <Notice tone="error">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{error}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              {conflictSections && (
+                <Button
+                  size="xs"
+                  disabled={savingSections}
+                  onClick={() =>
+                    void saveResumeSections(
+                      conflictSections,
+                      '已按当前手改内容直接保存并刷新预览',
+                      { forceLatest: true },
+                    )
+                  }
+                  className="bg-brand text-brand-foreground hover:bg-brand-hover"
+                >
+                  {savingSections ? '保存中…' : '以我当前修改为准直接保存'}
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={refreshingSync || savingSections}
+                onClick={() => void manualSyncRefresh()}
+              >
+                <RefreshCw className={`mr-1 h-3 w-3 ${refreshingSync ? 'animate-spin' : ''}`} />
+                {conflictSections ? '加载最新稿件（放弃本次手改）' : '同步刷新稿件'}
+              </Button>
+            </div>
+          </div>
+        </Notice>
+      )}
       {notice && <Notice tone="ok">{notice}</Notice>}
 
       {/* Two-Column Workbench */}
@@ -1348,8 +1546,10 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
               <InlineResumeSectionEditor
                 sections={resume.sections}
                 saving={savingSections}
+                aiBusy={composing || agentRunning}
                 promotedKeys={promotedKeys}
                 busyKey={busyKey}
+                onDirtyChange={handleInlineDirtyChange}
                 onSave={(nextSections) =>
                   void saveResumeSections(nextSections, '已保存修改并同步实时预览')
                 }
@@ -1436,15 +1636,19 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 function InlineResumeSectionEditor({
   sections,
   saving,
+  aiBusy,
   promotedKeys,
   busyKey,
+  onDirtyChange,
   onSave,
   onPromoteProject,
 }: {
   sections: ResumeSection[];
   saving: boolean;
+  aiBusy?: boolean;
   promotedKeys: Record<string, boolean>;
   busyKey: string | null;
+  onDirtyChange?: (dirty: boolean) => void;
   onSave: (nextSections: ResumeSection[]) => void;
   onPromoteProject: (
     key: string,
@@ -1455,15 +1659,19 @@ function InlineResumeSectionEditor({
 }) {
   const [localSections, setLocalSections] = useState<ResumeSection[]>(sections);
   const [dirty, setDirty] = useState(false);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
 
   useEffect(() => {
     setLocalSections(sections);
     setDirty(false);
+    onDirtyChangeRef.current?.(false);
   }, [sections]);
 
   const mutateSection = (sectionId: string, updater: (sec: ResumeSection) => ResumeSection) => {
     setLocalSections((prev) => prev.map((s) => (s.id === sectionId ? updater(s) : s)));
     setDirty(true);
+    onDirtyChangeRef.current?.(true);
   };
 
   return (
@@ -1477,7 +1685,7 @@ function InlineResumeSectionEditor({
         </div>
         <Button
           size="xs"
-          disabled={!dirty || saving}
+          disabled={!dirty || saving || aiBusy}
           onClick={() => onSave(localSections)}
           className="bg-brand text-brand-foreground hover:bg-brand-hover"
         >
@@ -1486,6 +1694,8 @@ function InlineResumeSectionEditor({
               <Loader2 className="mr-1 h-3 w-3 animate-spin" />
               保存中…
             </>
+          ) : aiBusy ? (
+            'AI 正在更新草稿…'
           ) : dirty ? (
             <>
               <Check className="mr-1 h-3 w-3" />

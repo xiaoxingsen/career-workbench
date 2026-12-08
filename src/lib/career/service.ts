@@ -34,7 +34,7 @@ import { listMaterialsLinkedToTarget, listTargetDirections, updateReferenceMater
 import { canonicalSection, parseEntryMeta } from './structure';
 import { parseProjectDoc, looksLikeProjectDoc } from './project-doc';
 import { detectDelivery, extractNumbers, similarity, stableFactId } from './text';
-import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type DraftClarification, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type HolisticPlanSnapshot, type JdRevision, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type ResumeAgentSession, type ResumeAgentSnapshot, type RewriteDepth, type RewriteProposal, type StretchLedgerEntry } from './types';
+import { APPROVED_NOTE, type CompanyResearch, type Conflict, type Draft, type DraftClarification, type Evidence, type Fact, type FinalRecord, type HeadingEdit, type HolisticPlanSnapshot, type JdRevision, type Job, type ManualItem, type Overrides, type Pick, type ProposalStyle, type Requirement, type ResumeAgentSession, type ResumeAgentSnapshot, type RewriteDepth, type RewriteProposal, type StretchLedgerEntry, type SynthesisScaleId } from './types';
 import type { InterviewerConfig, StretchInterviewItem } from '@/types/interview';
 
 /**
@@ -3345,6 +3345,76 @@ export async function saveDraftAgentSessionOnly(
     .set({ overrides: nextOverrides, updatedAt: new Date() })
     .where(and(eq(careerDrafts.id, current.id), eq(careerDrafts.userId, userId)))
     .run();
+  const updated = await getDraft(userId, draftId);
+  if (!updated) throw new Error('读取更新后的草稿失败');
+  return updated;
+}
+
+/**
+ * Atomically merges only `synthesisScaleId` and/or `pinnedMaterialIds` inside a single synchronous
+ * SQLite transaction so concurrent `holisticPlan`, `edits`, or `revision` updates are never clobbered.
+ */
+export async function updateDraftAgentPrefs(
+  userId: string,
+  draftId: string,
+  patch: {
+    synthesisScaleId?: SynthesisScaleId;
+    pinnedMaterialIds?: string[];
+  },
+): Promise<NonNullable<Awaited<ReturnType<typeof getDraft>>>> {
+  await dbReady;
+  const found = db.transaction((tx: {
+    select: typeof db.select;
+    update: typeof db.update;
+  }) => {
+    const rows = tx
+      .select()
+      .from(careerDrafts)
+      .where(and(eq(careerDrafts.id, draftId), eq(careerDrafts.userId, userId)))
+      .limit(1)
+      .all();
+    const row = rows[0];
+    if (!row) return false;
+    const latestOverrides = (row.overrides ?? {}) as Overrides;
+    const prevSession = latestOverrides.agentSession;
+    const nextScale =
+      patch.synthesisScaleId !== undefined
+        ? patch.synthesisScaleId
+        : (prevSession?.synthesisScaleId ?? latestOverrides.holisticPlan?.synthesisScaleId ?? 'graft');
+    const nextPinned =
+      patch.pinnedMaterialIds !== undefined
+        ? patch.pinnedMaterialIds
+        : (prevSession?.pinnedMaterialIds ?? []);
+
+    const nextSession: ResumeAgentSession = {
+      synthesisScaleId: nextScale,
+      pinnedMaterialIds: nextPinned,
+      ...(prevSession?.activeSnapshotId ? { activeSnapshotId: prevSession.activeSnapshotId } : {}),
+      ...(prevSession?.rollingSummary ? { rollingSummary: prevSession.rollingSummary } : {}),
+      ...(prevSession?.summarizedMessageCount !== undefined
+        ? { summarizedMessageCount: prevSession.summarizedMessageCount }
+        : {}),
+      ...(prevSession?.workingMemory ? { workingMemory: prevSession.workingMemory } : {}),
+      messages: prevSession?.messages ?? [],
+      snapshots: (prevSession?.snapshots ?? []).slice(-15),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const nextOverrides: Overrides = {
+      ...latestOverrides,
+      agentSession: nextSession,
+    };
+
+    tx.update(careerDrafts)
+      .set({ overrides: nextOverrides, updatedAt: new Date() })
+      .where(and(eq(careerDrafts.id, draftId), eq(careerDrafts.userId, userId)))
+      .run();
+    return true;
+  });
+
+  if (!found) {
+    throw Object.assign(new Error('稿件不存在'), { status: 404 });
+  }
   const updated = await getDraft(userId, draftId);
   if (!updated) throw new Error('读取更新后的草稿失败');
   return updated;

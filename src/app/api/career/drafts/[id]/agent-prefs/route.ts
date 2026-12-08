@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { failure, requireUser, unauthorized } from '@/lib/career/http';
-import { DEFAULT_SYNTHESIS_SCALE_ID } from '@/lib/career/optimizer/synthesis-presets';
-import { getDraft, saveDraftAgentSessionOnly } from '@/lib/career/service';
-import type { ResumeAgentSession, SynthesisScaleId } from '@/lib/career/types';
+import { updateDraftAgentPrefs } from '@/lib/career/service';
+import type { SynthesisScaleId } from '@/lib/career/types';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,21 +11,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!userId) return unauthorized();
     const { id } = await params;
 
-    const current = await getDraft(userId, id);
-    if (!current) {
-      return NextResponse.json({ error: '草稿不存在' }, { status: 404 });
-    }
-
     const body = (await request.json().catch(() => ({}))) as {
       synthesisScaleId?: unknown;
       pinnedMaterialIds?: unknown;
     };
 
-    const prev = current.overrides.agentSession;
-    const synthesisScaleId: SynthesisScaleId =
+    const synthesisScaleId: SynthesisScaleId | undefined =
       typeof body.synthesisScaleId === 'string' && body.synthesisScaleId.trim()
-        ? body.synthesisScaleId.trim()
-        : (prev?.synthesisScaleId ?? current.overrides.holisticPlan?.synthesisScaleId ?? DEFAULT_SYNTHESIS_SCALE_ID);
+        ? (body.synthesisScaleId.trim() as SynthesisScaleId)
+        : undefined;
 
     const pinnedMaterialIds = Array.isArray(body.pinnedMaterialIds)
       ? Array.from(
@@ -36,23 +29,13 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
               .map((x) => x.trim()),
           ),
         ).slice(0, 8)
-      : (prev?.pinnedMaterialIds ?? []);
+      : undefined;
 
-    const nextSession: ResumeAgentSession = {
-      synthesisScaleId,
-      pinnedMaterialIds,
-      ...(prev?.activeSnapshotId ? { activeSnapshotId: prev.activeSnapshotId } : {}),
-      ...(prev?.rollingSummary ? { rollingSummary: prev.rollingSummary } : {}),
-      ...(prev?.summarizedMessageCount !== undefined
-        ? { summarizedMessageCount: prev.summarizedMessageCount }
-        : {}),
-      ...(prev?.workingMemory ? { workingMemory: prev.workingMemory } : {}),
-      messages: prev?.messages ?? [],
-      snapshots: prev?.snapshots ?? [],
-      updatedAt: new Date().toISOString(),
-    };
+    const updatedDraft = await updateDraftAgentPrefs(userId, id, {
+      ...(synthesisScaleId !== undefined ? { synthesisScaleId } : {}),
+      ...(pinnedMaterialIds !== undefined ? { pinnedMaterialIds } : {}),
+    });
 
-    const updatedDraft = await saveDraftAgentSessionOnly(userId, id, nextSession);
     return NextResponse.json({
       draft: updatedDraft,
       agentSession: updatedDraft.overrides.agentSession,

@@ -23,7 +23,7 @@ import type {
   PromptWritingGuard,
   ResumeSkeleton,
 } from './types';
-import type { DraftClarification, Fact, Requirement, RewriteDepth } from '../types';
+import type { DraftClarification, Fact, Requirement, RewriteDepth, SynthesisScaleId } from '../types';
 
 function cleanStringArray(raw: unknown, fallback: string[]): string[] {
   if (!Array.isArray(raw)) return [...fallback];
@@ -436,6 +436,50 @@ export function buildWritingGuardPrompt(guard: PromptWritingGuard, rewriteDepth:
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+/**
+ * Tailored de-AI & truth-guard prompt specifically calibrated for Module C holistic synthesis & interactive Agent,
+ * eliminating self-contradictions with `graft` / `reconstruct` and forbidding bracket metric placeholders.
+ */
+export function buildHolisticWritingStylePrompt(
+  guard: PromptWritingGuard,
+  scaleId: SynthesisScaleId = 'graft',
+  ignoreOriginalBullets = false,
+): string {
+  const banned = guard.bannedWords.slice(0, 40).join('、');
+  const verbs = guard.preferredVerbs.slice(0, 24).join('、');
+  const isReconstruct = ignoreOriginalBullets || scaleId === 'reconstruct';
+  const isFaithful = !isReconstruct && scaleId === 'faithful';
+
+  const lines = [
+    isReconstruct
+      ? '去 AI 味与【深度重构】撰写规范（必须严格遵守）：'
+      : isFaithful
+        ? '去 AI 味与【稳健写实】撰写规范（必须严格遵守）：'
+        : '去 AI 味与【进取嫁接】撰写规范（必须严格遵守）：',
+    banned ? `1. 禁用高频 AI 套话与空洞大词：${banned}。` : '',
+    verbs ? `2. 优先使用一线实干具体动词（写出具体单据、规则状态机、异常兜底与验收闸门）：${verbs}。` : '',
+  ];
+
+  if (isFaithful) {
+    lines.push(
+      '3. 在职公司/头衔/时间/教育背景100%锁死；工作要点须忠于原履历职责与已核实数据，不跨界植入未做过的业务模块。',
+      '4. 优先复用原经历和参考素材中的真实量化指标；若确需估算参考值以保证可读性，直接以干净数字写入正文（严禁输出 `[建议核填...]` 方括号占位符）并同步登记到 `metricsToVerify`。',
+    );
+  } else if (isReconstruct) {
+    lines.push(
+      '3. 只锁死个人基本信息、教育背景与工作经历的「真实公司名/头衔/在职时间」硬壳；**严禁保守照抄或仅仅微调底稿旧句式**，必须围绕目标 JD 核心职责从全库素材中彻底重构每段工作重心与项目矩阵！',
+      '4. 严禁将参考资料里的外部竞品公司名或第三方机构名写成候选人自己的就职单位；量化指标优先取自素材实绩，缺省闭环效果可直接采用符合行业常理的参考数值写入正文（严禁输出 `[建议核填...]` 方括号占位符），并逐条登记到 `metricsToVerify` 供用户后续核实修改。',
+    );
+  } else {
+    lines.push(
+      '3. 锁死个人信息、教育背景与真实雇主/时间/头衔硬壳；允许跨素材将高匹配方案架构、规则机制与业务切片嫁接进真实公司工作要点并全新拼接项目经历。',
+      '4. 严禁把外部参考素材里的竞品公司名写成候选人就职公司；合理补充的行业参考量化指标请直接写进正文（严禁输出 `[建议核填...]` 方括号占位符），并全部登记入 `metricsToVerify` 提醒用户核对。',
+    );
+  }
+
+  return lines.filter(Boolean).join('\n');
 }
 
 function buildDirectionBlock(direction?: DirectionContext): string {

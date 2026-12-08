@@ -4,6 +4,8 @@ import * as service from '@/lib/career/service';
 import { resolveUser, getUserIdFromRequest } from '@/lib/auth/helpers';
 import { failure } from '@/lib/career/http';
 
+export const dynamic = 'force-dynamic';
+
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }

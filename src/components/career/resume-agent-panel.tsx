@@ -352,9 +352,9 @@ export function ResumeAgentPanel({
         </div>
 
         {scaleChangedPendingRecompose && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/80 px-2.5 py-1.5 text-[11px] text-sky-950 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50/90 px-2.5 py-2 text-[11px] text-amber-950 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-200">
             <span>
-              已切换尺度为 <strong>【{activeStrategy.name}】</strong>，可立即整份重排，或直接在下方对话微调。
+              已选中新尺度 <strong>【{activeStrategy.name.replace('（推荐）', '')}】</strong>（右侧当前仍为上一尺度旧稿，点击右侧按钮立即按新尺度彻底重排整份简历）。
             </span>
             <div className="flex items-center gap-1.5">
               <Button
@@ -364,7 +364,7 @@ export function ResumeAgentPanel({
                 className="h-6 bg-brand px-2 text-[11px] text-brand-foreground hover:bg-brand-hover"
               >
                 <Sparkles className="mr-1 h-3 w-3" />
-                按新尺度重写整份
+                立即按「{activeStrategy.name.replace('（推荐）', '')}」重写整份
               </Button>
               {onDismissScalePrompt && (
                 <button

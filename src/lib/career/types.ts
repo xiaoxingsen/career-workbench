@@ -386,6 +386,10 @@ export interface SynthesisStrategyDefinition {
   shortLabel: string;
   description: string;
   builtin?: boolean;
+  /** When true, clean recomposes suppress verbatim original bullets & previous drafts so LLMs reconstruct from scratch. */
+  ignoreOriginalBullets?: boolean;
+  /** Maximum number of core reference materials recalled for holistic composition. */
+  maxRecallMaterials?: number;
   workPolicyPrompt: string;
   projectPolicyPrompt: string;
 }

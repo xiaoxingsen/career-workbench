@@ -32,7 +32,7 @@ import { classifyUserIntent } from './agent-intent';
 import { resolveEnabledAgentSkills } from './agent-skills';
 import { readMaterialsDeepDetail, searchMaterialsInPool, type MaterialPoolSearchHit } from './context';
 import { assembleManagedAgentContext } from './context-manager';
-import { buildWritingGuardPrompt, resolveEffectivePromptPack } from './prompts';
+import { buildHolisticWritingStylePrompt, resolveEffectivePromptPack } from './prompts';
 import {
   cleanBulletText,
   parseJsonObjectRobust,
@@ -696,9 +696,7 @@ export async function runResumeAgentTurn(
 
   const currentDraft = await getDraft(input.userId, input.draftId);
   if (!currentDraft) throw Object.assign(new Error('稿件不存在'), { status: 404 });
-  if (input.expectedRevision !== undefined && input.expectedRevision !== currentDraft.revision) {
-    throw Object.assign(new Error('稿件已被其他操作更新，请刷新后再试'), { status: 409 });
-  }
+  const baseDraftRevision = currentDraft.revision;
 
   const [job, master, liveResume] = await Promise.all([
     getJob(input.userId, currentDraft.jobId),
@@ -895,14 +893,18 @@ export async function runResumeAgentTurn(
     const savedDraft = await saveDraftAgentSessionOnly(input.userId, currentDraft.id, nextSession);
     return {
       draft: savedDraft,
-      resume: liveResume,
+      resume: { ...liveResume, revision: savedDraft.revision },
       message: assistantMsg,
       mutatedResume: false,
     };
   }
 
   const pack = await resolveEffectivePromptPack(input.userId);
-  const guardPrompt = buildWritingGuardPrompt(pack.writingGuard, 'elevate');
+  const guardPrompt = buildHolisticWritingStylePrompt(
+    pack.writingGuard,
+    activeStrategy.id,
+    activeStrategy.ignoreOriginalBullets,
+  );
 
   const toolObservations: string[] = [];
   const stepTelemetries: HolisticTelemetrySnapshot[] = [];
@@ -940,7 +942,9 @@ export async function runResumeAgentTurn(
         ? `【自动意图识别结果：${detectedIntent.label} · 禁止改稿】本轮只需查询 RAG / 溯源 / 诊断并给出严谨解答，绝对禁止返回 action="patch_resume"，必须最终返回 action="respond_only"！`
         : detectedIntent.policy === 'propose_with_confirm_button'
           ? `【自动意图识别结果：${detectedIntent.label} · 先出方案不直接覆盖】用户目前处于质疑/试探或审计阶段，请先给出精准诊断与建议方案，并输出 action="respond_only"（可附带 "proposedAction":{"label":"✨ 按此方案执行修改","promptToExecute":"明确的执行改稿指令"} 供用户一键确认）；绝对禁止未经确认擅自返回 action="patch_resume"！`
-          : `【自动意图识别结果：${detectedIntent.label} · 精准改稿模式】请只修改用户要求调整的目标部分（targetScopes=${JSON.stringify(detectedIntent.targetScopes ?? [])}，targetIndex=${detectedIntent.targetIndex ?? '未指定'}），其他已锁定/用户手工编辑段落保持不动，并输出 action="patch_resume"！`;
+          : detectedIntent.category === 'full_recompose'
+            ? `【自动意图识别结果：${detectedIntent.label} · 全盘重构模式】必须遵循当前拼接尺度「${activeStrategy.name}」的边界要求，输出 action="patch_resume"，在保留公司名称/头衔/在职时间/教育背景硬锚点的前提下，全盘重写 summary、skills、全部 workUpdates 及 projectUpdates（mode="replace_all"），严禁只做局部敷衍微调！`
+            : `【自动意图识别结果：${detectedIntent.label} · 精准改稿模式】请只修改用户要求调整的目标部分（targetScopes=${JSON.stringify(detectedIntent.targetScopes ?? [])}，targetIndex=${detectedIntent.targetIndex ?? '未指定'}），其他已锁定/用户手工编辑段落保持不动，并输出 action="patch_resume"！`;
 
     const prompt = [
       `你是「${job.company} · ${job.title}」的专属简历定制 Agent，正在与候选人进行多轮交互。`,
@@ -1275,7 +1279,7 @@ export async function runResumeAgentTurn(
     const savedDraft = await saveDraftAgentSessionOnly(input.userId, currentDraft.id, nextSession);
     return {
       draft: savedDraft,
-      resume: liveResume,
+      resume: { ...liveResume, revision: savedDraft.revision },
       message: assistantMsg,
       mutatedResume: false,
     };
@@ -1343,7 +1347,7 @@ export async function runResumeAgentTurn(
     const savedDraft = await saveDraftAgentSessionOnly(input.userId, currentDraft.id, nextSession);
     return {
       draft: savedDraft,
-      resume: liveResume,
+      resume: { ...liveResume, revision: savedDraft.revision },
       message: assistantMsg,
       mutatedResume: false,
     };
@@ -1455,7 +1459,7 @@ export async function runResumeAgentTurn(
     nextSections: patchApplied.nextSections,
     holisticPlan: nextPlan,
     agentSession: nextSession,
-    expectedRevision: input.expectedRevision,
+    expectedRevision: baseDraftRevision,
   });
 
   const updatedResume = await resumeRepository.findById(updatedDraft.resumeId);
@@ -1465,7 +1469,7 @@ export async function runResumeAgentTurn(
 
   return {
     draft: updatedDraft,
-    resume: updatedResume,
+    resume: { ...updatedResume, revision: updatedDraft.revision },
     message: assistantMsg,
     mutatedResume: true,
   };

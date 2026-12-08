@@ -33,7 +33,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const resume = await resumeRepository.findById(result.draft.resumeId);
     return NextResponse.json({
       draft: result.draft,
-      resume,
+      resume: resume ? { ...resume, revision: result.draft.revision } : null,
       restoredSnapshot: result.restoredSnapshot,
     });
   } catch (error) {

@@ -27,7 +27,7 @@ import type {
 } from '../types';
 import { loadSelectedMaterials, searchMaterialsInPool } from './context';
 import { retrieveVaultRagChunks, type EmbeddingConfig } from './vault-rag';
-import { buildWritingGuardPrompt, resolveEffectivePromptPack } from './prompts';
+import { buildHolisticWritingStylePrompt, resolveEffectivePromptPack } from './prompts';
 import {
   cleanBulletText,
   parseJsonObjectRobust,
@@ -116,18 +116,21 @@ async function selectCoreMaterials(input: {
   pinnedMaterialIds?: string[];
   embeddingConfig?: EmbeddingConfig;
   workAnchors: WorkAnchor[];
+  maxMaterials?: number;
+  isReconstruct?: boolean;
   model?: LanguageModel;
 }): Promise<{ materials: ContextMaterialItem[]; reasonMap: Map<string, string>; ragHitsCount: number }> {
   const reasonMap = new Map<string, string>();
   const queryText = [input.jobTitle, input.jobJd, input.customInstruction].filter(Boolean).join('\n');
+  const maxMaterials = Math.max(4, Math.min(12, input.maxMaterials ?? 8));
 
   if (
     Array.isArray(input.explicitMaterialIds) &&
     input.explicitMaterialIds.length > 0 &&
     input.pinnedMaterialIds === undefined
   ) {
-    const cleanIds = Array.from(new Set(input.explicitMaterialIds.map((x) => x.trim()).filter(Boolean))).slice(0, 8);
-    const loaded = await loadSelectedMaterials(input.userId, cleanIds, 8, {
+    const cleanIds = Array.from(new Set(input.explicitMaterialIds.map((x) => x.trim()).filter(Boolean))).slice(0, maxMaterials);
+    const loaded = await loadSelectedMaterials(input.userId, cleanIds, maxMaterials, {
       queryText,
       maxCharsPerItem: 3200,
     });
@@ -139,7 +142,7 @@ async function selectCoreMaterials(input: {
 
   const cleanPinned = Array.from(
     new Set((input.pinnedMaterialIds ?? []).map((x) => x.trim()).filter(Boolean)),
-  ).slice(0, 8);
+  ).slice(0, maxMaterials);
 
   const [ragRes, poolHits] = await Promise.all([
     retrieveVaultRagChunks({
@@ -148,15 +151,15 @@ async function selectCoreMaterials(input: {
       sourceTypeFilter: 'reference_material',
       pinnedMaterialIds: cleanPinned,
       embeddingConfig: input.embeddingConfig,
-      topK: 16,
-      maxChunksPerSource: 2,
+      topK: input.isReconstruct ? 22 : 16,
+      maxChunksPerSource: input.isReconstruct ? 3 : 2,
     }).catch(() => ({ hits: [], stats: { totalSources: 0, totalChunks: 0, retrievalMode: 'bm25' as const } })),
-    cleanPinned.length < 8
+    cleanPinned.length < maxMaterials
       ? searchMaterialsInPool({
           userId: input.userId,
           query: queryText,
           excludeIds: cleanPinned,
-          topK: 12,
+          topK: input.isReconstruct ? 16 : 12,
         })
       : Promise.resolve([]),
   ]);
@@ -180,11 +183,11 @@ async function selectCoreMaterials(input: {
     return { materials: [], reasonMap, ragHitsCount: 0 };
   }
 
-  const remainingSlots = Math.max(0, 8 - cleanPinned.length);
-  const chosenIds = [...cleanPinned, ...autoIdsMerged.slice(0, remainingSlots)].slice(0, 8);
+  const remainingSlots = Math.max(0, maxMaterials - cleanPinned.length);
+  const chosenIds = [...cleanPinned, ...autoIdsMerged.slice(0, remainingSlots)].slice(0, maxMaterials);
   const hitMap = new Map(poolHits.map((h) => [h.material.id, h]));
 
-  const loaded = await loadSelectedMaterials(input.userId, chosenIds, 8, {
+  const loaded = await loadSelectedMaterials(input.userId, chosenIds, maxMaterials, {
     queryText,
     maxCharsPerItem: 3200,
   });
@@ -268,6 +271,7 @@ function composeLocalFallback(input: {
   materials: ContextMaterialItem[];
   reasonMap: Map<string, string>;
   customInstruction?: string;
+  isReconstruct?: boolean;
 }): {
   strategySummary: string[];
   summary: string;
@@ -282,24 +286,30 @@ function composeLocalFallback(input: {
   const focusMats = verifiedMats.length > 0 ? verifiedMats : input.materials;
 
   const summary =
-    input.existingSummary ||
-    `围绕「${input.jobTitle}」核心职责，具备${jobConcepts.slice(0, 3).join('、') || '复杂业务拆解与产品落地'}实战经验，擅长从真实场景痛点出发推进方案设计、跨团队交付与可验证验收闭环。`;
+    input.isReconstruct || !input.existingSummary
+      ? `围绕「${input.jobTitle}」核心职责，具备${jobConcepts.slice(0, 3).join('、') || '复杂业务拆解与产品落地'}实战经验，擅长从真实场景痛点出发推进方案设计、跨团队交付与可验证验收闭环。`
+      : input.existingSummary;
 
   const skills =
-    input.existingSkills.length > 0
+    !input.isReconstruct && input.existingSkills.length > 0
       ? input.existingSkills
       : [
           `核心产品能力：${jobConcepts.slice(0, 4).join('、') || '需求拆解、PRD设计、状态机与规则边界、跨团队推进'}`,
           `工具与技术栈：${jobSkills.join('、') || '数据分析、原型设计、验收测试与评测集管理'}`,
         ];
 
-  const workExperiences = input.workAnchors.map((anchor) => ({
+  const workExperiences = input.workAnchors.map((anchor, aIdx) => ({
     anchorId: anchor.headerId,
     bullets:
-      anchor.oldBullets.length > 0
+      !input.isReconstruct && anchor.oldBullets.length > 0
         ? anchor.oldBullets.slice(0, 5)
         : [
-            `核心业务推进：负责${anchor.org}核心产品需求拆解、方案评审与跨团队交付上线，保障阶段里程碑稳定达成。`,
+            `核心产品重构：在${anchor.org}围绕「${jobConcepts[aIdx % Math.max(1, jobConcepts.length)] || input.jobTitle}」牵头需求拆解、状态机规则定义与核心流程重构，打通跨团队交付上线链路。`,
+            ...(input.materials[aIdx % Math.max(1, input.materials.length)]
+              ? [
+                  `方案机制落地：吸收《${input.materials[aIdx % input.materials.length].title}》设计方法，建立异常兜底边界与量化验收基线，保障阶段里程碑稳定达成。`,
+                ]
+              : []),
           ],
   }));
 
@@ -357,9 +367,6 @@ export async function composeTailoredResumeForDraft(
 ): Promise<ComposeTailoredResumeResult> {
   let current = await getDraft(input.userId, input.draftId);
   if (!current) throw Object.assign(new Error('稿件不存在'), { status: 404 });
-  if (input.expectedRevision !== undefined && input.expectedRevision !== current.revision) {
-    throw Object.assign(new Error('稿件已被其他操作更新，请刷新后重试'), { status: 409 });
-  }
 
   const [job, latestMaster] = await Promise.all([
     getJob(input.userId, current.jobId),
@@ -405,6 +412,7 @@ export async function composeTailoredResumeForDraft(
     input.synthesisScaleId ?? current.overrides.agentSession?.synthesisScaleId,
     input.customSynthesisStrategy ? [input.customSynthesisStrategy] : undefined,
   );
+  const isReconstruct = Boolean(activeStrategy.ignoreOriginalBullets || activeStrategy.id === 'reconstruct');
   const pinnedIds = Array.from(
     new Set(
       (
@@ -417,7 +425,7 @@ export async function composeTailoredResumeForDraft(
     ),
   );
 
-  // Stage 1: Select Top 5~8 materials from A-library via Personal Vault RAG + pool ranking
+  // Stage 1: Select Top 5~10 materials from A-library via Personal Vault RAG + pool ranking
   const { materials, reasonMap, ragHitsCount } = await selectCoreMaterials({
     userId: input.userId,
     jobTitle: job.title,
@@ -427,6 +435,8 @@ export async function composeTailoredResumeForDraft(
     pinnedMaterialIds: input.pinnedMaterialIds ?? (input.materialIds ? undefined : pinnedIds),
     embeddingConfig: input.embeddingConfig,
     workAnchors,
+    maxMaterials: activeStrategy.maxRecallMaterials ?? 8,
+    isReconstruct,
   });
 
   const initialSelectedMaterials: HolisticSelectedMaterialItem[] = materials.map((m) => ({
@@ -483,11 +493,16 @@ export async function composeTailoredResumeForDraft(
       materials,
       reasonMap,
       customInstruction: input.customInstruction,
+      isReconstruct,
     });
   } else {
     usedModel = true;
     const pack = await resolveEffectivePromptPack(input.userId);
-    const guardPrompt = buildWritingGuardPrompt(pack.writingGuard, 'elevate');
+    const guardPrompt = buildHolisticWritingStylePrompt(
+      pack.writingGuard,
+      activeStrategy.id,
+      activeStrategy.ignoreOriginalBullets,
+    );
     const materialsContext = materials.map((m, idx) => ({
       index: idx + 1,
       id: m.id,
@@ -496,21 +511,53 @@ export async function composeTailoredResumeForDraft(
       domains: m.domains.slice(0, 6),
       excerpt: m.contentSnippet.slice(0, 3000),
     }));
-    const anchorsPayload = workAnchors.map((w) => ({
-      anchorId: w.headerId,
-      company: w.org,
-      role: w.role,
-      period: w.period,
-      originalBullets: w.oldBullets,
-    }));
+    const anchorsPayload = isReconstruct
+      ? workAnchors.map((w) => ({
+          anchorId: w.headerId,
+          company: w.org,
+          role: w.role,
+          period: w.period,
+          businessDomainHint:
+            Array.from(conceptsOf(w.oldBullets.join(' '))).slice(0, 6).join('、') ||
+            (w.oldBullets[0]?.slice(0, 48) ?? ''),
+          instruction: '【深度重构】仅代表该公司所属行业背景，严禁复述底稿原句，请按目标 JD 核心职责彻底重写 3~5 条全新工作要点！',
+        }))
+      : workAnchors.map((w) => ({
+          anchorId: w.headerId,
+          company: w.org,
+          role: w.role,
+          period: w.period,
+          originalBullets: w.oldBullets,
+        }));
 
-    const currentDraftPreview = current.overrides.holisticPlan
-      ? `当前已有草稿核心片段（如用户在下方给出了返工指令，请在此基础上修改）：\n${current.previewText.slice(0, 1800)}`
+    // Only include previous draft snippet when handling explicit incremental tweak instructions;
+    // clean recomposes (especially 深度重构) should reconstruct fresh without previous-draft anchoring bias.
+    const currentDraftPreview =
+      input.customInstruction?.trim() && current.overrides.holisticPlan
+        ? `当前已有草稿核心片段（请结合用户下方的局部返工指令在此基础上调整）：\n${current.previewText.slice(0, 1800)}`
+        : '';
+
+    const candidateSkillKeywords = extractNamedSkills(
+      `${existingSummary}\n${existingSkills.join(' ')}\n${workAnchors.map((w) => w.oldBullets.join(' ')).join('\n')}`,
+    );
+
+    const reconstructChecklist = isReconstruct
+      ? [
+          '【深度重构（Reconstruct）强制执行清单】',
+          '1. 文本重写率必须 >= 85%，严禁复述或仅做同义词替换原工作经历/原项目经历的旧句子；',
+          '2. 先在脑中将目标 JD 拆解为 3~4 个核心胜任力维度，再围绕这些维度为每段真实公司硬壳全新配置工作要点；',
+          '3. 彻底抛弃底稿弱相关旧项目，从召回的 📘/🧩/📙 多源参考资料中全新合成 2~3 段高匹配旗舰项目经历。',
+        ].join('\n')
       : '';
+
+    const legacyBaselineBlock = isReconstruct
+      ? `候选人过往具备的基础工具与技术素养词根（仅作技能基线参考，严禁照抄旧段落）：${candidateSkillKeywords.join('、') || '产品规划、数据分析、跨团队协作'}`
+      : `原简历简介：${existingSummary || '无'}\n原专业技能：${existingSkills.join('；') || '无'}\n原项目经历：${JSON.stringify(existingProjects.slice(0, 4))}`;
 
     const prompt = [
       `你是一位资深求职简历主笔 Agent，正在为候选人面向「${job.company} · ${job.title}」在拼接尺度【${activeStrategy.name}】下撰写整份高匹配定制简历，并输出选材溯源账本与后续微调建议。`,
       guardPrompt,
+      reconstructChecklist,
       '必须严格遵守以下边界与规则：',
       `1. 【硬锚点锁死】基本信息、教育背景、以及每段工作/实习经历的「公司名称、岗位头衔、在职时间」100% 绝对锁死保留（不要修改或编造新公司名），你只需为每个传入的 anchorId 生成其名下工作要点（每段 3~5 条，使用「小标题：正文」结构）。`,
       `2. ${activeStrategy.workPolicyPrompt}`,
@@ -568,7 +615,7 @@ export async function composeTailoredResumeForDraft(
         : '',
       currentDraftPreview,
       `锁死的工作/实习经历锚点：\n${JSON.stringify(anchorsPayload)}`,
-      `原简历简介：${existingSummary || '无'}\n原专业技能：${existingSkills.join('；') || '无'}\n原项目经历：${JSON.stringify(existingProjects.slice(0, 4))}`,
+      legacyBaselineBlock,
       `已选核心 A 库素材（共 ${materialsContext.length} 份，包含亲历底稿📘、业务方案切片🧩与行业参考📙）：\n${JSON.stringify(materialsContext)}`,
     ]
       .filter(Boolean)
@@ -633,6 +680,7 @@ export async function composeTailoredResumeForDraft(
       materials,
       reasonMap,
       customInstruction: input.customInstruction,
+      isReconstruct,
     });
 
     if (!parsed) {

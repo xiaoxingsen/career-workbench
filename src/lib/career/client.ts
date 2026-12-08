@@ -14,6 +14,7 @@ function localHeaders(): Record<string, string> {
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const isForm = init.body instanceof FormData;
   const res = await fetch(path, {
+    cache: 'no-store',
     ...init,
     headers: {
       ...(isForm ? {} : { 'Content-Type': 'application/json' }),
