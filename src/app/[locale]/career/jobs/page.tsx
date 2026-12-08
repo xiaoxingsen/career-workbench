@@ -1,7 +1,7 @@
 'use client';
 
-import { JobsPage } from '@/components/career/jobs-page';
+import { HolisticJobsHub } from '@/components/career/holistic-studio';
 
 export default function Page() {
-  return <JobsPage />;
+  return <HolisticJobsHub />;
 }

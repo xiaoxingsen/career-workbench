@@ -13,6 +13,7 @@ import {
   careerTargetDirections,
 } from '@/lib/db/schema-career';
 import { parseDocx } from './docx';
+import { parsePptxText, parseXlsxText } from './office-extract';
 import { applySkillToDrafts, extractNamedSkills, importLearnedSkill, upsertSkillGrowth } from './growth';
 import { conceptsOf } from './lexicon';
 import {
@@ -1022,11 +1023,19 @@ async function extractTextFromDocumentInput(input: DocumentMaterialUploadInput):
     const text = parsed.lines.map((l) => l.text.trim()).filter(Boolean).join('\n');
     return { text, warnings: parsed.warnings };
   }
+  if (lower.endsWith('.pptx')) {
+    const parsed = parsePptxText(bytes);
+    return { text: parsed.text, warnings: parsed.warnings };
+  }
+  if (lower.endsWith('.xlsx')) {
+    const parsed = parseXlsxText(bytes);
+    return { text: parsed.text, warnings: parsed.warnings };
+  }
   if (/\.(md|markdown|txt)$/i.test(lower) || !extname(lower)) {
     return { text: bytes.toString('utf8').trim(), warnings: [] };
   }
   throw Object.assign(
-    new Error(`暂不支持文件「${name}」，请上传 .docx、文字版 .pdf、.md 或 .txt 文件`),
+    new Error(`暂不支持文件「${name}」，请上传 .docx、文字版 .pdf、.pptx、.xlsx、.md 或 .txt 文件`),
     { status: 400 },
   );
 }

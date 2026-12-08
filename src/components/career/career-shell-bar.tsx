@@ -1,47 +1,43 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { HardDriveDownload, UserCheck2 } from 'lucide-react';
+import { ClipboardList, HardDriveDownload } from 'lucide-react';
 import { Link, usePathname } from '@/i18n/routing';
 import { request } from '@/lib/career/client';
-import type { DeliveryQueueResponse } from '@/lib/career/delivery-types';
 import type { CareerProfileView, MatchLensView } from '@/lib/career/matching/types';
 import { cn } from '@/lib/utils';
+import { ApplicationsDrawer } from './applications-drawer';
 import { BackupRestoreDialog } from './backup-restore-dialog';
 import { CareerProfileDrawer } from './career-profile-drawer';
 import { emitSummaryRefresh } from './use-dirty-guard';
 
-interface NavStageGroup {
-  stage: string;
-  items: Array<{
-    href: string;
-    label: string;
-    match: RegExp;
-    badgeKey?: 'conflicts' | 'queue';
-  }>;
+interface NavStageItem {
+  step: string;
+  href: string;
+  label: string;
+  match: RegExp;
+  badgeKey?: 'conflicts';
 }
 
-const STAGE_GROUPS: NavStageGroup[] = [
+const PRIMARY_NAV: NavStageItem[] = [
   {
-    stage: '底稿',
-    items: [
-      { href: '/career/master', label: '简历底稿', match: /^\/career\/master/, badgeKey: 'conflicts' },
-      { href: '/career/materials', label: '项目素材库', match: /^\/career\/materials/ },
-    ],
+    step: 'A',
+    href: '/career/master',
+    label: '个人资料库',
+    match: /^\/career\/(master|materials)/,
+    badgeKey: 'conflicts',
   },
   {
-    stage: '定制',
-    items: [
-      { href: '/career/discover', label: '搜岗筛选', match: /^\/career\/discover/, badgeKey: 'queue' },
-      { href: '/career/jobs', label: '定制简历', match: /^\/career\/(jobs|new|drafts)/ },
-    ],
+    step: 'B',
+    href: '/career/discover',
+    label: '意向采岗',
+    match: /^\/career\/discover/,
   },
   {
-    stage: '复盘',
-    items: [
-      { href: '/career/applications', label: '投递与面试', match: /^\/career\/applications/ },
-      { href: '/career/growth', label: '短板补学', match: /^\/career\/growth/ },
-    ],
+    step: 'C',
+    href: '/career/jobs',
+    label: 'AI 简历定制',
+    match: /^\/career\/(jobs|new|drafts)/,
   },
 ];
 
@@ -49,21 +45,26 @@ interface MasterSummaryResponse {
   facts?: Array<{ confirmed: boolean; provisional?: boolean; hidden?: boolean }>;
 }
 
+interface AppsSummaryResponse {
+  items?: Array<{ status: string }>;
+}
+
 export function CareerShellBar() {
   const pathname = usePathname();
   const [profile, setProfile] = useState<CareerProfileView | null>(null);
   const [lenses, setLenses] = useState<MatchLensView[]>([]);
   const [conflictCount, setConflictCount] = useState(0);
-  const [queueCount, setQueueCount] = useState(0);
+  const [activeAppCount, setActiveAppCount] = useState(0);
 
   const [profileOpen, setProfileOpen] = useState(false);
   const [profileTab, setProfileTab] = useState<'profile' | 'lenses'>('profile');
+  const [appsOpen, setAppsOpen] = useState(false);
   const [backupOpen, setBackupOpen] = useState(false);
 
   const loadSummary = useCallback(async () => {
-    const [masterRes, queueRes, profileRes, lensesRes] = await Promise.all([
+    const [masterRes, appsRes, profileRes, lensesRes] = await Promise.all([
       request<MasterSummaryResponse | null>('/api/career/master').catch(() => null),
-      request<DeliveryQueueResponse | null>('/api/career/delivery').catch(() => null),
+      request<AppsSummaryResponse | null>('/api/career/applications').catch(() => null),
       request<CareerProfileView | null>('/api/career/profile').catch(() => null),
       request<{ lenses: MatchLensView[] } | null>('/api/career/lenses').catch(() => null),
     ]);
@@ -75,9 +76,8 @@ export function CareerShellBar() {
     } else {
       setConflictCount(0);
     }
-    if (queueRes?.summary) {
-      const s = queueRes.summary;
-      setQueueCount((s.queued ?? 0) + (s.dryRunOk ?? 0) + (s.awaitingConfirm ?? 0) + (s.pausedOrFailed ?? 0));
+    if (appsRes?.items) {
+      setActiveAppCount(appsRes.items.filter((it) => it.status !== 'closed').length);
     }
     if (profileRes) setProfile(profileRes);
     if (lensesRes?.lenses) setLenses(lensesRes.lenses);
@@ -107,88 +107,71 @@ export function CareerShellBar() {
     };
   }, [loadSummary]);
 
-  const primaryDir = profile?.snapshot.activeDirections.find(
-    (d) => d.key === profile.stored.primaryDirectionKey,
-  );
   const defaultLens = lenses.find((l) => l.isDefault) ?? lenses[0];
 
   return (
     <>
       <div className="sticky top-0 z-30 -mx-4 mb-5 border-b border-border bg-background/95 px-4 py-2.5 backdrop-blur">
         <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2.5">
-          <nav
-            aria-label="求职工作台"
-            className="flex flex-wrap items-center gap-2 overflow-x-auto pb-0.5"
-          >
-            {STAGE_GROUPS.map((group, groupIdx) => (
-              <div
-                key={group.stage}
-                className={cn(
-                  'flex items-center gap-1',
-                  groupIdx > 0 && 'border-l border-border/80 pl-2',
-                )}
-              >
-                <span className="hidden px-1 text-[10px] font-medium text-muted-foreground sm:inline">
-                  {group.stage}
-                </span>
-                {group.items.map((item) => {
-                  const active = item.match.test(pathname);
-                  const badge =
-                    item.badgeKey === 'conflicts'
-                      ? conflictCount
-                      : item.badgeKey === 'queue'
-                        ? queueCount
-                        : 0;
-                  return (
-                    <Link
-                      key={item.href}
-                      href={item.href}
+          <nav aria-label="求职工作台三大核心流程" className="flex flex-wrap items-center gap-1.5 overflow-x-auto pb-0.5">
+            {PRIMARY_NAV.map((item, idx) => {
+              const active = item.match.test(pathname);
+              const badge = item.badgeKey === 'conflicts' ? conflictCount : 0;
+              return (
+                <div key={item.href} className="flex items-center gap-1.5">
+                  {idx > 0 && (
+                    <span className="hidden text-xs text-muted-foreground/60 sm:inline">→</span>
+                  )}
+                  <Link
+                    href={item.href}
+                    className={cn(
+                      'inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-sm font-medium whitespace-nowrap transition-colors',
+                      active
+                        ? 'bg-zinc-900 text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-900'
+                        : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+                    )}
+                  >
+                    <span
                       className={cn(
-                        'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium whitespace-nowrap transition-colors',
+                        'inline-flex h-5 w-5 items-center justify-center rounded text-[11px] font-bold',
                         active
-                          ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                          : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+                          ? 'bg-white/20 text-white dark:bg-zinc-900/15 dark:text-zinc-900'
+                          : 'bg-zinc-200/80 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300',
                       )}
                     >
-                      <span>{item.label}</span>
-                      {badge > 0 && (
-                        <span
-                          className={cn(
-                            'rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none',
-                            active
-                              ? 'bg-white/20 text-white dark:bg-zinc-900/20 dark:text-zinc-900'
-                              : item.badgeKey === 'conflicts'
-                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                                : 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300',
-                          )}
-                        >
-                          {badge}
-                        </span>
-                      )}
-                    </Link>
-                  );
-                })}
-              </div>
-            ))}
+                      {item.step}
+                    </span>
+                    <span>{item.label}</span>
+                    {badge > 0 && (
+                      <span
+                        className={cn(
+                          'rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none',
+                          active
+                            ? 'bg-white/20 text-white dark:bg-zinc-900/20 dark:text-zinc-900'
+                            : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
+                        )}
+                      >
+                        {badge}
+                      </span>
+                    )}
+                  </Link>
+                </div>
+              );
+            })}
           </nav>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                setProfileTab('profile');
-                setProfileOpen(true);
-              }}
+              onClick={() => setAppsOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent"
-              title="配置全局职业画像与多维度评分视角"
+              title="打开轻量投递与面试记录抽屉"
             >
-              <UserCheck2 className="h-3.5 w-3.5 text-brand" />
-              <span className="max-w-[140px] truncate">
-                {primaryDir ? primaryDir.name : '设定职业画像'}
-              </span>
-              {defaultLens && (
-                <span className="hidden rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground md:inline">
-                  {defaultLens.name}
+              <ClipboardList className="h-3.5 w-3.5 text-brand" />
+              <span>投递记录</span>
+              {activeAppCount > 0 && (
+                <span className="rounded-full bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-sky-800 dark:bg-sky-950 dark:text-sky-300">
+                  {activeAppCount}
                 </span>
               )}
             </button>
@@ -205,6 +188,14 @@ export function CareerShellBar() {
           </div>
         </div>
       </div>
+
+      <ApplicationsDrawer
+        open={appsOpen}
+        onClose={() => {
+          setAppsOpen(false);
+          void loadSummary();
+        }}
+      />
 
       <CareerProfileDrawer
         open={profileOpen}

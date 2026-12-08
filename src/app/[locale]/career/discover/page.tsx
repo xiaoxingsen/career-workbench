@@ -1,5 +1,5 @@
-import { DiscoverPage } from '@/components/career/discover-page';
+import { IntentDiscoverPage } from '@/components/career/intent-discover-page';
 
 export default function CareerDiscoverRoute() {
-  return <DiscoverPage />;
+  return <IntentDiscoverPage />;
 }

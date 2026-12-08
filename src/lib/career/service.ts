@@ -17,6 +17,7 @@ import { interviewRepository } from '@/lib/db/repositories/interview.repository'
 // reads into 500s. Keeping the export path one `await import()` away means a
 // broken or absent PDF engine degrades exports only — text work keeps working.
 import { parseDocx } from './docx';
+import { parsePptxText, parseXlsxText } from './office-extract';
 import { finalizeFacts, linesFromJson, linesFromText, structureLines } from './structure';
 import { adoptBaseline, canonicalize, eligibleFacts, mergeFacts, reopenDisputed } from './master';
 import { splitRequirements } from './jd';
@@ -182,6 +183,16 @@ export async function readSource(input: ImportInput): Promise<ImportPreview> {
     const parsed = await parsePdf(input.bytes ?? Buffer.alloc(0));
     return finish({ facts: finalizeFacts(structureLines(parsed.lines, name).facts), warnings: parsed.warnings });
   }
+  if (lower.endsWith('.pptx')) {
+    const parsed = parsePptxText(input.bytes ?? Buffer.alloc(0));
+    const lines = linesFromText(parsed.text, name);
+    return finish({ facts: finalizeFacts(structureLines(lines, name).facts), warnings: parsed.warnings });
+  }
+  if (lower.endsWith('.xlsx')) {
+    const parsed = parseXlsxText(input.bytes ?? Buffer.alloc(0));
+    const lines = linesFromText(parsed.text, name);
+    return finish({ facts: finalizeFacts(structureLines(lines, name).facts), warnings: parsed.warnings });
+  }
   if (/\.(md|markdown|txt)$/i.test(lower)) {
     const raw = (input.bytes ?? Buffer.alloc(0)).toString('utf8');
     const lines = linesFromText(raw, name);
@@ -190,7 +201,7 @@ export async function readSource(input: ImportInput): Promise<ImportPreview> {
       : [];
     return finish({ facts: finalizeFacts(structureLines(lines, name).facts), warnings });
   }
-  throw new Error('不支持的文件格式。可导入 .docx、文字版 .pdf、.md/.txt，或直接粘贴文本；旧版 .doc 请先另存为 .docx');
+  throw new Error('不支持的文件格式。可导入 .docx、文字版 .pdf、.pptx、.xlsx、.md/.txt，或直接粘贴文本；旧版 .doc 请先另存为 .docx');
 }
 
 const withTimestamp = (facts: Fact[], modifiedAt?: string): Fact[] =>
@@ -1075,6 +1086,7 @@ export async function reviseDraft(
   draftId: string,
   overrides: Overrides,
   expectedRevision?: number,
+  options?: { replaceOverrides?: boolean },
 ) {
   await dbReady;
   const current = await getDraft(userId, draftId);
@@ -1087,18 +1099,35 @@ export async function reviseDraft(
   const job = await getJob(userId, current.jobId);
   if (!job) throw new Error('岗位不存在');
   const facts = current.facts;
+  const replaceMode = options?.replaceOverrides === true;
   // A sentence the model reworded is kept as an edit of its own, so rebuilding the draft keeps it.
-  const reworded = Object.fromEntries(
-    current.picks.filter((pick) => pick.text !== pick.original).map((pick) => [pick.factId, pick.text]),
-  );
+  const reworded = replaceMode
+    ? {}
+    : Object.fromEntries(
+        current.picks.filter((pick) => pick.text !== pick.original).map((pick) => [pick.factId, pick.text]),
+      );
   const merged: Overrides = {
-    pinned: [...new Set([...(current.overrides.pinned ?? []), ...(overrides.pinned ?? [])])],
-    removed: [...new Set([...(current.overrides.removed ?? []), ...(overrides.removed ?? [])])],
-    edits: { ...reworded, ...current.overrides.edits, ...(overrides.edits ?? {}) },
-    order: overrides.order ?? current.overrides.order,
-    headingEdits: { ...(current.overrides.headingEdits ?? {}), ...(overrides.headingEdits ?? {}) },
+    pinned: replaceMode
+      ? [...new Set(overrides.pinned ?? [])]
+      : [...new Set([...(current.overrides.pinned ?? []), ...(overrides.pinned ?? [])])],
+    removed: replaceMode
+      ? [...new Set(overrides.removed ?? [])]
+      : [...new Set([...(current.overrides.removed ?? []), ...(overrides.removed ?? [])])],
+    edits: replaceMode
+      ? { ...(overrides.edits ?? {}) }
+      : { ...reworded, ...current.overrides.edits, ...(overrides.edits ?? {}) },
+    order: overrides.order ?? (replaceMode ? undefined : current.overrides.order),
+    headingEdits: replaceMode
+      ? { ...(overrides.headingEdits ?? {}) }
+      : { ...(current.overrides.headingEdits ?? {}), ...(overrides.headingEdits ?? {}) },
     proposals: overrides.proposals ?? current.overrides.proposals,
     exportSections: overrides.exportSections ?? current.overrides.exportSections,
+    ...(current.overrides.initialContext || overrides.initialContext
+      ? { initialContext: overrides.initialContext ?? current.overrides.initialContext }
+      : {}),
+    ...(current.overrides.holisticPlan || overrides.holisticPlan
+      ? { holisticPlan: overrides.holisticPlan ?? current.overrides.holisticPlan }
+      : {}),
     ...(current.overrides.clarifications || overrides.clarifications
       ? { clarifications: overrides.clarifications ?? current.overrides.clarifications }
       : {}),
@@ -1133,7 +1162,9 @@ export async function reviseDraft(
     merged.pinned = [...new Set([...(merged.pinned ?? []), ...overrides.unremoved])];
   }
   // Manual sentences are merged by id, so retrying a save cannot add them twice.
-  const addedById = new Map([...(current.overrides.added ?? []), ...(overrides.added ?? [])].map((item) => [item.id, item] as const));
+  const addedById = replaceMode
+    ? new Map((overrides.added ?? []).map((item) => [item.id, item] as const))
+    : new Map([...(current.overrides.added ?? []), ...(overrides.added ?? [])].map((item) => [item.id, item] as const));
   merged.added = [...addedById.values()];
   const automatic = tailor({
     facts,
@@ -1405,6 +1436,83 @@ export async function addExperienceToDraft(
     draft: updatedDraft,
     addedCount: cleanBullets.length,
   };
+}
+
+/** Promotes a liked section/experience from a single job draft into the master resume (A-library). */
+export async function promoteDraftSectionToMaster(
+  userId: string,
+  draftId: string,
+  input: {
+    section: '项目经历' | '工作经历' | '专业技能' | '个人简介';
+    header?: string;
+    targetGroup?: string;
+    bullets: string[];
+  },
+): Promise<{ masterRevision: number; addedCount: number }> {
+  await dbReady;
+  const current = await getDraft(userId, draftId);
+  if (!current) throw Object.assign(new Error('稿件不存在'), { status: 404 });
+
+  const cleanBullets = (input.bullets ?? []).map((b) => b.trim()).filter(Boolean);
+  if (cleanBullets.length === 0) {
+    throw Object.assign(new Error('请至少提供 1 条要收入底稿的要点'), { status: 400 });
+  }
+
+  const latestMaster = await getMaster(userId);
+  const baseRevision = latestMaster?.revision ?? 0;
+  const masterFacts = (latestMaster?.facts ?? []) as Fact[];
+  const existingTexts = new Set(masterFacts.map((f) => `${f.section}::${f.group}::${f.text.trim()}`));
+
+  const items: AppendBatchItem[] = [];
+  if (input.section === '项目经历' || input.section === '工作经历') {
+    const group = (input.targetGroup || input.header || '').trim();
+    if (!group) {
+      throw Object.assign(new Error('请提供经历标题再收入底稿'), { status: 400 });
+    }
+    const headerExists = masterFacts.some(
+      (f) => f.kind === 'header' && f.section === input.section && f.group === group,
+    );
+    if (!headerExists && input.header?.trim()) {
+      items.push({
+        section: input.section,
+        group,
+        kind: 'header',
+        text: input.header.trim(),
+        provisional: false,
+        note: `从岗位定制稿（${current.company}·${current.jobTitle}）收入底稿`,
+      });
+    }
+    for (const b of cleanBullets) {
+      if (existingTexts.has(`${input.section}::${group}::${b}`)) continue;
+      items.push({
+        section: input.section,
+        group,
+        kind: 'bullet',
+        text: b,
+        provisional: false,
+        note: `从岗位定制稿（${current.company}·${current.jobTitle}）收入底稿`,
+      });
+    }
+  } else {
+    for (const b of cleanBullets) {
+      if (existingTexts.has(`${input.section}::${input.section}::${b}`)) continue;
+      items.push({
+        section: input.section,
+        group: input.section,
+        kind: 'bullet',
+        text: b,
+        provisional: false,
+        note: `从岗位定制稿（${current.company}·${current.jobTitle}）收入底稿`,
+      });
+    }
+  }
+
+  if (items.length === 0) {
+    return { masterRevision: baseRevision, addedCount: 0 };
+  }
+
+  const appended = await appendParagraphs(userId, { baseRevision, items });
+  return { masterRevision: appended.revision, addedCount: items.length };
 }
 
 /** Switches the template of a career draft and updates its backing resume atomically. */
@@ -2430,8 +2538,8 @@ export async function syncDraftEditsFromSections(
   if (!draft) return { synced: 0, skipped: 0 };
   const previous = await db.select().from(resumeSections).where(eq(resumeSections.resumeId, resumeId)).orderBy(resumeSections.sortOrder);
   const picks = draft.picks as Pick[];
-  const facts = new Map((draft.facts as Fact[]).map((fact) => [fact.id, fact] as const));
   const overrides = draft.overrides as Overrides;
+  const facts = new Map([...(draft.facts as Fact[]), ...manualFacts(overrides)].map((fact) => [fact.id, fact] as const));
   const result = syncFromSections(previous as ResumeSection[], sections, picks, facts, overrides);
 
   // A manual sentence still visible somewhere stays; one that is gone was deleted.

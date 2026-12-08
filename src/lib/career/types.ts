@@ -371,6 +371,33 @@ export interface Overrides {
     materialIds?: string[];
     fromDiscoveredJobId?: string;
   };
+  /** Holistic AI composition plan snapshot for the A->B->C studio. */
+  holisticPlan?: HolisticPlanSnapshot;
+}
+
+export interface HolisticMetricCheckItem {
+  id: string;
+  section: string;
+  label: string;
+  metricText: string;
+  context: string;
+  sourceType: 'from_material' | 'ai_suggested';
+}
+
+export interface HolisticSelectedMaterialItem {
+  id: string;
+  title: string;
+  positioning: string;
+  usageNote: string;
+}
+
+export interface HolisticPlanSnapshot {
+  generatedAt: string;
+  usedModel: boolean;
+  strategySummary: string[];
+  selectedMaterials: HolisticSelectedMaterialItem[];
+  metricsToVerify: HolisticMetricCheckItem[];
+  customInstruction?: string;
 }
 
 /** One sentence or heading that exists only in this draft. */

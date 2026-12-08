@@ -1,7 +1,5 @@
-'use client';
-
-import { MasterPage } from '@/components/career/master-page';
+import { VaultPage } from '@/components/career/vault-page';
 
 export default function Page() {
-  return <MasterPage />;
+  return <VaultPage />;
 }

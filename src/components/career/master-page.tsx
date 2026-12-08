@@ -120,7 +120,13 @@ function summarizePreview(facts: PreviewFact[]) {
   return { total: active.length, sections: sections.size, groups: groups.size, bullets };
 }
 
-export function MasterPage() {
+export function MasterPage({
+  embeddedInVault = false,
+  refreshSignal = 0,
+}: {
+  embeddedInVault?: boolean;
+  refreshSignal?: number;
+} = {}) {
   const [master, setMaster] = useState<MasterRow | null>(null);
   const [materials, setMaterials] = useState<ReferenceMaterialView[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -203,7 +209,7 @@ export function MasterPage() {
       }
     }
     void load();
-  }, [load]);
+  }, [load, refreshSignal]);
 
   useEffect(() => {
     if (!highlightedFactId || !master?.facts?.length) return;
@@ -538,7 +544,7 @@ export function MasterPage() {
   };
 
   const allThreeStepsReady = visible.some((f) => f.confirmed) && profileConfigured && hasCareerJobs;
-  const showImportSection = importPanelOpen || visible.length === 0 || queue.length > 0;
+  const showImportSection = importPanelOpen || (!embeddedInVault && visible.length === 0) || queue.length > 0;
   const activeSections = SECTIONS.filter(
     (s) => visible.some((f) => f.section === s) || addingSection === s,
   );
@@ -629,6 +635,7 @@ export function MasterPage() {
 
   return (
     <div className="space-y-6">
+      {!embeddedInVault ? (
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
           <h1 className="text-xl font-semibold tracking-tight text-foreground">简历底稿</h1>
@@ -687,6 +694,36 @@ export function MasterPage() {
           </Button>
         </div>
       </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-foreground">① 结构化履历底稿</span>
+            {master && (
+              <>
+                <span className="rounded-full bg-background px-2 py-0.5 text-muted-foreground">共 {visible.length} 条</span>
+                <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                  已确认 {visible.filter((fact) => fact.confirmed).length}
+                </span>
+                {visible.some((fact) => !fact.confirmed || fact.provisional) && (
+                  <span className="rounded-full bg-amber-50 px-2 py-0.5 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                    待核准 {visible.filter((fact) => !fact.confirmed || fact.provisional).length}
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {structuredGroupKeys.length > 0 && (
+              <Button variant="ghost" size="xs" onClick={() => toggleAllGroups(!anyCollapsed)}>
+                {anyCollapsed ? '展开全部' : '收起全部'}
+              </Button>
+            )}
+            <Button size="xs" variant="outline" onClick={() => setExportOpen(true)} disabled={busy || !master}>
+              导出底稿
+            </Button>
+          </div>
+        </div>
+      )}
 
       {error && (
         <Notice tone="error">
@@ -700,7 +737,7 @@ export function MasterPage() {
       )}
       {message && <Notice tone="ok">{message}</Notice>}
 
-      {loaded && !onboardingDismissed && !allThreeStepsReady && (
+      {!embeddedInVault && loaded && !onboardingDismissed && !allThreeStepsReady && (
         <section className="rounded-xl border border-border bg-card p-4 text-card-foreground shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -823,7 +860,7 @@ export function MasterPage() {
           <Button variant="outline" disabled={busy} onClick={() => fileInput.current?.click()}>
             选择文件（可多选）
           </Button>
-          <input ref={fileInput} type="file" multiple accept=".docx,.pdf,.md,.txt" className="hidden" onChange={(event) => void previewFiles(event.target.files)} />
+          <input ref={fileInput} type="file" multiple accept=".docx,.pdf,.pptx,.xlsx,.md,.txt" className="hidden" onChange={(event) => void previewFiles(event.target.files)} />
           <select
             aria-label="材料类型"
             className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
