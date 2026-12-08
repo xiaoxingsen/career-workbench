@@ -214,6 +214,10 @@ function buildFactSnapshot(
   };
 }
 
+export function resolvePrimaryDirectionKey(stored: CareerProfileStored, directions: Awaited<ReturnType<typeof listTargetDirections>>): string {
+  return stored.primaryDirectionKey || (directions.find((d) => d.enabled && d.confirmed) ?? directions.find((d) => d.enabled))?.key || '';
+}
+
 export async function getCareerProfile(userId: string): Promise<CareerProfileView> {
   await dbReady;
   const [settingsRows, latestRevRows, directions, growthRows, materialRows] = await Promise.all([
@@ -251,10 +255,7 @@ export async function getCareerProfile(userId: string): Promise<CareerProfileVie
   const masterRevision = latestRevRows[0]?.revision ?? 0;
 
   const stored = normalizeCareerProfileStored(settingsRows[0]?.careerProfile);
-  if (!stored.primaryDirectionKey) {
-    const primary = directions.find((d) => d.enabled && d.confirmed) ?? directions.find((d) => d.enabled);
-    if (primary) stored.primaryDirectionKey = primary.key;
-  }
+  stored.primaryDirectionKey = resolvePrimaryDirectionKey(stored, directions);
   if (stored.targetSalaryMinK === 0 && typeof settingsRows[0]?.minSalaryK === 'number' && settingsRows[0].minSalaryK > 0) {
     stored.targetSalaryMinK = settingsRows[0].minSalaryK;
   }

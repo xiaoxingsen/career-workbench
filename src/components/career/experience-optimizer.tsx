@@ -1,5 +1,6 @@
 'use client';
 
+import { useOptimizerInputs, useRetainMaster } from './master-retention';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Sparkles, RefreshCw, Check, X, Plus, Layers, ShieldAlert, MessageSquareText, SlidersHorizontal, Download, Upload, Copy } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -9,8 +10,8 @@ import { hasModel, modelHeaders, post, request } from '@/lib/career/client';
 import { BUILTIN_DIRECTION_PRESETS, MATERIAL_ROLE_BADGE, type MaterialPositioning, type TargetDirectionView } from '@/lib/career/materials-types';
 import { REWRITE_DEPTH_PRESETS } from '@/lib/career/optimizer/pm-rubric';
 import type { PromptPackView } from '@/lib/career/optimizer/types';
-import type { Fact, ProposalRiskFlag, RewriteDepth } from '@/lib/career/types';
-import { ContextPickerDrawer, type ContextPickerFactOption } from './context-picker-drawer';
+import type { ProposalRiskFlag, RewriteDepth } from '@/lib/career/types';
+import { ContextPickerDrawer } from './context-picker-drawer';
 
 const DEPTH_KEYS: RewriteDepth[] = ['faithful', 'enrich', 'elevate'];
 
@@ -710,28 +711,6 @@ function usePromptPacksList() {
   return packs;
 }
 
-function useMasterContextFactOptions(excludeText: string): ContextPickerFactOption[] {
-  const [facts, setFacts] = useState<ContextPickerFactOption[]>([]);
-  useEffect(() => {
-    let active = true;
-    request<{ facts?: Fact[] }>('/api/career/master')
-      .then((res) => {
-        if (!active || !Array.isArray(res.facts)) return;
-        const list = res.facts
-          .filter((f) => f.kind === 'bullet' && (f.confirmed || f.provisional) && !f.archived && f.text.trim() !== excludeText.trim())
-          .map((f) => ({ id: f.id, section: f.section, group: f.group, text: f.text }));
-        setFacts(list);
-      })
-      .catch(() => {
-        // ignore if master not initialized
-      });
-    return () => {
-      active = false;
-    };
-  }, [excludeText]);
-  return facts;
-}
-
 export function ExperienceOptimizer({
   text,
   factId,
@@ -757,10 +736,11 @@ export function ExperienceOptimizer({
   onApply: (optimizedText: string) => void | Promise<void>;
   onClose: () => void;
 }) {
+  useRetainMaster();
   const { options, addCustomStyle, updateCustomStyle, removeCustomStyle, exportStylesJson, importStylesJson } = useOptimizeStyles();
   const directions = useTargetDirections();
   const promptPacks = usePromptPacksList();
-  const availableFacts = useMasterContextFactOptions(text);
+  const inputs = useOptimizerInputs(defaultMaterialIds, text);
   const [selectedId, setSelectedId] = useState<string>('natural');
   const [rewriteDepth, setRewriteDepth] = useState<RewriteDepth>('faithful');
   const [promptPackId, setPromptPackId] = useState<string>('');
@@ -769,7 +749,7 @@ export function ExperienceOptimizer({
   const [extraInstruction, setExtraInstruction] = useState('');
   const [includeContext, setIncludeContext] = useState(true);
   const [contextFactIds, setContextFactIds] = useState<string[]>([]);
-  const [materialIds, setMaterialIds] = useState<string[]>(() => defaultMaterialIds ?? []);
+  const { availableFacts, materialIds, setMaterialIds } = inputs;
   const [includeGlobalSkeleton, setIncludeGlobalSkeleton] = useState(true);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -777,6 +757,8 @@ export function ExperienceOptimizer({
   const [error, setError] = useState('');
   const [result, setResult] = useState<OptimizeResponse | null>(null);
   const [lastRunSignature, setLastRunSignature] = useState<string>('');
+  const [runSources, setRunSources] = useState('');
+  const sourceChanged = Boolean(result && runSources !== inputs.signature(result.usedMaterials));
 
   const selectedOption = options.find((item) => item.id === selectedId) ?? options[0];
   const currentSignature = JSON.stringify({
@@ -848,6 +830,7 @@ export function ExperienceOptimizer({
         modelHeaders(),
       );
       setResult(res);
+      setRunSources(inputs.signature(res.usedMaterials));
       setLastRunSignature(runSignature);
     } catch (err) {
       setError(err instanceof Error ? err.message : '优化失败，请检查模型设置');
@@ -917,6 +900,8 @@ export function ExperienceOptimizer({
         <ContextPickerDrawer
           compact
           availableFacts={availableFacts}
+          availableMaterials={inputs.materials}
+          onMaterialUpdated={inputs.refresh}
           selectedFactIds={contextFactIds}
           onChangeFactIds={setContextFactIds}
           selectedMaterialIds={materialIds}
@@ -938,9 +923,9 @@ export function ExperienceOptimizer({
         directionId={directionId}
         deepReview={deepReview}
         loading={loading}
-        disabled={applying}
+        disabled={applying || !inputs.ready}
         hasResult={Boolean(result)}
-        settingsChanged={settingsChanged}
+        settingsChanged={settingsChanged || sourceChanged}
         onSelect={setSelectedId}
         onChangeExtra={setExtraInstruction}
         onChangeDirection={setDirectionId}
@@ -959,6 +944,7 @@ export function ExperienceOptimizer({
         </div>
       )}
 
+      {sourceChanged && <p role="status" className="mt-2 text-xs text-amber-700">母简历或引用素材已更新，请按当前设置重新生成后再采用。</p>}
       {result && (
         <div className="mt-2.5 space-y-2 rounded-lg border border-zinc-200 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-950">
           <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
@@ -1077,7 +1063,7 @@ export function ExperienceOptimizer({
                   <Button
                     type="button"
                     size="xs"
-                    disabled={applying}
+                    disabled={applying || !inputs.ready || sourceChanged}
                     onClick={async () => {
                       setApplying(true);
                       try {
@@ -1096,7 +1082,7 @@ export function ExperienceOptimizer({
               <Button
                 type="button"
                 size="xs"
-                disabled={applying}
+                disabled={applying || !inputs.ready || sourceChanged}
                 onClick={async () => {
                   setApplying(true);
                   try {
@@ -1156,10 +1142,11 @@ export function ExperienceGroupOptimizer({
   onApplyBatch: (updates: Array<{ id: string; text: string }>) => Promise<void>;
   onClose: () => void;
 }) {
+  useRetainMaster();
   const { options, addCustomStyle, updateCustomStyle, removeCustomStyle, exportStylesJson, importStylesJson } = useOptimizeStyles();
   const directions = useTargetDirections();
   const promptPacks = usePromptPacksList();
-  const availableFacts = useMasterContextFactOptions('');
+  const inputs = useOptimizerInputs(defaultMaterialIds);
   const [selectedId, setSelectedId] = useState<string>('natural');
   const [rewriteDepth, setRewriteDepth] = useState<RewriteDepth>('faithful');
   const [promptPackId, setPromptPackId] = useState<string>('');
@@ -1167,7 +1154,7 @@ export function ExperienceGroupOptimizer({
   const [deepReview, setDeepReview] = useState(false);
   const [extraInstruction, setExtraInstruction] = useState('');
   const [contextFactIds, setContextFactIds] = useState<string[]>([]);
-  const [materialIds, setMaterialIds] = useState<string[]>(() => defaultMaterialIds ?? []);
+  const { availableFacts, materialIds, setMaterialIds } = inputs;
   const [includeGlobalSkeleton, setIncludeGlobalSkeleton] = useState(true);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -1175,6 +1162,8 @@ export function ExperienceGroupOptimizer({
   const [error, setError] = useState('');
   const [result, setResult] = useState<GroupOptimizeResponse | null>(null);
   const [lastRunSignature, setLastRunSignature] = useState<string>('');
+  const [runSources, setRunSources] = useState('');
+  const sourceChanged = Boolean(result && runSources !== inputs.signature(result.usedMaterials));
   const [checked, setChecked] = useState<Record<string, boolean>>({});
 
   const selectedOption = options.find((item) => item.id === selectedId) ?? options[0];
@@ -1246,6 +1235,7 @@ export function ExperienceGroupOptimizer({
         modelHeaders(),
       );
       setResult(res);
+      setRunSources(inputs.signature(res.usedMaterials));
       setLastRunSignature(runSignature);
       const nextChecked: Record<string, boolean> = {};
       for (const item of res.items) {
@@ -1313,6 +1303,8 @@ export function ExperienceGroupOptimizer({
         <ContextPickerDrawer
           compact
           availableFacts={availableFacts}
+          availableMaterials={inputs.materials}
+          onMaterialUpdated={inputs.refresh}
           selectedFactIds={contextFactIds}
           onChangeFactIds={setContextFactIds}
           selectedMaterialIds={materialIds}
@@ -1334,9 +1326,9 @@ export function ExperienceGroupOptimizer({
         directionId={directionId}
         deepReview={deepReview}
         loading={loading}
-        disabled={applying}
+        disabled={applying || !inputs.ready}
         hasResult={Boolean(result)}
-        settingsChanged={settingsChanged}
+        settingsChanged={settingsChanged || sourceChanged}
         onSelect={setSelectedId}
         onChangeExtra={setExtraInstruction}
         onChangeDirection={setDirectionId}
@@ -1355,6 +1347,7 @@ export function ExperienceGroupOptimizer({
         </div>
       )}
 
+      {sourceChanged && <p role="status" className="mt-2 text-xs text-amber-700">母简历或引用素材已更新，请按当前设置重新生成后再采用。</p>}
       {result && (
         <div className="mt-3 space-y-2.5">
           {result.reviewerCritique && (
@@ -1475,7 +1468,7 @@ export function ExperienceGroupOptimizer({
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={applying || pickedUpdates.length === 0}
+                  disabled={applying || !inputs.ready || sourceChanged || pickedUpdates.length === 0}
                   onClick={async () => {
                     try {
                       await navigator.clipboard.writeText(pickedUpdates.map((u) => u.text).join('\n'));
@@ -1493,7 +1486,7 @@ export function ExperienceGroupOptimizer({
                   <Button
                     type="button"
                     size="xs"
-                    disabled={applying || pickedUpdates.length === 0}
+                    disabled={applying || !inputs.ready || sourceChanged || pickedUpdates.length === 0}
                     onClick={async () => {
                       setApplying(true);
                       try {
@@ -1512,7 +1505,7 @@ export function ExperienceGroupOptimizer({
               <Button
                 type="button"
                 size="xs"
-                disabled={applying || pickedUpdates.length === 0}
+                disabled={applying || !inputs.ready || sourceChanged || pickedUpdates.length === 0}
                 onClick={async () => {
                   setApplying(true);
                   try {

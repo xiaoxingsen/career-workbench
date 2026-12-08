@@ -30,15 +30,21 @@ function resolveSafeReturnTarget(): { href: string; label: string } {
   return { href: '/career/jobs', label: '← 返回 C · 定制列表' };
 }
 
-export function DraftPage({ draftId }: { draftId: string }) {
+export interface DraftPageProps {
+  draftId: string;
+  active: boolean;
+  onRetain: (id: string, keep: boolean) => void;
+}
+
+export function DraftPage({ draftId, active, onRetain }: DraftPageProps) {
   const [backTarget, setBackTarget] = useState<{ href: string; label: string }>({
     href: '/career/jobs',
     label: '← 返回 C · 定制列表',
   });
 
   useEffect(() => {
-    setBackTarget(resolveSafeReturnTarget());
-  }, []);
+    if (active) setBackTarget(resolveSafeReturnTarget());
+  }, [active]);
 
   return (
     <div className="space-y-4">
@@ -48,7 +54,7 @@ export function DraftPage({ draftId }: { draftId: string }) {
       >
         {backTarget.label}
       </Link>
-      <HolisticStudio draftId={draftId} />
+      <HolisticStudio draftId={draftId} active={active} onRetain={onRetain} />
     </div>
   );
 }

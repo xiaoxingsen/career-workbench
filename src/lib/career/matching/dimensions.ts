@@ -19,6 +19,14 @@ export interface ScoringContext {
   learningSkills: string[];
 }
 
+export function prepareScoringMaterials(materials: ReferenceMaterialView[]) {
+  return materials.filter((m) => m.status !== 'archived').map((material) => {
+    const text = `${material.title} ${material.summary} ${material.pmTracks.join(' ')} ${material.domains.join(' ')} ${material.learningNotes}`;
+    return { material, normalizedText: normalize(text), concepts: Array.from(conceptsOf(text)) };
+  });
+}
+type PreparedMaterials = ReturnType<typeof prepareScoringMaterials>;
+
 export interface ScoredDimensionsResult {
   dimensions: JobDimensionScore[];
   compositeScore: number;
@@ -40,7 +48,7 @@ export interface DimensionScorer {
   id: MatchDimensionId;
   label: string;
   isPotentialOnly: boolean;
-  score: (job: DiscoveredJobView, ctx: ScoringContext) => {
+  score: (job: DiscoveredJobView, ctx: ScoringContext, materials?: PreparedMaterials) => {
     score: number;
     summary: string;
     highlights: string[];
@@ -55,7 +63,10 @@ function clampScore(v: number): number {
 }
 
 function textHits(haystack: string, keywords: string[]): string[] {
-  const norm = normalize(haystack);
+  return normalizedTextHits(normalize(haystack), keywords);
+}
+
+function normalizedTextHits(norm: string, keywords: string[]): string[] {
   const hits: string[] = [];
   for (const kw of keywords) {
     const clean = kw.trim();
@@ -176,18 +187,15 @@ const materialPotentialScorer: DimensionScorer = {
   id: 'material_potential',
   label: '参考素材与成长潜力',
   isPotentialOnly: true,
-  score: (job, ctx) => {
-    const activeMaterials = ctx.materials.filter((m) => m.status !== 'archived');
+  score: (job, ctx, materials = prepareScoringMaterials(ctx.materials)) => {
     const missing = job.missingSkills ?? [];
     const jobText = `${job.title} ${job.jd} ${missing.join(' ')}`;
     const jobConcepts = new Set(conceptsOf(jobText));
 
-    const scoredMaterials = activeMaterials
-      .map((m) => {
-        const hay = `${m.title} ${m.summary} ${m.pmTracks.join(' ')} ${m.domains.join(' ')} ${m.learningNotes}`;
-        const matConcepts = [...conceptsOf(hay)];
-        const overlap = matConcepts.filter((c) => jobConcepts.has(c));
-        const missingHits = textHits(hay, missing);
+    const scoredMaterials = materials
+      .map(({ material: m, normalizedText, concepts }) => {
+        const overlap = concepts.filter((c) => jobConcepts.has(c));
+        const missingHits = normalizedTextHits(normalizedText, missing);
         let pts = overlap.length * 8 + missingHits.length * 14 + Math.round((m.valueScore ?? 50) * 0.25);
         if (m.status === 'learning' || m.status === 'shortlisted') pts += 10;
         if (m.positioning === 'portfolio_case' || m.positioning === 'domain_study') pts += 8;
@@ -388,6 +396,7 @@ export const DIMENSION_SCORERS: DimensionScorer[] = [
 export function scoreJobWithContext(
   job: DiscoveredJobView,
   ctx: ScoringContext,
+  materials?: PreparedMaterials,
 ): ScoredDimensionsResult {
   const weights = ctx.lens.weights;
   const totalWeight =
@@ -404,7 +413,7 @@ export function scoreJobWithContext(
   let recommendedMaterials: ScoredDimensionsResult['recommendedMaterials'] = [];
 
   for (const scorer of DIMENSION_SCORERS) {
-    const raw = scorer.score(job, ctx);
+    const raw = scorer.score(job, ctx, materials);
     const weight = weights[scorer.id] ?? 0;
     const contribution = Math.round(((raw.score * weight) / totalWeight) * 10) / 10;
     weightedSum += (raw.score * weight) / totalWeight;

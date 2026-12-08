@@ -13,6 +13,7 @@ export async function GET(request: NextRequest) {
       sourceGroup: sp.get('sourceGroup') ?? undefined,
       status: sp.get('status') ?? undefined,
       limit: sp.get('limit') ? Number(sp.get('limit')) : undefined,
+      includeLinked: sp.get('includeLinked') === '1',
       offset: sp.get('offset') ? Number(sp.get('offset')) : undefined,
     });
     return NextResponse.json(data);

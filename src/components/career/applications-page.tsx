@@ -105,16 +105,12 @@ export function ApplicationsPage() {
     try {
       const res = await request<ApplicationsResponse>('/api/career/applications');
       setData(res);
-      if (!selectedJobId && res.jobs.length > 0) {
-        setSelectedJobId(res.jobs[0].jobId);
-        // Never auto-select latestFinalId unless the user explicitly chooses/confirms attachment
-        setSelectedFinalId('');
-      }
+      setSelectedJobId((selected) => selected || res.jobs[0]?.jobId || '');
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载投递台账失败');
     }
-  }, [selectedJobId]);
+  }, []);
 
   useEffect(() => {
     void load();

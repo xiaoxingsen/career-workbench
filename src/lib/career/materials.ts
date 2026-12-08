@@ -845,6 +845,7 @@ export async function listReferenceMaterials(
     status?: string;
     limit?: number;
     offset?: number;
+    includeLinked?: boolean;
   } = {},
 ): Promise<MaterialsListResponse> {
   await dbReady;
@@ -888,8 +889,13 @@ export async function listReferenceMaterials(
   const limit = Math.max(1, Math.min(200, Number(query.limit ?? 40)));
   const offset = Math.max(0, Number(query.offset ?? 0));
 
+  const items = filtered.slice(offset, offset + limit);
+  const pageIds = new Set(items.map((m) => m.id));
   return {
-    items: filtered.slice(offset, offset + limit),
+    items,
+    ...(query.includeLinked ? {
+      linkedOutsidePage: all.filter((m) => !pageIds.has(m.id) && (m.linkedGroups.length > 0 || m.linkedFactIds.length > 0)),
+    } : {}),
     total: filtered.length,
     stats: {
       total: all.length,

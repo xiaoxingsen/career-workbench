@@ -10,7 +10,7 @@ function isInteractiveControl(target: EventTarget | null): boolean {
   return false;
 }
 
-export function useDragMultiSelect(orderedIds: string[]) {
+export function useDragMultiSelect(orderedIds: string[], enabled = true) {
   const [rawSelected, setRawSelected] = useState<Set<string>>(() => new Set());
   const [isDragging, setIsDragging] = useState(false);
 
@@ -51,6 +51,7 @@ export function useDragMultiSelect(orderedIds: string[]) {
   }, []);
 
   useEffect(() => {
+    if (!enabled) return;
     const onPointerUp = () => {
       if (dragStateRef.current?.active) {
         setIsDragging(false);
@@ -67,11 +68,12 @@ export function useDragMultiSelect(orderedIds: string[]) {
     window.addEventListener('pointercancel', onPointerUp);
     window.addEventListener('keydown', onKeyDown);
     return () => {
+      onPointerUp();
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, []);
+  }, [enabled]);
 
   const toggleOne = useCallback(
     (id: string, shiftKey = false) => {

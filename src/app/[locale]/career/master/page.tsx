@@ -1,5 +1,4 @@
-import { VaultPage } from '@/components/career/vault-page';
-
 export default function Page() {
-  return <VaultPage />;
+  // The career layout owns the vault while a resume suggestion is in progress.
+  return null;
 }

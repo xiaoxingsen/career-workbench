@@ -1,6 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import type { NavigationSummary } from '@/lib/career/navigation';
 import { ClipboardList, HardDriveDownload } from 'lucide-react';
 import { Link, usePathname } from '@/i18n/routing';
 import { request } from '@/lib/career/client';
@@ -41,77 +43,55 @@ const PRIMARY_NAV: NavStageItem[] = [
   },
 ];
 
-interface MasterSummaryResponse {
-  facts?: Array<{ confirmed: boolean; provisional?: boolean; hidden?: boolean }>;
-}
-
-interface AppsSummaryResponse {
-  items?: Array<{ status: string }>;
-}
-
-export function CareerShellBar() {
+export function CareerShellBar({ summary }: { summary: NavigationSummary | null }) {
   const pathname = usePathname();
   const [profile, setProfile] = useState<CareerProfileView | null>(null);
   const [lenses, setLenses] = useState<MatchLensView[]>([]);
-  const [conflictCount, setConflictCount] = useState(0);
-  const [activeAppCount, setActiveAppCount] = useState(0);
+  const conflictCount = summary?.pendingFacts ?? 0;
+  const activeAppCount = summary?.activeApplications ?? 0;
 
   const [profileOpen, setProfileOpen] = useState(false);
   const [profileTab, setProfileTab] = useState<'profile' | 'lenses'>('profile');
   const [appsOpen, setAppsOpen] = useState(false);
   const [backupOpen, setBackupOpen] = useState(false);
 
-  const loadSummary = useCallback(async () => {
-    const [masterRes, appsRes, profileRes, lensesRes] = await Promise.all([
-      request<MasterSummaryResponse | null>('/api/career/master').catch(() => null),
-      request<AppsSummaryResponse | null>('/api/career/applications').catch(() => null),
-      request<CareerProfileView | null>('/api/career/profile').catch(() => null),
-      request<{ lenses: MatchLensView[] } | null>('/api/career/lenses').catch(() => null),
-    ]);
-    if (masterRes?.facts) {
-      const pending = masterRes.facts.filter(
-        (f) => !f.hidden && (!f.confirmed || f.provisional),
-      ).length;
-      setConflictCount(pending);
-    } else {
-      setConflictCount(0);
+  const profileRequest = useRef(0);
+  const loadProfile = useCallback(async (openTab?: 'profile' | 'lenses') => {
+    const sequence = ++profileRequest.current;
+    try {
+      const [loadedProfile, loadedLenses] = await Promise.all([
+        request<CareerProfileView>('/api/career/profile'),
+        request<{ lenses: MatchLensView[] }>('/api/career/lenses'),
+      ]);
+      if (sequence !== profileRequest.current) return;
+      setProfile(loadedProfile);
+      setLenses(loadedLenses.lenses);
+      if (openTab) {
+        setProfileTab(openTab);
+        setProfileOpen(true);
+      }
+    } catch (err) {
+      if (sequence === profileRequest.current) toast.error(err instanceof Error ? err.message : '读取职业画像失败，请重试');
     }
-    if (appsRes?.items) {
-      setActiveAppCount(appsRes.items.filter((it) => it.status !== 'closed').length);
-    }
-    if (profileRes) setProfile(profileRes);
-    if (lensesRes?.lenses) setLenses(lensesRes.lenses);
   }, []);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      void loadSummary();
-    }, 0);
-    return () => clearTimeout(timer);
-  }, [loadSummary, pathname]);
-
-  useEffect(() => {
-    const handleRefresh = () => {
-      void loadSummary();
-    };
     const handleOpenProfile = (event: Event) => {
       const custom = event as CustomEvent<{ tab?: 'profile' | 'lenses' }>;
-      setProfileTab(custom.detail?.tab ?? 'profile');
-      setProfileOpen(true);
+      void loadProfile(custom.detail?.tab ?? 'profile');
     };
-    window.addEventListener('cw:summary-refresh', handleRefresh);
     window.addEventListener('cw:open-profile', handleOpenProfile);
     return () => {
-      window.removeEventListener('cw:summary-refresh', handleRefresh);
       window.removeEventListener('cw:open-profile', handleOpenProfile);
+      profileRequest.current += 1;
     };
-  }, [loadSummary]);
+  }, [loadProfile]);
 
   const defaultLens = lenses.find((l) => l.isDefault) ?? lenses[0];
 
   return (
     <>
-      <div className="sticky top-0 z-30 -mx-4 mb-5 border-b border-border bg-background/95 px-4 py-2.5 backdrop-blur">
+      <div className="sticky top-14 z-30 -mx-4 mb-5 border-b border-border bg-background/95 px-4 py-2.5 backdrop-blur">
         <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2.5">
           <nav aria-label="求职工作台三大核心流程" className="flex flex-wrap items-center gap-1.5 overflow-x-auto pb-0.5">
             {PRIMARY_NAV.map((item, idx) => {
@@ -193,7 +173,7 @@ export function CareerShellBar() {
         open={appsOpen}
         onClose={() => {
           setAppsOpen(false);
-          void loadSummary();
+          emitSummaryRefresh();
         }}
       />
 
@@ -205,7 +185,7 @@ export function CareerShellBar() {
         lenses={lenses}
         activeLensId={defaultLens?.id}
         onRefresh={async () => {
-          await loadSummary();
+          await loadProfile();
         }}
         onSaved={() => {
           emitSummaryRefresh();

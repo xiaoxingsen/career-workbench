@@ -21,6 +21,7 @@ import { MaterialExperienceModal } from './material-experience-modal';
 import { SectionAdder } from './section-adder';
 import { emitOpenProfileDrawer, emitSummaryRefresh, useDirtyForm } from './use-dirty-guard';
 import { useDragMultiSelect } from './use-drag-select';
+import { OptimizerSources } from './master-retention';
 import { MasterSkeleton } from './workbench-skeletons';
 import { EDITED_NOTE } from '@/lib/career/types';
 import { patch, post, put, request } from '@/lib/career/client';
@@ -120,13 +121,12 @@ function summarizePreview(facts: PreviewFact[]) {
   return { total: active.length, sections: sections.size, groups: groups.size, bullets };
 }
 
-export function MasterPage({
-  embeddedInVault = false,
-  refreshSignal = 0,
-}: {
-  embeddedInVault?: boolean;
-  refreshSignal?: number;
-} = {}) {
+export function MasterPage({ active, embeddedInVault, profileConfigured, hasCareerJobs }: {
+  active: boolean;
+  embeddedInVault: boolean;
+  profileConfigured: boolean;
+  hasCareerJobs: boolean;
+}) {
   const [master, setMaster] = useState<MasterRow | null>(null);
   const [materials, setMaterials] = useState<ReferenceMaterialView[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -144,8 +144,6 @@ export function MasterPage({
   const [batchMaterialOpen, setBatchMaterialOpen] = useState(false);
   const [autoBindGroup, setAutoBindGroup] = useState<string | null | undefined>(undefined);
   const [derivingDir, setDerivingDir] = useState(false);
-  const [profileConfigured, setProfileConfigured] = useState(false);
-  const [hasCareerJobs, setHasCareerJobs] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [highlightedFactId, setHighlightedFactId] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -156,44 +154,45 @@ export function MasterPage({
   const [context, setContext] = useState<'resume' | 'project'>('resume');
   const [provisionalLatest, setProvisionalLatest] = useState(true);
 
+  const [sourcesReady, setSourcesReady] = useState(false);
+  const loadSequence = useRef(0);
   const load = useCallback(async () => {
+    const sequence = ++loadSequence.current;
+    setSourcesReady(false);
     try {
-      const [masterData, summaryData, profileData, materialsData] = await Promise.all([
+      const [masterData, materialsData] = await Promise.all([
         request<MasterRow | null>('/api/career/master'),
-        request<{ jobs?: number; discoveredJobs?: number }>('/api/career/master/export?summary=1').catch(() => null),
-        request<{ stored: { headline?: string; primaryDirectionKey?: string; preferredCities?: string[] } }>('/api/career/profile').catch(() => null),
-        request<MaterialsListResponse>('/api/career/materials?limit=200').catch(() => null),
+        request<MaterialsListResponse>('/api/career/materials?limit=200&includeLinked=1').catch(() => null),
       ]);
+      if (sequence !== loadSequence.current) return;
       setMaster(masterData ?? null);
       if (materialsData?.items) {
-        setMaterials(materialsData.items);
+        setMaterials([...materialsData.items, ...(materialsData.linkedOutsidePage ?? [])]);
+        setSourcesReady(true);
       }
-      if (summaryData) {
-        setHasCareerJobs((summaryData.jobs ?? 0) > 0 || (summaryData.discoveredJobs ?? 0) > 0);
-      }
-      if (profileData?.stored) {
-        const s = profileData.stored;
-        setProfileConfigured(
-          Boolean(s.headline?.trim() || s.primaryDirectionKey?.trim() || (s.preferredCities?.length ?? 0) > 0),
-        );
-      }
-      setError('');
+      setError(materialsData ? '' : '素材读取失败，可刷新后继续采用优化建议。');
     } catch (err) {
-      setError(err instanceof Error ? err.message : '读取母简历失败');
+      if (sequence === loadSequence.current) setError(err instanceof Error ? err.message : '读取母简历失败');
     } finally {
-      setLoaded(true);
+      if (sequence === loadSequence.current) setLoaded(true);
     }
   }, []);
 
   useEffect(() => {
-    const onRefresh = () => {
-      void load();
+    if (!active) return;
+    const onRefresh = (event: Event) => {
+      if (!(event as CustomEvent<{ masterReloaded?: boolean }>).detail?.masterReloaded) void load();
     };
     window.addEventListener('cw:summary-refresh', onRefresh);
-    return () => window.removeEventListener('cw:summary-refresh', onRefresh);
-  }, [load]);
+    return () => {
+      window.removeEventListener('cw:summary-refresh', onRefresh);
+      ++loadSequence.current;
+      setSourcesReady(false);
+    };
+  }, [active, load]);
 
   useEffect(() => {
+    if (!active) return;
     try {
       if (localStorage.getItem('cw_onboarding_dismissed') === '1') {
         setOnboardingDismissed(true);
@@ -209,10 +208,10 @@ export function MasterPage({
       }
     }
     void load();
-  }, [load, refreshSignal]);
+  }, [active, load]);
 
   useEffect(() => {
-    if (!highlightedFactId || !master?.facts?.length) return;
+    if (!active || !highlightedFactId || !master?.facts?.length) return;
     const target = master.facts.find((f) => f.id === highlightedFactId);
     if (!target) return;
     const groupKey = `${target.section}::${target.group}`;
@@ -222,7 +221,7 @@ export function MasterPage({
       el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }, 120);
     return () => clearTimeout(timer);
-  }, [highlightedFactId, master?.facts]);
+  }, [active, highlightedFactId, master?.facts]);
 
   const save = async (facts: Fact[], note: string, silentToast = false) => {
     if (!master) return;
@@ -231,7 +230,7 @@ export function MasterPage({
     try {
       await put('/api/career/master', { baseRevision: master.revision, facts, note });
       await load();
-      emitSummaryRefresh();
+      emitSummaryRefresh({ masterReloaded: true });
       if (!silentToast && note) toast.success(note);
     } catch (err) {
       const e = err as Error & { status?: number };
@@ -301,7 +300,7 @@ export function MasterPage({
         note: defenseTip ? `3档升维待核准 · ${defenseTip.slice(0, 60)}` : '3档升维待核准变体',
       });
       await load();
-      emitSummaryRefresh();
+      emitSummaryRefresh({ masterReloaded: true });
       toast.success('已存为待核准变体（未覆盖原确认句）');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存待核准变体失败');
@@ -330,7 +329,7 @@ export function MasterPage({
         })),
       });
       await load();
-      emitSummaryRefresh();
+      emitSummaryRefresh({ masterReloaded: true });
       toast.success(`已存入 ${updates.length} 条待核准变体（未覆盖原确认句）`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '批量保存待核准变体失败');
@@ -448,7 +447,7 @@ export function MasterPage({
       setPasted('');
       setImportPanelOpen(false);
       await load();
-      emitSummaryRefresh();
+      emitSummaryRefresh({ masterReloaded: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '导入失败';
       setError(msg);
@@ -464,7 +463,7 @@ export function MasterPage({
     () => visible.filter((f) => f.kind === 'bullet' && f.section !== '基本信息').map((f) => f.id),
     [visible],
   );
-  const dragSelect = useDragMultiSelect(visibleBulletIds);
+  const dragSelect = useDragMultiSelect(visibleBulletIds, active);
   const openConflicts = master?.conflicts.filter((conflict) => !conflict.chosenFactId) ?? [];
   const settled = master?.conflicts.filter((conflict) => conflict.chosenFactId) ?? [];
 
@@ -477,6 +476,10 @@ export function MasterPage({
     }
     return [...keys];
   }, [visible]);
+
+  const optimizerSources = useMemo(() => ({
+    revision: master?.revision ?? 0, facts: master?.facts ?? [], materials, ready: active && sourcesReady, refresh: load,
+  }), [master, materials, active, sourcesReady, load]);
 
   if (!loaded) {
     return <MasterSkeleton />;
@@ -514,7 +517,7 @@ export function MasterPage({
             note: `撤销批量隐藏 ${ids.length} 条`,
           });
           await load();
-          emitSummaryRefresh();
+          emitSummaryRefresh({ masterReloaded: true });
           toast.success(`已恢复显示 ${ids.length} 条要点`);
         },
       },
@@ -571,7 +574,7 @@ export function MasterPage({
             note: `撤销隐藏：${fact.text.slice(0, 24)}`,
           });
           await load();
-          emitSummaryRefresh();
+          emitSummaryRefresh({ masterReloaded: true });
           toast.success('已恢复显示该段落');
         },
       },
@@ -622,7 +625,6 @@ export function MasterPage({
       const res = await post<{ summary: string }>('/api/career/directions', {
         action: 'auto_derive',
       });
-      setProfileConfigured(true);
       setMessage(res.summary);
       toast.success(res.summary);
       emitSummaryRefresh();
@@ -634,6 +636,7 @@ export function MasterPage({
   };
 
   return (
+    <OptimizerSources.Provider value={optimizerSources}>
     <div className="space-y-6">
       {!embeddedInVault ? (
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -728,7 +731,7 @@ export function MasterPage({
       {error && (
         <Notice tone="error">
           {error}
-          {error.includes('另一次保存') && (
+          {(!sourcesReady || error.includes('另一次保存')) && (
             <Button variant="outline" size="xs" className="ml-2" onClick={() => void load()}>
               载入最新版本
             </Button>
@@ -1253,7 +1256,7 @@ export function MasterPage({
                       getDragRowProps={dragSelect.getRowProps}
                       onAdded={async () => {
                         await load();
-                        emitSummaryRefresh();
+                        emitSummaryRefresh({ masterReloaded: true });
                       }}
                       onToggleConfirm={(fact) => void change(fact.id, { confirmed: !fact.confirmed, provisional: false }, fact.confirmed ? `标为待核实：${fact.text.slice(0, 30)}` : `确认段落：${fact.text.slice(0, 30)}`)}
                       onHide={(fact) => void hideFactWithUndo(fact)}
@@ -1330,7 +1333,7 @@ export function MasterPage({
           setMessage(msg);
           toast.success(msg);
           await load();
-          emitSummaryRefresh();
+          emitSummaryRefresh({ masterReloaded: true });
         }}
       />
 
@@ -1342,10 +1345,11 @@ export function MasterPage({
           setMessage(msg);
           toast.success(msg);
           await load();
-          emitSummaryRefresh();
+          emitSummaryRefresh({ masterReloaded: true });
         }}
       />
     </div>
+    </OptimizerSources.Provider>
   );
 }
 
@@ -1525,7 +1529,7 @@ function BasicInfoGrid(props: { facts: Fact[] } & RowCommonProps) {
     <div className="grid gap-2 sm:grid-cols-2">
       {props.facts.map((fact) => (
         <div key={fact.id} className="rounded-lg border border-zinc-200 bg-white px-3 py-2 dark:border-zinc-800 dark:bg-zinc-950">
-          <FactRow fact={fact} siblingBullets={[]} {...props} />
+          <FactRow fact={fact} {...props} />
         </div>
       ))}
     </div>
@@ -1548,7 +1552,7 @@ function FlatFactList(props: { facts: Fact[] } & RowCommonProps) {
             <FactRow
               fact={fact}
               bulletNumber={fact.kind === 'bullet' ? idx + 1 : undefined}
-              siblingBullets={props.facts.filter((f) => f.id !== fact.id && f.kind === 'bullet').map((f) => f.text)}
+              siblingFacts={props.facts}
               {...props}
             />
           </div>
@@ -1675,6 +1679,7 @@ function ExperienceCard(
     (m) => m.positioning === 'domain_study' || m.positioning === 'portfolio_case',
   ).length;
   const filteredMaterials = useMemo(() => {
+    if (!linkingMaterials) return [];
     const q = matFilter.trim().toLowerCase();
     const sorted = [...materials].sort((a, b) => {
       const aBound = a.linkedGroups.includes(bucket.group) ? 0 : 1;
@@ -1689,7 +1694,7 @@ function ExperienceCard(
         m.sourceGroup.toLowerCase().includes(q) ||
         m.summary.toLowerCase().includes(q),
     );
-  }, [materials, bucket.group, matFilter]);
+  }, [linkingMaterials, materials, bucket.group, matFilter]);
 
   const unconfirmedCount = [...bucket.headers, ...bucket.bullets].filter((f) => !f.confirmed || f.provisional).length;
 
@@ -1732,7 +1737,7 @@ function ExperienceCard(
               {bucket.headers.length > 0 ? (
                 <div className="space-y-1">
                   {bucket.headers.map((header) => (
-                    <FactRow key={header.id} fact={header} siblingBullets={[]} {...props} />
+                    <FactRow key={header.id} fact={header} {...props} />
                   ))}
                 </div>
               ) : (
@@ -1889,6 +1894,7 @@ function ExperienceCard(
 
       {!collapsed && groupOptimizing && bucket.bullets.length > 0 && (
         <ExperienceGroupOptimizer
+          key={JSON.stringify(bucket.bullets.map(({ id, text }) => [id, text]))}
           section={section}
           group={bucket.group}
           bullets={bucket.bullets.map((b) => ({ id: b.id, text: b.text }))}
@@ -1918,7 +1924,7 @@ function ExperienceCard(
                   fact={bullet}
                   bulletNumber={idx + 1}
                   previousBullet={idx > 0 ? bucket.bullets[idx - 1] : undefined}
-                  siblingBullets={bucket.bullets.filter((other) => other.id !== bullet.id).map((other) => other.text)}
+                  siblingFacts={bucket.bullets}
                   onMergePrevious={props.onMergePrevious}
                   expanded={props.expanded}
                   edit={props.edit}
@@ -1971,7 +1977,7 @@ function FactRow({
   fact,
   bulletNumber,
   previousBullet,
-  siblingBullets = [],
+  siblingFacts = [],
   materials = [],
   onToggleFactMaterial,
   onSaveProvisional,
@@ -1990,21 +1996,20 @@ function FactRow({
   fact: Fact;
   bulletNumber?: number;
   previousBullet?: Fact;
-  siblingBullets?: string[];
+  siblingFacts?: Fact[];
   onMergePrevious?: (previous: Fact, current: Fact) => Promise<void>;
 } & RowCommonProps) {
   const [saving, setSaving] = useState(false);
   const [optimizing, setOptimizing] = useState(false);
   const [linkingFactMat, setLinkingFactMat] = useState(false);
   const boundFactMaterials = useMemo(
-    () =>
-      materials.filter(
-        (m) =>
-          m.linkedFactIds.includes(fact.id) ||
-          m.linkedFactId === fact.id ||
-          m.linkedGroups.includes(fact.group),
-      ),
-    [materials, fact.id, fact.group],
+    () => {
+      if (!optimizing) return [];
+      return materials.filter((m) =>
+        m.linkedFactIds.includes(fact.id) || m.linkedFactId === fact.id || m.linkedGroups.includes(fact.group),
+      );
+    },
+    [optimizing, materials, fact.id, fact.group],
   );
   const explicitFactOnlyCount = useMemo(
     () => materials.filter((m) => m.linkedFactIds.includes(fact.id) || m.linkedFactId === fact.id).length,
@@ -2061,11 +2066,12 @@ function FactRow({
           </div>
           {optimizing && (
             <ExperienceOptimizer
+              key={fact.text}
               text={edit!.text}
               factId={fact.id}
               section={fact.section}
               group={fact.group}
-              siblingBullets={siblingBullets}
+              siblingBullets={siblingFacts.filter((f) => f.id !== fact.id && f.kind === 'bullet').map((f) => f.text)}
               defaultMaterialIds={boundFactMaterials.map((m) => m.id)}
               isMasterContext
               onSaveProvisional={
@@ -2205,11 +2211,12 @@ function FactRow({
           )}
           {optimizing && (
             <ExperienceOptimizer
+              key={fact.text}
               text={fact.text}
               factId={fact.id}
               section={fact.section}
               group={fact.group}
-              siblingBullets={siblingBullets}
+              siblingBullets={siblingFacts.filter((f) => f.id !== fact.id && f.kind === 'bullet').map((f) => f.text)}
               defaultMaterialIds={boundFactMaterials.map((m) => m.id)}
               isMasterContext
               onSaveProvisional={

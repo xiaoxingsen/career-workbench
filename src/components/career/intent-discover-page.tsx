@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban,
   Bookmark,
@@ -352,8 +352,9 @@ export function IntentDiscoverPage() {
     return Array.from(set);
   }, [data?.items]);
 
+  const deferredSearch = useDeferredValue(searchQuery);
   const filteredItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     const list = (data?.items ?? []).filter((item) => {
       if (statusFilter === 'active' && item.status === 'ignored') return false;
       if (statusFilter === 'shortlisted' && item.status !== 'shortlisted') return false;
@@ -412,7 +413,7 @@ export function IntentDiscoverPage() {
     queueActiveHrOnly,
     queueHideFiltered,
     queueSortBy,
-    searchQuery,
+    deferredSearch,
   ]);
 
   const selectedJob = useMemo<DiscoveredJobView | null>(

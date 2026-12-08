@@ -352,6 +352,8 @@ export interface MaterialRecommendation {
 }
 
 export interface MaterialsListResponse {
+  /** Materials bound to resume facts or groups outside the requested page. */
+  linkedOutsidePage?: ReferenceMaterialView[];
   items: ReferenceMaterialView[];
   total: number;
   stats: {

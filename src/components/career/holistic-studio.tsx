@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { DraftPageProps } from './draft-page';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -108,19 +109,18 @@ export function HolisticJobsHub() {
     void load();
   }, [load]);
 
+  const byJob = useMemo(() => {
+    const byId = new Map<string, JobSummaryRow>(jobs.map((job) => [job.id, { job, drafts: [], finals: [] }]));
+    for (const draft of drafts) byId.get(draft.jobId)?.drafts.push(draft);
+    for (const final of finals) byId.get(final.jobId)?.finals.push(final);
+    return Array.from(byId.values());
+  }, [jobs, drafts, finals]);
+  const search = useDeferredValue(query);
   const rows = useMemo<JobSummaryRow[]>(() => {
-    const q = query.trim().toLowerCase();
-    return jobs
-      .map((job) => ({
-        job,
-        drafts: drafts.filter((d) => d.jobId === job.id),
-        finals: finals.filter((f) => f.jobId === job.id),
-      }))
-      .filter(({ job }) => {
-        if (!q) return true;
-        return `${job.company} ${job.title} ${job.jd}`.toLowerCase().includes(q);
-      });
-  }, [jobs, drafts, finals, query]);
+    const q = search.trim().toLowerCase();
+    if (!q) return byJob;
+    return byJob.filter(({ job }) => `${job.company} ${job.title} ${job.jd}`.toLowerCase().includes(q));
+  }, [byJob, search]);
 
   const createQuickTailor = async () => {
     if (!form.title.trim() || !form.jd.trim()) {
@@ -322,7 +322,7 @@ export function HolisticJobsHub() {
   );
 }
 
-export function HolisticStudio({ draftId }: { draftId: string }) {
+export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [draft, setDraft] = useState<DraftDetail | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [resume, setResume] = useState<Resume | null>(null);
@@ -346,6 +346,11 @@ export function HolisticStudio({ draftId }: { draftId: string }) {
   const [applyOpen, setApplyOpen] = useState(false);
   const [applyFinalId, setApplyFinalId] = useState<string | null>(null);
   const [promotedKeys, setPromotedKeys] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    // A successful composition is persisted. Keep a background error until its owner sees it.
+    if (composing || active || !error) onRetain(draftId, composing);
+  }, [active, composing, draftId, error, onRetain]);
 
   const autoComposeTriggeredRef = useRef(false);
   const latestRevisionRef = useRef<number>(0);
@@ -446,9 +451,10 @@ export function HolisticStudio({ draftId }: { draftId: string }) {
   );
 
   useEffect(() => {
+    let current = true;
     void loadAll().then((loaded) => {
       if (
-        loaded &&
+        current && loaded &&
         !loaded.overrides?.holisticPlan &&
         !autoComposeTriggeredRef.current &&
         hasModel()
@@ -457,6 +463,7 @@ export function HolisticStudio({ draftId }: { draftId: string }) {
         void runCompose({ silentAuto: true });
       }
     });
+    return () => { current = false; };
   }, [loadAll, runCompose]);
 
   const saveResumeSections = async (nextSections: ResumeSection[], successMsg?: string) => {

@@ -37,9 +37,9 @@ export function useDirtyForm(formKey: string, isDirty: boolean): void {
   }, [formKey, isDirty, setKeyDirty]);
 }
 
-export function emitSummaryRefresh(): void {
+export function emitSummaryRefresh(detail?: { masterReloaded: boolean }): void {
   if (typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent('cw:summary-refresh'));
+  window.dispatchEvent(new CustomEvent('cw:summary-refresh', { detail }));
 }
 
 export function emitOpenProfileDrawer(tab: 'profile' | 'lenses' = 'profile'): void {

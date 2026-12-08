@@ -31,7 +31,6 @@ import {
   type ReferenceMaterialView,
 } from '@/lib/career/materials-types';
 import { classifyVaultFile, type VaultUploadRole } from '@/lib/career/vault-classify';
-import type { Fact } from '@/lib/career/types';
 
 interface QueuedVaultFile {
   id: string;
@@ -76,10 +75,15 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function VaultPage() {
+export function VaultPage({ active, keepEditor, masterFactCount, profileConfigured, hasCareerJobs }: {
+  active: boolean;
+  keepEditor: boolean;
+  masterFactCount: number;
+  profileConfigured: boolean;
+  hasCareerJobs: boolean;
+}) {
   const [zone, setZone] = useState<'all' | 'master' | 'materials'>('all');
   const [refreshSignal, setRefreshSignal] = useState(0);
-  const [masterFactCount, setMasterFactCount] = useState<number>(0);
 
   // Materials pool state
   const [pool, setPool] = useState<MaterialsListResponse | null>(null);
@@ -115,44 +119,44 @@ export function VaultPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (!active) return;
     const sp = new URLSearchParams(window.location.search);
     const z = sp.get('zone');
     if (z === 'materials' || z === 'master' || z === 'all') {
       setZone(z);
     }
-  }, []);
+  }, [active]);
 
-  const loadMasterCount = useCallback(async () => {
-    try {
-      const res = await request<{ facts?: Fact[] } | null>('/api/career/master');
-      const active = (res?.facts ?? []).filter((f) => !f.archived);
-      setMasterFactCount(active.length);
-    } catch {
-      // ignore
-    }
-  }, []);
+  const [search, setSearch] = useState('');
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(poolSearch.trim()), 160);
+    return () => clearTimeout(timer);
+  }, [poolSearch]);
 
-  const loadPool = useCallback(async () => {
+  const poolSequence = useRef(0);
+  const loadPool = useCallback(async (signal?: AbortSignal) => {
+    const sequence = ++poolSequence.current;
     setLoadingPool(true);
     try {
       const sp = new URLSearchParams();
-      if (poolSearch.trim()) sp.set('search', poolSearch.trim());
+      if (search) sp.set('search', search);
       sp.set('limit', '60');
       sp.set('offset', String(poolOffset));
-      const res = await request<MaterialsListResponse>(`/api/career/materials?${sp.toString()}`);
-      setPool(res);
+      const res = await request<MaterialsListResponse>(`/api/career/materials?${sp.toString()}`, { signal });
+      if (sequence === poolSequence.current && !signal?.aborted) setPool(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载素材库失败');
+      if (sequence === poolSequence.current && !signal?.aborted) setError(err instanceof Error ? err.message : '加载素材库失败');
     } finally {
-      setLoadingPool(false);
+      if (sequence === poolSequence.current && !signal?.aborted) setLoadingPool(false);
     }
-  }, [poolSearch, poolOffset]);
+  }, [search, poolOffset]);
 
   useEffect(() => {
-    void loadMasterCount();
-    void loadPool();
-  }, [loadMasterCount, loadPool, refreshSignal]);
+    if (!active) return;
+    const controller = new AbortController();
+    void loadPool(controller.signal);
+    return () => controller.abort();
+  }, [active, loadPool, refreshSignal]);
 
   const enqueueFiles = useCallback(async (fileList: FileList | File[]) => {
     const incoming = Array.from(fileList);
@@ -712,8 +716,11 @@ export function VaultPage() {
       </div>
 
       {/* Zone 1: Structured Master Resume */}
-      {(zone === 'all' || zone === 'master') && (
-        <MasterPage embeddedInVault refreshSignal={refreshSignal} />
+      {(zone !== 'materials' || keepEditor) && (
+        <div hidden={zone === 'materials'} inert={zone === 'materials'}>
+          <MasterPage embeddedInVault active={active && zone !== 'materials'}
+            profileConfigured={profileConfigured} hasCareerJobs={hasCareerJobs} />
+        </div>
       )}
 
       {/* Zone 2: Unified Materials Pool */}

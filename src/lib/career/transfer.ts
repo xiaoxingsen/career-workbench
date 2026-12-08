@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import { db, dbReady } from '@/lib/db';
 import {
   careerApplications,
@@ -628,55 +628,35 @@ export function bundleFilename(iso = new Date().toISOString()): string {
 export async function getWorkbenchCounts(userId: string): Promise<BundleCounts> {
   await dbReady;
   const [
-    revisionRows,
-    jobRows,
-    draftRows,
-    finalRows,
-    appRows,
-    growthRows,
-    discoveredRows,
-    settingsRows,
-    queueRows,
-    directionRows,
-    materialRows,
-    promptPackRows,
-    matchLensRows,
+    latest, revisions, jobs, drafts, finals, applications, skillsGrowth, discoveredJobs, shortlistedJobs,
+    deliveryQueue, targetDirections, customDirections, referenceMaterials, promptPacks, customPromptPacks,
+    matchLenses, customMatchLenses, settings,
   ] = await Promise.all([
-    db.select({ revision: careerMasterRevisions.revision, facts: careerMasterRevisions.facts }).from(careerMasterRevisions).where(eq(careerMasterRevisions.userId, userId)).orderBy(asc(careerMasterRevisions.revision)),
-    db.select({ id: careerJobs.id }).from(careerJobs).where(eq(careerJobs.userId, userId)),
-    db.select({ id: careerDrafts.id }).from(careerDrafts).where(eq(careerDrafts.userId, userId)),
-    db.select({ id: careerFinals.id }).from(careerFinals).where(eq(careerFinals.userId, userId)),
-    db.select({ id: careerApplications.id }).from(careerApplications).where(eq(careerApplications.userId, userId)),
-    db.select({ id: careerSkillsGrowth.id }).from(careerSkillsGrowth).where(eq(careerSkillsGrowth.userId, userId)),
-    db.select({ status: careerDiscoveredJobs.status }).from(careerDiscoveredJobs).where(eq(careerDiscoveredJobs.userId, userId)),
-    db.select({ id: careerDiscoverySettings.id }).from(careerDiscoverySettings).where(eq(careerDiscoverySettings.userId, userId)).limit(1),
-    db.select({ id: careerDeliveryQueue.id }).from(careerDeliveryQueue).where(eq(careerDeliveryQueue.userId, userId)),
-    db.select({ builtin: careerTargetDirections.builtin }).from(careerTargetDirections).where(eq(careerTargetDirections.userId, userId)),
-    db.select({ id: careerReferenceMaterials.id }).from(careerReferenceMaterials).where(eq(careerReferenceMaterials.userId, userId)),
-    db.select({ builtin: careerPromptPacks.builtin }).from(careerPromptPacks).where(eq(careerPromptPacks.userId, userId)),
-    db.select({ isBuiltin: careerMatchLenses.isBuiltin }).from(careerMatchLenses).where(eq(careerMatchLenses.userId, userId)),
+    db.select({ facts: careerMasterRevisions.facts }).from(careerMasterRevisions)
+      .where(eq(careerMasterRevisions.userId, userId)).orderBy(desc(careerMasterRevisions.revision)).limit(1),
+    db.$count(careerMasterRevisions, eq(careerMasterRevisions.userId, userId)),
+    db.$count(careerJobs, eq(careerJobs.userId, userId)),
+    db.$count(careerDrafts, eq(careerDrafts.userId, userId)),
+    db.$count(careerFinals, eq(careerFinals.userId, userId)),
+    db.$count(careerApplications, eq(careerApplications.userId, userId)),
+    db.$count(careerSkillsGrowth, eq(careerSkillsGrowth.userId, userId)),
+    db.$count(careerDiscoveredJobs, eq(careerDiscoveredJobs.userId, userId)),
+    db.$count(careerDiscoveredJobs, and(eq(careerDiscoveredJobs.userId, userId), eq(careerDiscoveredJobs.status, 'shortlisted'))),
+    db.$count(careerDeliveryQueue, eq(careerDeliveryQueue.userId, userId)),
+    db.$count(careerTargetDirections, eq(careerTargetDirections.userId, userId)),
+    db.$count(careerTargetDirections, and(eq(careerTargetDirections.userId, userId), eq(careerTargetDirections.builtin, false))),
+    db.$count(careerReferenceMaterials, eq(careerReferenceMaterials.userId, userId)),
+    db.$count(careerPromptPacks, eq(careerPromptPacks.userId, userId)),
+    db.$count(careerPromptPacks, and(eq(careerPromptPacks.userId, userId), eq(careerPromptPacks.builtin, false))),
+    db.$count(careerMatchLenses, eq(careerMatchLenses.userId, userId)),
+    db.$count(careerMatchLenses, and(eq(careerMatchLenses.userId, userId), eq(careerMatchLenses.isBuiltin, false))),
+    db.$count(careerDiscoverySettings, eq(careerDiscoverySettings.userId, userId)),
   ]);
-
-  const latestFacts = (revisionRows[revisionRows.length - 1]?.facts as Fact[] | undefined) ?? [];
   return {
-    revisions: revisionRows.length,
-    facts: latestFacts.length,
-    jobs: jobRows.length,
-    drafts: draftRows.length,
-    finals: finalRows.length,
-    applications: appRows.length,
-    skillsGrowth: growthRows.length,
-    discoveredJobs: discoveredRows.length,
-    shortlistedJobs: (discoveredRows as Array<{ status: string }>).filter((d) => d.status === 'shortlisted').length,
-    deliveryQueue: queueRows.length,
-    targetDirections: directionRows.length,
-    customDirections: (directionRows as Array<{ builtin: boolean }>).filter((d) => !d.builtin).length,
-    referenceMaterials: materialRows.length,
-    promptPacks: promptPackRows.length,
-    customPromptPacks: (promptPackRows as Array<{ builtin: boolean }>).filter((p) => !p.builtin).length,
-    matchLenses: matchLensRows.length,
-    customMatchLenses: (matchLensRows as Array<{ isBuiltin: boolean }>).filter((l) => !l.isBuiltin).length,
-    hasDiscoverySettings: settingsRows.length > 0,
+    revisions, facts: Array.isArray(latest[0]?.facts) ? latest[0].facts.length : 0,
+    jobs, drafts, finals, applications, skillsGrowth, discoveredJobs, shortlistedJobs,
+    deliveryQueue, targetDirections, customDirections, referenceMaterials, promptPacks, customPromptPacks,
+    matchLenses, customMatchLenses, hasDiscoverySettings: settings > 0,
   };
 }
 

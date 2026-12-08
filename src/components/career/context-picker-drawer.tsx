@@ -22,6 +22,8 @@ export interface ContextPickerFactOption {
 interface ContextPickerDrawerProps {
   /** Available confirmed bullets from master resume to optionally mount as read-only context */
   availableFacts?: ContextPickerFactOption[];
+  availableMaterials?: ReferenceMaterialView[];
+  onMaterialUpdated?: () => Promise<void>;
   selectedFactIds: string[];
   onChangeFactIds: (ids: string[]) => void;
   selectedMaterialIds: string[];
@@ -39,36 +41,36 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
   const [open, setOpen] = useState(false);
   const [materials, setMaterials] = useState<ReferenceMaterialView[]>([]);
   const [recMap, setRecMap] = useState<Record<string, { matchScore: number; reason: string }>>({});
-  const [matsLoaded, setMatsLoaded] = useState(false);
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [previewing, setPreviewing] = useState(false);
   const [previewData, setPreviewData] = useState<{ text: string; chars: number; packName?: string } | null>(null);
   const [inspectMaterial, setInspectMaterial] = useState<ReferenceMaterialView | null>(null);
 
+  const hasAvailableMaterials = props.availableMaterials !== undefined;
   useEffect(() => {
-    if (!open || matsLoaded) return;
-    const matReq = request<{ items: ReferenceMaterialView[] }>('/api/career/materials?limit=60');
+    const key = props.jobId ?? '';
+    if (!open || loadedFor === key || (hasAvailableMaterials && !props.jobId)) return;
+    let current = true;
+    const matReq = hasAvailableMaterials ? Promise.resolve(null)
+      : request<{ items: ReferenceMaterialView[] }>('/api/career/materials?limit=60');
     const recReq = props.jobId
       ? request<{ recommendations?: MaterialRecommendation[] }>(
           `/api/career/materials/recommend?jobId=${encodeURIComponent(props.jobId)}&limit=12`,
         ).catch(() => null)
       : Promise.resolve(null);
-
-    Promise.all([matReq, recReq])
-      .then(([res, recRes]) => {
-        setMaterials((res.items ?? []).filter((m) => m.status !== 'archived'));
-        const nextRec: Record<string, { matchScore: number; reason: string }> = {};
-        for (const r of recRes?.recommendations ?? []) {
-          nextRec[r.material.id] = {
-            matchScore: r.matchScore,
-            reason: r.matchReasons[0] ?? '贴合目标岗位',
-          };
-        }
-        setRecMap(nextRec);
-        setMatsLoaded(true);
-      })
-      .catch(() => setMatsLoaded(true));
-  }, [open, matsLoaded, props.jobId]);
+    Promise.all([matReq, recReq]).then(([res, recRes]) => {
+      if (!current) return;
+      if (res) setMaterials(res.items ?? []);
+      const nextRec: Record<string, { matchScore: number; reason: string }> = {};
+      for (const r of recRes?.recommendations ?? []) {
+        nextRec[r.material.id] = { matchScore: r.matchScore, reason: r.matchReasons[0] ?? '贴合目标岗位' };
+      }
+      setRecMap(nextRec);
+      setLoadedFor(key);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [open, loadedFor, props.jobId, hasAvailableMaterials]);
 
   const toggleFact = (id: string) => {
     if (props.selectedFactIds.includes(id)) {
@@ -87,8 +89,9 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
   };
 
   const filteredMats = useMemo(() => {
+    if (!open) return [];
     const q = search.trim().toLowerCase();
-    const sorted = [...materials].sort((a, b) => {
+    const sorted = (props.availableMaterials ?? materials).filter((m) => m.status !== 'archived').sort((a, b) => {
       const aRec = recMap[a.id]?.matchScore ?? 0;
       const bRec = recMap[b.id]?.matchScore ?? 0;
       if (aRec !== bRec) return bRec - aRec;
@@ -101,7 +104,7 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
     return sorted.filter((m) =>
       `${m.title} ${m.summary} ${m.category} ${m.domains.join(' ')}`.toLowerCase().includes(q),
     );
-  }, [materials, recMap, props.selectedMaterialIds, search]);
+  }, [open, materials, props.availableMaterials, recMap, props.selectedMaterialIds, search]);
 
   const topRecommendedIds = useMemo(
     () =>
@@ -320,6 +323,7 @@ export function ContextPickerDrawer(props: ContextPickerDrawerProps) {
         onClose={() => setInspectMaterial(null)}
         onUpdated={(updated) => {
           setInspectMaterial(updated);
+          if (props.onMaterialUpdated) void props.onMaterialUpdated();
           setMaterials((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
         }}
       />

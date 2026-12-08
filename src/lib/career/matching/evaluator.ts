@@ -13,7 +13,7 @@ import { listTargetDirections } from '../materials';
 import { getDirectionEvidenceGuide, type ReferenceMaterialView } from '../materials-types';
 import { DE_AI_WRITING_RULES, wrapUntrustedJd } from '../model';
 import type { Fact } from '../types';
-import { scoreJobWithContext, type ScoringContext } from './dimensions';
+import { prepareScoringMaterials, scoreJobWithContext, type ScoringContext } from './dimensions';
 import { getMatchLens } from './lenses';
 import { getCareerProfile } from './profile';
 import {
@@ -152,8 +152,9 @@ export function evaluateJobsWithLens(
   };
   const points: DiscoveryVisualSummary['points'] = [];
 
+  const materials = jobs.length ? prepareScoringMaterials(ctx.materials) : [];
   const evaluated = jobs.map((job) => {
-    const scored = scoreJobWithContext(job, ctx);
+    const scored = scoreJobWithContext(job, ctx, materials);
     const persistedReview = readPersistedAiReview(job.sourceMeta);
     const staleReasons = persistedReview ? detectAiReviewStaleness(persistedReview, ctx) : [];
     const aiReview: JobAiSemanticReview | null = persistedReview
