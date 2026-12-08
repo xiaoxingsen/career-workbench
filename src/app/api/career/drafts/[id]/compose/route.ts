@@ -6,6 +6,7 @@ import {
   type HolisticComposeProgressEvent,
 } from '@/lib/career/optimizer/holistic-composer';
 import type { CustomModelPricingOverride } from '@/lib/career/optimizer/telemetry';
+import { extractEmbeddingConfigFromRequest } from '@/lib/career/optimizer/vault-rag';
 import type { SynthesisScaleId, SynthesisStrategyDefinition } from '@/lib/career/types';
 
 export const dynamic = 'force-dynamic';
@@ -74,6 +75,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined;
     const allowLocalFallback = body.allowLocalFallback === true;
     const customPricing = parseCustomPricing(body.customPricing);
+    const embeddingConfig = extractEmbeddingConfigFromRequest(request);
     const modelMeta = hasConfiguredModel
       ? { provider: config.provider, modelId: config.model, baseURL: config.baseURL }
       : undefined;
@@ -108,6 +110,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
               pinnedMaterialIds,
               synthesisScaleId,
               customSynthesisStrategy,
+              embeddingConfig,
               customInstruction,
               expectedRevision,
               allowLocalFallback,
@@ -159,6 +162,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       pinnedMaterialIds,
       synthesisScaleId,
       customSynthesisStrategy,
+      embeddingConfig,
       customInstruction,
       expectedRevision,
       allowLocalFallback,

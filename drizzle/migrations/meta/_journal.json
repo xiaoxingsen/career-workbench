@@ -127,6 +127,13 @@
       "when": 1796632800000,
       "tag": "0017_material_links_and_stretch_ledger",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1796719200000,
+      "tag": "0018_career_rag_chunks",
+      "breakpoints": true
     }
   ]
 }

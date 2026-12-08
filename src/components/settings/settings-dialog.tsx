@@ -33,6 +33,7 @@ import { useUIStore } from '@/stores/ui-store';
 import {
   BUILTIN_PROVIDERS,
   CUSTOM_PROVIDER_TEMPLATES,
+  EMBEDDING_PRESETS,
   getAIHeaders,
   useSettingsStore,
   type AIProtocol,
@@ -59,6 +60,10 @@ export function SettingsDialog() {
     aiBaseURL,
     aiModel,
     customProviders,
+    embeddingEnabled,
+    embeddingBaseURL,
+    embeddingApiKey,
+    embeddingModel,
     autoSave,
     autoSaveInterval,
     showLegacyModules,
@@ -66,6 +71,7 @@ export function SettingsDialog() {
     setAIApiKey,
     setAIBaseURL,
     setAIModel,
+    setEmbeddingConfig,
     addCustomProvider,
     updateCustomProvider,
     removeCustomProvider,
@@ -573,6 +579,83 @@ export function SettingsDialog() {
                   </div>
                 </PopoverContent>
               </Popover>
+            </div>
+
+            <Separator />
+
+            {/* Optional Embedding Vector Enhancement for Personal Vault RAG */}
+            <div className="space-y-3 rounded-lg border border-border/80 bg-muted/20 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <Label className="text-sm font-medium">
+                    个人资料库 RAG 向量增强（可选）
+                  </Label>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    不开启时也默认使用本地零成本分段 BM25 检索；开启后与向量混合重排（支持 DeepSeek 主模型 + 外挂硅基流动/Ollama 向量）。
+                  </p>
+                </div>
+                <Switch
+                  checked={embeddingEnabled}
+                  onCheckedChange={(checked) => setEmbeddingConfig({ enabled: checked })}
+                />
+              </div>
+
+              {embeddingEnabled && (
+                <div className="space-y-2.5 border-t border-border/60 pt-2.5">
+                  <div className="flex flex-wrap gap-1.5">
+                    {EMBEDDING_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() =>
+                          setEmbeddingConfig({
+                            baseURL: preset.baseURL,
+                            model: preset.model,
+                          })
+                        }
+                        className={cn(
+                          'rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer',
+                          embeddingBaseURL === preset.baseURL && embeddingModel === preset.model
+                            ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <Label className="text-[11px]">Embedding Base URL</Label>
+                      <Input
+                        value={embeddingBaseURL}
+                        onChange={(e) => setEmbeddingConfig({ baseURL: e.target.value })}
+                        placeholder="https://api.siliconflow.cn/v1"
+                        className="mt-1 h-8 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <Label className="text-[11px]">Embedding 模型</Label>
+                      <Input
+                        value={embeddingModel}
+                        onChange={(e) => setEmbeddingConfig({ model: e.target.value })}
+                        placeholder="BAAI/bge-m3"
+                        className="mt-1 h-8 text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <Label className="text-[11px]">Embedding API Key（本地 Ollama 可留空）</Label>
+                    <Input
+                      type="password"
+                      value={embeddingApiKey}
+                      onChange={(e) => setEmbeddingConfig({ apiKey: e.target.value })}
+                      placeholder="sk-..."
+                      className="mt-1 h-8 text-xs"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           </TabsContent>
 

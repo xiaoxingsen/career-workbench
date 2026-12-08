@@ -8,26 +8,31 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  Database,
   FileText,
   History,
   Layers,
   Loader2,
   Lock,
-  MessageCircleQuestion,
-  Pin,
   Plus,
   RotateCcw,
   Search,
   Send,
+  Settings2,
   SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
-  Wand2,
+  X,
+  Zap,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { hasModel } from '@/lib/career/client';
 import { MATERIAL_ROLE_BADGE, type ReferenceMaterialView } from '@/lib/career/materials-types';
+import {
+  listAllAgentSkills,
+  resolveEnabledAgentSkills,
+} from '@/lib/career/optimizer/agent-skills';
 import {
   listAllSynthesisStrategies,
   resolveSynthesisStrategy,
@@ -38,10 +43,11 @@ import {
   type HolisticTelemetrySnapshot,
 } from '@/lib/career/optimizer/telemetry';
 import type {
+  AgentDetectedIntent,
+  AgentSkillDefinition,
   Draft,
   HolisticSelectedMaterialItem,
   Job,
-  ResumeAgentChatMode,
   ResumeAgentMessage,
   ResumeAgentToolTrace,
   SynthesisScaleId,
@@ -49,7 +55,7 @@ import type {
 import { useSettingsStore } from '@/stores/settings-store';
 import { HolisticTelemetryPanel, type HolisticStreamStage } from './holistic-telemetry-panel';
 
-type ActiveDrawer = 'none' | 'materials' | 'provenance' | 'metrics' | 'snapshots' | 'jd';
+type ActiveDrawer = 'none' | 'materials_provenance' | 'metrics' | 'snapshots' | 'jd';
 
 interface ResumeAgentPanelProps {
   draft: Draft & {
@@ -64,6 +70,8 @@ interface ResumeAgentPanelProps {
   onChangePinnedMaterialIds: (nextIds: string[]) => void;
   synthesisScaleId: SynthesisScaleId;
   onChangeSynthesisScaleId: (scaleId: SynthesisScaleId) => void;
+  scaleChangedPendingRecompose?: boolean;
+  onDismissScalePrompt?: () => void;
   composing: boolean;
   agentRunning: boolean;
   rollingBackId: string | null;
@@ -77,12 +85,16 @@ interface ResumeAgentPanelProps {
   streamMaterials: HolisticSelectedMaterialItem[];
   liveTelemetry: HolisticTelemetrySnapshot | null;
   liveToolTraces: ResumeAgentToolTrace[];
+  liveIntent?: AgentDetectedIntent | null;
   activeModelId?: string;
   activeBaseURL?: string;
   customRate: CustomModelPricingOverride | null;
   onSaveCustomRate: (rate: CustomModelPricingOverride | null) => void;
   onRunCompose: (opts?: { allowLocalFallback?: boolean }) => void;
-  onSendAgentMessage: (message: string, chatMode: ResumeAgentChatMode) => void;
+  onSendAgentMessage: (
+    message: string,
+    opts?: { skillId?: string; confirmProposedAction?: boolean },
+  ) => void;
   onStopActiveRun: () => void;
   onRollbackSnapshot: (snapshotId: string) => void;
   onFinalize: () => void;
@@ -96,6 +108,8 @@ export function ResumeAgentPanel({
   onChangePinnedMaterialIds,
   synthesisScaleId,
   onChangeSynthesisScaleId,
+  scaleChangedPendingRecompose = false,
+  onDismissScalePrompt,
   composing,
   agentRunning,
   rollingBackId,
@@ -109,6 +123,7 @@ export function ResumeAgentPanel({
   streamMaterials,
   liveTelemetry,
   liveToolTraces,
+  liveIntent,
   activeModelId,
   activeBaseURL,
   customRate,
@@ -124,6 +139,12 @@ export function ResumeAgentPanel({
   const removeCustomStrategy = useSettingsStore((s) => s.removeCustomSynthesisStrategy);
   const setDefaultSynthesisScaleId = useSettingsStore((s) => s.setDefaultSynthesisScaleId);
 
+  const customAgentSkills = useSettingsStore((s) => s.customAgentSkills);
+  const disabledSkillIds = useSettingsStore((s) => s.disabledSkillIds);
+  const addCustomAgentSkill = useSettingsStore((s) => s.addCustomAgentSkill);
+  const removeCustomAgentSkill = useSettingsStore((s) => s.removeCustomAgentSkill);
+  const toggleAgentSkill = useSettingsStore((s) => s.toggleAgentSkill);
+
   const allStrategies = useMemo(
     () => listAllSynthesisStrategies(customStrategies),
     [customStrategies],
@@ -133,13 +154,23 @@ export function ResumeAgentPanel({
     [synthesisScaleId, customStrategies],
   );
 
+  const allSkills = useMemo(
+    () => listAllAgentSkills(customAgentSkills, disabledSkillIds),
+    [customAgentSkills, disabledSkillIds],
+  );
+  const enabledSkills = useMemo(
+    () => resolveEnabledAgentSkills(customAgentSkills, disabledSkillIds),
+    [customAgentSkills, disabledSkillIds],
+  );
+
   const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>('none');
+  const [matSubTab, setMatSubTab] = useState<'provenance' | 'sources'>('provenance');
   const [matSearch, setMatSearch] = useState('');
-  const [chatMode, setChatMode] = useState<ResumeAgentChatMode>('auto');
   const [inputText, setInputText] = useState('');
+  const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [telemetryExpanded, setTelemetryExpanded] = useState(true);
 
-  const [showCustomForm, setShowCustomForm] = useState(false);
+  const [showCustomScaleForm, setShowCustomScaleForm] = useState(false);
   const [customFormName, setCustomFormName] = useState('');
   const [customFormDesc, setCustomFormDesc] = useState('');
   const [customFormWork, setCustomFormWork] = useState(
@@ -148,6 +179,14 @@ export function ResumeAgentPanel({
   const [customFormProj, setCustomFormProj] = useState(
     '【项目经历策略】打通底稿、亲历素材与行业参考，综合拼接 2~3 段高匹配项目经历，禁止照搬外部竞品作雇主。',
   );
+
+  const [showSkillManager, setShowSkillManager] = useState(false);
+  const [newSkillName, setNewSkillName] = useState('');
+  const [newSkillSlash, setNewSkillSlash] = useState('');
+  const [newSkillDesc, setNewSkillDesc] = useState('');
+  const [newSkillPolicy, setNewSkillPolicy] = useState<AgentSkillDefinition['executionPolicy']>('mutate_allowed');
+  const [newSkillPrompt, setNewSkillPrompt] = useState('');
+  const [newSkillKeywords, setNewSkillKeywords] = useState('');
 
   const plan = draft.overrides?.holisticPlan;
   const session = draft.overrides?.agentSession;
@@ -175,6 +214,15 @@ export function ResumeAgentPanel({
     );
   }, [allMaterials, matSearch]);
 
+  const slashSuggestions = useMemo(() => {
+    const trimmed = inputText.trimStart();
+    if (!trimmed.startsWith('/')) return [];
+    const token = trimmed.split(/\s/)[0].toLowerCase();
+    return enabledSkills.filter(
+      (s) => s.slash.toLowerCase().startsWith(token) || s.name.toLowerCase().includes(token.slice(1)),
+    );
+  }, [enabledSkills, inputText]);
+
   const toggleDrawer = (key: Exclude<ActiveDrawer, 'none'>) => {
     setActiveDrawer((prev) => (prev === key ? 'none' : key));
   };
@@ -189,27 +237,66 @@ export function ResumeAgentPanel({
     });
     onChangeSynthesisScaleId(newId);
     setDefaultSynthesisScaleId(newId);
-    setShowCustomForm(false);
+    setShowCustomScaleForm(false);
     setCustomFormName('');
     setCustomFormDesc('');
+  };
+
+  const handleSaveCustomSkill = () => {
+    if (!newSkillName.trim() || !newSkillPrompt.trim()) return;
+    addCustomAgentSkill({
+      name: newSkillName.trim(),
+      shortLabel: newSkillName.trim().slice(0, 8),
+      slash: newSkillSlash.trim() || `/${newSkillName.trim().slice(0, 10)}`,
+      icon: '⚡',
+      description: newSkillDesc.trim() || '自定义简历定制技能',
+      executionPolicy: newSkillPolicy,
+      targetScopes: ['all'],
+      triggerKeywords: newSkillKeywords
+        .split(/[、，,\s]+/)
+        .map((k) => k.trim())
+        .filter(Boolean),
+      systemPrompt: newSkillPrompt.trim(),
+    });
+    setNewSkillName('');
+    setNewSkillSlash('');
+    setNewSkillDesc('');
+    setNewSkillPrompt('');
+    setNewSkillKeywords('');
   };
 
   const handleSubmit = () => {
     const trimmed = inputText.trim();
     if (!trimmed || isBusy) return;
+    const skillId = selectedSkillId || undefined;
     setInputText('');
-    onSendAgentMessage(trimmed, chatMode);
+    setSelectedSkillId(null);
+    onSendAgentMessage(trimmed, skillId ? { skillId } : undefined);
   };
 
-  const sendSuggestion = (suggestion: string) => {
+  const triggerSkillQuick = (skill: AgentSkillDefinition) => {
     if (isBusy) return;
-    const isQa = suggestion.startsWith('追问') || suggestion.includes('用了哪些') || suggestion.includes('为什么');
-    onSendAgentMessage(suggestion, isQa ? 'qa_only' : chatMode);
+    setSelectedSkillId(skill.id);
+    if (skill.executionPolicy === 'read_only' || skill.executionPolicy === 'propose_first') {
+      // Read-only / Audit skills can execute immediately if input is empty
+      if (!inputText.trim()) {
+        onSendAgentMessage(`${skill.slash} 请运行「${skill.name}」`, { skillId: skill.id });
+        setSelectedSkillId(null);
+        return;
+      }
+    }
+    if (!inputText.trim()) {
+      setInputText(`${skill.slash} `);
+    }
   };
+
+  const selectedSkillObj = selectedSkillId
+    ? enabledSkills.find((s) => s.id === selectedSkillId) ?? null
+    : null;
 
   return (
     <aside className="flex flex-col rounded-xl border border-border bg-card text-card-foreground shadow-xs lg:col-span-5">
-      {/* Top Strategy Bar + 4 Drawer Pills */}
+      {/* Top Bar: Scale Segmented Controls + 3 Plain-Language Drawers */}
       <div className="space-y-2.5 border-b border-border p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
@@ -217,48 +304,89 @@ export function ResumeAgentPanel({
             <span className="text-sm font-semibold text-foreground">AI 简历定制 Agent</span>
             <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
               <Lock className="h-2.5 w-2.5" />
-              硬锚点锁死
+              公司/学历锁死
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <select
-              aria-label="选择跨库拼接尺度"
-              value={activeStrategy.id}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                onChangeSynthesisScaleId(nextId);
-                setDefaultSynthesisScaleId(nextId);
-              }}
-              className="h-7 max-w-[165px] rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground"
-            >
-              {allStrategies.map((st) => (
-                <option key={st.id} value={st.id}>
-                  尺度：{st.name}
-                </option>
-              ))}
-            </select>
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              onClick={() => setShowCustomForm((v) => !v)}
-              title="新增自定义拼接尺度"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-            </Button>
-          </div>
+          <span className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-[10px] text-muted-foreground">
+            <Database className="h-2.5 w-2.5 text-emerald-600" />
+            资料库 RAG 已就绪
+          </span>
         </div>
 
-        <p className="text-[11px] leading-4 text-muted-foreground">{activeStrategy.description}</p>
+        {/* Intuitive Segmented Scale Buttons */}
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1">
+            {allStrategies.map((st) => {
+              const isSelected = activeStrategy.id === st.id;
+              return (
+                <button
+                  key={st.id}
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    onChangeSynthesisScaleId(st.id);
+                    setDefaultSynthesisScaleId(st.id);
+                  }}
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                    isSelected
+                      ? 'border-brand bg-brand text-brand-foreground shadow-xs'
+                      : 'border-border bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground'
+                  }`}
+                >
+                  {st.name.replace('（推荐）', '')}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setShowCustomScaleForm((v) => !v)}
+              className="inline-flex items-center gap-0.5 rounded-md border border-dashed border-border bg-background px-2 py-1 text-[11px] text-muted-foreground hover:text-foreground"
+              title="新增自定义拼接尺度"
+            >
+              <SlidersHorizontal className="h-3 w-3" />
+              自定义尺度
+            </button>
+          </div>
+          <p className="text-[11px] leading-4 text-muted-foreground">{activeStrategy.description}</p>
+        </div>
 
-        {showCustomForm && (
+        {scaleChangedPendingRecompose && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/80 px-2.5 py-1.5 text-[11px] text-sky-950 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200">
+            <span>
+              已切换尺度为 <strong>【{activeStrategy.name}】</strong>，可立即整份重排，或直接在下方对话微调。
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="xs"
+                disabled={isBusy}
+                onClick={() => onRunCompose({ allowLocalFallback: !hasModel() })}
+                className="h-6 bg-brand px-2 text-[11px] text-brand-foreground hover:bg-brand-hover"
+              >
+                <Sparkles className="mr-1 h-3 w-3" />
+                按新尺度重写整份
+              </Button>
+              {onDismissScalePrompt && (
+                <button
+                  type="button"
+                  onClick={onDismissScalePrompt}
+                  className="text-muted-foreground hover:text-foreground"
+                  title="关闭提示"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showCustomScaleForm && (
           <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3 text-xs">
             <div className="flex items-center justify-between">
-              <span className="font-semibold text-foreground">新增自定义拼接尺度策略</span>
+              <span className="font-semibold text-foreground">新增自定义拼接尺度</span>
               {customStrategies.length > 0 && (
                 <span className="text-[11px] text-muted-foreground">
-                  已保存 {customStrategies.length} 个自定义策略
+                  已保存 {customStrategies.length} 个
                 </span>
               )}
             </div>
@@ -266,28 +394,28 @@ export function ResumeAgentPanel({
               type="text"
               value={customFormName}
               onChange={(e) => setCustomFormName(e.target.value)}
-              placeholder="策略名称（如：AI中台项目精讲）"
+              placeholder="尺度名称（如：AI中台项目精讲）"
               className="w-full rounded border border-border bg-background px-2.5 py-1.5 text-xs"
             />
             <input
               type="text"
               value={customFormDesc}
               onChange={(e) => setCustomFormDesc(e.target.value)}
-              placeholder="一句话说明适用场景（可选）"
+              placeholder="适用场景说明（可选）"
               className="w-full rounded border border-border bg-background px-2.5 py-1.5 text-xs"
             />
             <textarea
               rows={2}
               value={customFormWork}
               onChange={(e) => setCustomFormWork(e.target.value)}
-              placeholder="工作经历撰写边界提示词"
+              placeholder="工作经历撰写边界指令"
               className="w-full rounded border border-border bg-background px-2.5 py-1.5 text-[11px]"
             />
             <textarea
               rows={2}
               value={customFormProj}
               onChange={(e) => setCustomFormProj(e.target.value)}
-              placeholder="项目经历拼接边界提示词"
+              placeholder="项目经历拼接边界指令"
               className="w-full rounded border border-border bg-background px-2.5 py-1.5 text-[11px]"
             />
             {customStrategies.length > 0 && (
@@ -311,7 +439,7 @@ export function ResumeAgentPanel({
               </div>
             )}
             <div className="flex justify-end gap-1.5">
-              <Button size="xs" variant="ghost" onClick={() => setShowCustomForm(false)}>
+              <Button size="xs" variant="ghost" onClick={() => setShowCustomScaleForm(false)}>
                 取消
               </Button>
               <Button size="xs" disabled={!customFormName.trim()} onClick={handleSaveCustomStrategy}>
@@ -322,39 +450,26 @@ export function ResumeAgentPanel({
           </div>
         )}
 
-        {/* Drawer Pills */}
+        {/* 3 Plain-Language Drawers + Original JD */}
         <div className="flex flex-wrap gap-1.5">
           <button
             type="button"
-            onClick={() => toggleDrawer('materials')}
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
-              activeDrawer === 'materials'
-                ? 'border-brand bg-brand/10 text-foreground'
-                : 'border-border bg-background text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <Pin className="h-3 w-3" />
-            素材与锁材 ({selectedMaterials.length}
-            {pinnedMaterialIds.length > 0 ? ` · 钉${pinnedMaterialIds.length}` : ''})
-          </button>
-
-          <button
-            type="button"
-            onClick={() => toggleDrawer('provenance')}
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
-              activeDrawer === 'provenance'
+            onClick={() => toggleDrawer('materials_provenance')}
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+              activeDrawer === 'materials_provenance'
                 ? 'border-brand bg-brand/10 text-foreground'
                 : 'border-border bg-background text-muted-foreground hover:text-foreground'
             }`}
           >
             <Layers className="h-3 w-3" />
-            用料配方 ({provenance.length})
+            参考资料与出处 ({selectedMaterials.length}篇
+            {pinnedMaterialIds.length > 0 ? ` · 必用${pinnedMaterialIds.length}` : ''})
           </button>
 
           <button
             type="button"
             onClick={() => toggleDrawer('metrics')}
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
               activeDrawer === 'metrics'
                 ? 'border-amber-500 bg-amber-50 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200'
                 : metricsToVerify.length > 0
@@ -363,54 +478,72 @@ export function ResumeAgentPanel({
             }`}
           >
             <AlertTriangle className="h-3 w-3" />
-            待核数字 ({metricsToVerify.length})
+            AI估算数据待核 ({metricsToVerify.length})
           </button>
 
           <button
             type="button"
             onClick={() => toggleDrawer('snapshots')}
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
               activeDrawer === 'snapshots'
                 ? 'border-brand bg-brand/10 text-foreground'
                 : 'border-border bg-background text-muted-foreground hover:text-foreground'
             }`}
           >
             <History className="h-3 w-3" />
-            快照 ({snapshots.length})
+            历史版本撤回 ({snapshots.length})
           </button>
 
           {job && (
             <button
               type="button"
               onClick={() => toggleDrawer('jd')}
-              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
                 activeDrawer === 'jd'
                   ? 'border-brand bg-brand/10 text-foreground'
                   : 'border-border bg-background text-muted-foreground hover:text-foreground'
               }`}
             >
               <FileText className="h-3 w-3" />
-              原 JD
+              岗位JD
             </button>
           )}
         </div>
       </div>
 
       {/* Collapsible Active Drawer Panel */}
-      {activeDrawer === 'materials' && (
+      {activeDrawer === 'materials_provenance' && (
         <div className="space-y-2.5 border-b border-border bg-muted/20 p-3.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold text-foreground">
-              本版选用素材（{selectedMaterials.length}）· 全库共 {allMaterials.length} 份
-            </span>
+            <div className="inline-flex rounded-md border border-border bg-background p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setMatSubTab('provenance')}
+                className={`rounded px-2 py-0.5 font-medium ${
+                  matSubTab === 'provenance'
+                    ? 'bg-foreground text-background'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                每段经历出处 ({provenance.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setMatSubTab('sources')}
+                className={`rounded px-2 py-0.5 font-medium ${
+                  matSubTab === 'sources'
+                    ? 'bg-foreground text-background'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                参考资料与必用勾选 ({allMaterials.length})
+              </button>
+            </div>
+
             <div className="flex items-center gap-1.5">
               {pinnedMaterialIds.length > 0 && (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => onChangePinnedMaterialIds([])}
-                >
-                  清空锁材（交由 AI 全库召回）
+                <Button size="xs" variant="ghost" onClick={() => onChangePinnedMaterialIds([])}>
+                  清空必用
                 </Button>
               )}
               <Button
@@ -420,132 +553,132 @@ export function ResumeAgentPanel({
                 className="bg-brand text-brand-foreground hover:bg-brand-hover"
               >
                 <Sparkles className="mr-1 h-3 w-3" />
-                {pinnedMaterialIds.length > 0 ? '按锁材+全库重跑' : '重新全库检索定制'}
+                {pinnedMaterialIds.length > 0 ? '按必用资料重排' : '重新检索并排稿'}
               </Button>
             </div>
           </div>
 
-          {selectedMaterials.length > 0 && (
-            <div className="max-h-36 space-y-1 overflow-y-auto">
-              {selectedMaterials.map((m) => {
-                const badge =
-                  MATERIAL_ROLE_BADGE[m.positioning as keyof typeof MATERIAL_ROLE_BADGE] ??
-                  MATERIAL_ROLE_BADGE.unassigned;
-                return (
-                  <div
-                    key={m.id}
-                    className="rounded-md border border-border/70 bg-background px-2.5 py-1.5"
-                  >
-                    <div className="flex items-center gap-1.5">
-                      <span className={`rounded-full px-1.5 py-0.5 text-[10px] ${badge.badgeClass}`}>
-                        {badge.icon} {badge.shortLabel}
-                      </span>
-                      <span className="truncate font-medium text-foreground">{m.title}</span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-muted-foreground">{m.usageNote}</p>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          <div className="space-y-1.5 border-t border-border/60 pt-2">
-            <div className="flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1">
-              <Search className="h-3.5 w-3.5 text-muted-foreground" />
-              <input
-                type="text"
-                value={matSearch}
-                onChange={(e) => setMatSearch(e.target.value)}
-                placeholder="搜全库素材并手动钉住必用项（未钉时 AI 自动按 JD 匹配全库）…"
-                className="w-full bg-transparent text-xs outline-none"
-              />
-            </div>
-            <div className="max-h-44 space-y-1 overflow-y-auto rounded-md border border-border bg-background p-1.5">
-              {filteredMaterials.length === 0 ? (
-                <div className="py-4 text-center text-[11px] text-muted-foreground">
-                  暂无匹配的 A 库素材
-                </div>
+          {matSubTab === 'provenance' ? (
+            <div className="max-h-56 space-y-2 overflow-y-auto">
+              {provenance.length === 0 ? (
+                <p className="text-[11px] text-muted-foreground">
+                  生成首版简历后，这里会清楚列出每段经历分别参考了哪几篇资料。
+                </p>
               ) : (
-                filteredMaterials.map((m) => {
-                  const pinned = pinnedMaterialIds.includes(m.id);
-                  const badge = MATERIAL_ROLE_BADGE[m.positioning] ?? MATERIAL_ROLE_BADGE.unassigned;
-                  return (
-                    <label
-                      key={m.id}
-                      className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 hover:bg-muted/50"
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={pinned}
-                          onChange={(e) => {
-                            if (e.target.checked) {
-                              onChangePinnedMaterialIds(Array.from(new Set([...pinnedMaterialIds, m.id])).slice(0, 8));
-                            } else {
-                              onChangePinnedMaterialIds(pinnedMaterialIds.filter((id) => id !== m.id));
-                            }
-                          }}
-                        />
-                        <span className="truncate text-foreground">{m.title}</span>
-                      </div>
-                      <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${badge.badgeClass}`}>
-                        {badge.icon}
+                provenance.map((p) => (
+                  <div key={p.id} className="space-y-1 rounded-lg border border-border bg-background p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-foreground">
+                        {p.section} · {p.heading}
                       </span>
-                    </label>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {activeDrawer === 'provenance' && (
-        <div className="max-h-64 space-y-2 overflow-y-auto border-b border-border bg-muted/20 p-3.5 text-xs">
-          <div className="font-semibold text-foreground">段落级素材溯源配方账本</div>
-          {provenance.length === 0 ? (
-            <p className="text-[11px] text-muted-foreground">
-              生成首版定制简历后，此处会列出每段工作/项目经历的底稿锚点、引用素材及拼接理由。
-            </p>
-          ) : (
-            provenance.map((p) => (
-              <div key={p.id} className="space-y-1 rounded-lg border border-border bg-background p-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-foreground">
-                    {p.section} · {p.heading}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => {
-                      setActiveDrawer('none');
-                      onSendAgentMessage(
-                        `追问：「${p.heading}」这段具体使用了哪些素材、分别借鉴了什么机制、为什么这么拼？`,
-                        'qa_only',
-                      );
-                    }}
-                    className="text-[11px] font-medium text-brand hover:underline"
-                  >
-                    追问此段拼法 →
-                  </button>
-                </div>
-                {p.masterBasis && (
-                  <div className="text-[11px] text-muted-foreground">底稿依据：{p.masterBasis}</div>
-                )}
-                {p.materialRefs.length > 0 && (
-                  <div className="space-y-0.5 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setActiveDrawer('none');
+                          onSendAgentMessage(
+                            `请详细说明「${p.heading}」这段参考了哪几篇资料、为什么这样写？`,
+                          );
+                        }}
+                        className="text-[11px] font-medium text-brand hover:underline"
+                      >
+                        追问这段出处 →
+                      </button>
+                    </div>
+                    {p.masterBasis && (
+                      <div className="text-[11px] text-muted-foreground">底稿依据：{p.masterBasis}</div>
+                    )}
                     {p.materialRefs.map((ref) => (
                       <div key={ref.id} className="text-[11px] text-foreground/90">
                         • 《{ref.title}》：{ref.borrowedPoints}
                       </div>
                     ))}
+                    <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                      写作原因：{p.rationale}
+                    </div>
                   </div>
-                )}
-                <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
-                  理由：{p.rationale}
+                ))
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {selectedMaterials.length > 0 && (
+                <div className="max-h-28 space-y-1 overflow-y-auto">
+                  {selectedMaterials.map((m) => {
+                    const badge =
+                      MATERIAL_ROLE_BADGE[m.positioning as keyof typeof MATERIAL_ROLE_BADGE] ??
+                      MATERIAL_ROLE_BADGE.unassigned;
+                    return (
+                      <div
+                        key={m.id}
+                        className="rounded-md border border-border/70 bg-background px-2.5 py-1.5"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className={`rounded-full px-1.5 py-0.5 text-[10px] ${badge.badgeClass}`}>
+                            {badge.icon} {badge.shortLabel}
+                          </span>
+                          <span className="truncate font-medium text-foreground">{m.title}</span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">{m.usageNote}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="space-y-1.5 border-t border-border/60 pt-2">
+                <div className="flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1">
+                  <Search className="h-3.5 w-3.5 text-muted-foreground" />
+                  <input
+                    type="text"
+                    value={matSearch}
+                    onChange={(e) => setMatSearch(e.target.value)}
+                    placeholder="搜全库资料并勾选「必须用上」（不勾时 AI 通过 RAG 自动匹配）…"
+                    className="w-full bg-transparent text-xs outline-none"
+                  />
+                </div>
+                <div className="max-h-40 space-y-1 overflow-y-auto rounded-md border border-border bg-background p-1.5">
+                  {filteredMaterials.length === 0 ? (
+                    <div className="py-4 text-center text-[11px] text-muted-foreground">
+                      暂无匹配的个人资料
+                    </div>
+                  ) : (
+                    filteredMaterials.map((m) => {
+                      const pinned = pinnedMaterialIds.includes(m.id);
+                      const badge = MATERIAL_ROLE_BADGE[m.positioning] ?? MATERIAL_ROLE_BADGE.unassigned;
+                      return (
+                        <label
+                          key={m.id}
+                          className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 hover:bg-muted/50"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={pinned}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  onChangePinnedMaterialIds(
+                                    Array.from(new Set([...pinnedMaterialIds, m.id])).slice(0, 8),
+                                  );
+                                } else {
+                                  onChangePinnedMaterialIds(
+                                    pinnedMaterialIds.filter((id) => id !== m.id),
+                                  );
+                                }
+                              }}
+                            />
+                            <span className="truncate text-foreground">{m.title}</span>
+                          </div>
+                          <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${badge.badgeClass}`}>
+                            {badge.icon}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
                 </div>
               </div>
-            ))
+            </div>
           )}
         </div>
       )}
@@ -553,8 +686,11 @@ export function ResumeAgentPanel({
       {activeDrawer === 'metrics' && (
         <div className="max-h-64 space-y-2 overflow-y-auto border-b border-border bg-amber-50/60 p-3.5 text-xs dark:bg-amber-950/25">
           <div className="font-semibold text-amber-950 dark:text-amber-200">
-            建议核对的量化数值（{metricsToVerify.length} 处）
+            AI 帮你估算的量化数据（{metricsToVerify.length} 处）· 请核对是否真实合理
           </div>
+          <p className="text-[11px] text-amber-900/80 dark:text-amber-200/80">
+            为避免简历正文出现空占位符，AI 已自动填入行业参考值，建议确认口径后直接修改，或在下方点「口径核查」技能帮你审查。
+          </p>
           {metricsToVerify.length === 0 ? (
             <p className="text-[11px] text-muted-foreground">当前版本暂未产生待核对估值指标。</p>
           ) : (
@@ -565,7 +701,7 @@ export function ResumeAgentPanel({
                     {m.section} · {m.label}
                   </span>
                   <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800 dark:bg-amber-900/60 dark:text-amber-200">
-                    {m.sourceType === 'from_material' ? '来自素材' : '参考估值'}
+                    {m.sourceType === 'from_material' ? '源自资料' : 'AI估算参考'}
                   </span>
                 </div>
                 <div className="mt-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
@@ -580,9 +716,11 @@ export function ResumeAgentPanel({
 
       {activeDrawer === 'snapshots' && (
         <div className="max-h-64 space-y-2 overflow-y-auto border-b border-border bg-muted/20 p-3.5 text-xs">
-          <div className="font-semibold text-foreground">历史版本快照（最近 {snapshots.length} 版）</div>
+          <div className="font-semibold text-foreground">
+            历史修改记录（最近 {snapshots.length} 版，可一键撤回）
+          </div>
           {snapshots.length === 0 ? (
-            <p className="text-[11px] text-muted-foreground">暂无快照，生成或微调后会自动存盘。</p>
+            <p className="text-[11px] text-muted-foreground">暂无历史版本，生成或修改简历后会自动存档。</p>
           ) : (
             [...snapshots].reverse().map((snap) => {
               const isCurrent = snap.id === activeSnapshotId;
@@ -590,9 +728,7 @@ export function ResumeAgentPanel({
                 <div
                   key={snap.id}
                   className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${
-                    isCurrent
-                      ? 'border-brand/60 bg-brand/5'
-                      : 'border-border bg-background'
+                    isCurrent ? 'border-brand/60 bg-brand/5' : 'border-border bg-background'
                   }`}
                 >
                   <div className="min-w-0">
@@ -620,7 +756,7 @@ export function ResumeAgentPanel({
                       ) : (
                         <RotateCcw className="mr-1 h-3 w-3" />
                       )}
-                      回退到此版
+                      退回这版
                     </Button>
                   )}
                 </div>
@@ -645,15 +781,15 @@ export function ResumeAgentPanel({
       <div
         ref={chatScrollRef}
         className="flex-1 space-y-3 overflow-y-auto p-3.5"
-        style={{ maxHeight: '640px', minHeight: '360px' }}
+        style={{ maxHeight: '620px', minHeight: '350px' }}
       >
         {messages.length === 0 && !isBusy && (
           <div className="space-y-3 rounded-xl border border-dashed border-border bg-muted/20 p-4 text-xs">
             <div className="font-semibold text-foreground">
-              从一键通盘定制开始，再用多轮对话追问或微调
+              先按【{activeStrategy.name}】生成初稿，再像聊天一样追问或微调
             </div>
             <p className="leading-5 text-muted-foreground">
-              Agent 会扫描你的 A 库底稿、全部亲历项目（📘）、业务方案切片（🧩）与行业参考（📙），按「{activeStrategy.name}」生成初稿；随后你可以随时追问选材来源与拼接理由（不误改正文），或指定某段局部重拼。
+              内置个人资料库 RAG 检索 + 意图自动分流：问“哪段用了什么资料 / 为什么这么写”只解答不改稿；提修改意见自动定向更新对应段落；有疑惑先出方案等你点头再改。
             </p>
             <div className="flex flex-wrap gap-2">
               <Button
@@ -678,12 +814,6 @@ export function ResumeAgentPanel({
             return (
               <div key={msg.id} className="flex justify-end">
                 <div className="max-w-[88%] space-y-1 rounded-2xl rounded-tr-sm bg-brand px-3.5 py-2.5 text-xs text-brand-foreground shadow-xs">
-                  {msg.chatMode === 'qa_only' && (
-                    <div className="inline-flex items-center gap-1 rounded bg-white/20 px-1.5 py-0.5 text-[10px]">
-                      <MessageCircleQuestion className="h-2.5 w-2.5" />
-                      仅追问不改稿
-                    </div>
-                  )}
                   <div className="whitespace-pre-wrap leading-5">{msg.content}</div>
                 </div>
               </div>
@@ -693,12 +823,42 @@ export function ResumeAgentPanel({
           return (
             <div key={msg.id} className="space-y-2">
               <div className="rounded-2xl rounded-tl-sm border border-border bg-background p-3.5 text-xs shadow-xs">
+                {/* Transparent Intent + Skill + RAG Header Strip */}
+                {(msg.detectedIntent || typeof msg.ragHitsCount === 'number') && (
+                  <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[10px]">
+                    {msg.detectedIntent && (
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${
+                          msg.detectedIntent.policy === 'never_mutate'
+                            ? 'bg-slate-100 text-slate-700 dark:bg-zinc-800 dark:text-zinc-300'
+                            : msg.detectedIntent.policy === 'propose_with_confirm_button'
+                              ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
+                              : 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                        }`}
+                      >
+                        🎯 {msg.detectedIntent.label}
+                      </span>
+                    )}
+                    {msg.detectedIntent?.matchedSkillName && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 font-medium text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
+                        <Zap className="h-2.5 w-2.5" />
+                        技能：{msg.detectedIntent.matchedSkillName}
+                      </span>
+                    )}
+                    {typeof msg.ragHitsCount === 'number' && msg.ragHitsCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-0.5 font-medium text-sky-800 dark:bg-sky-950/60 dark:text-sky-200">
+                        🔎 检索切片 ×{msg.ragHitsCount}
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {/* Tool Traces & Thinking Strip */}
                 {((msg.toolTraces && msg.toolTraces.length > 0) || msg.thinkingSummary || msg.telemetry) && (
                   <details className="mb-2.5 rounded-lg border border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11px]">
                     <summary className="cursor-pointer select-none font-medium text-muted-foreground hover:text-foreground">
                       {msg.toolTraces && msg.toolTraces.length > 0
-                        ? `🔍 工具轨迹（${msg.toolTraces.map((t) => t.summary).join(' → ')}）`
+                        ? `🔍 查库与执行过程（${msg.toolTraces.map((t) => t.summary).join(' → ')}）`
                         : '🧠 思考过程与模型花费'}
                       {msg.telemetry
                         ? ` · ${(msg.telemetry.inputTokens + msg.telemetry.outputTokens).toLocaleString('zh-CN')} tok · ${formatCostCny(msg.telemetry.estimatedCostCny)}`
@@ -725,7 +885,30 @@ export function ResumeAgentPanel({
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
                 </div>
 
-                {/* Mutation vs Read-Only Badge + 1-Click Rollback */}
+                {/* Proposed Action Confirm CTA (for Ambiguous Critiques / Audit Skills) */}
+                {msg.proposedAction && isLatestAssistant && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50/70 px-3 py-2 dark:border-amber-800 dark:bg-amber-950/35">
+                    <span className="text-[11px] text-amber-950 dark:text-amber-200">
+                      右侧简历尚未改动，确认方向后点此一键应用：
+                    </span>
+                    <Button
+                      size="xs"
+                      disabled={isBusy}
+                      onClick={() =>
+                        onSendAgentMessage(msg.proposedAction!.promptToExecute, {
+                          skillId: msg.proposedAction!.skillId,
+                          confirmProposedAction: true,
+                        })
+                      }
+                      className="bg-brand text-brand-foreground hover:bg-brand-hover"
+                    >
+                      <Sparkles className="mr-1 h-3 w-3" />
+                      {msg.proposedAction.label}
+                    </Button>
+                  </div>
+                )}
+
+                {/* Footer Status + 1-Click Rollback */}
                 <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]">
                   {msg.mutatedResume ? (
                     <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
@@ -734,8 +917,7 @@ export function ResumeAgentPanel({
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700 dark:bg-zinc-800 dark:text-zinc-300">
-                      <MessageCircleQuestion className="h-3 w-3" />
-                      纯问答溯源 · 未改动右侧简历
+                      本次未修改右侧简历
                     </span>
                   )}
 
@@ -751,7 +933,7 @@ export function ResumeAgentPanel({
                       ) : (
                         <RotateCcw className="mr-1 h-3 w-3" />
                       )}
-                      回退到此改稿前
+                      撤回这次修改
                     </Button>
                   )}
                 </div>
@@ -764,7 +946,7 @@ export function ResumeAgentPanel({
                     <button
                       key={sIdx}
                       type="button"
-                      onClick={() => sendSuggestion(s)}
+                      onClick={() => onSendAgentMessage(s)}
                       className="rounded-full border border-sky-200 bg-sky-50/70 px-2.5 py-1 text-left text-[11px] text-sky-900 transition hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200"
                     >
                       {s}
@@ -776,9 +958,15 @@ export function ResumeAgentPanel({
           );
         })}
 
-        {/* Live Streaming Assistant / Telemetry Bubble */}
+        {/* Live Streaming Assistant Bubble */}
         {isBusy && (
           <div className="space-y-2">
+            {liveIntent && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 py-1 text-[11px] font-medium text-foreground">
+                🎯 识别为：{liveIntent.label}
+                {liveIntent.matchedSkillName ? ` · 技能：${liveIntent.matchedSkillName}` : ''}
+              </div>
+            )}
             {liveToolTraces.length > 0 && (
               <div className="space-y-1 rounded-lg border border-sky-200 bg-sky-50/60 px-3 py-2 text-[11px] text-sky-900 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200">
                 {liveToolTraces.map((t, idx) => (
@@ -813,42 +1001,194 @@ export function ResumeAgentPanel({
         )}
       </div>
 
-      {/* Bottom Interactive Composer + Final Confirm CTA */}
-      <div className="space-y-2.5 border-t border-border bg-muted/15 p-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex rounded-lg border border-border bg-background p-0.5 text-[11px]">
+      {/* Bottom Skill Pills + Slash Menu + Clean Input Composer */}
+      <div className="relative space-y-2.5 border-t border-border bg-muted/15 p-3.5">
+        {/* Horizontal Agent Skills Bar */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
+              <Zap className="h-3 w-3 text-amber-500" />
+              Agent 技能（输入 <code className="rounded bg-muted px-1">/</code> 或点击触发，对话中也可自动匹配）
+            </span>
             <button
               type="button"
-              onClick={() => setChatMode('auto')}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium ${
-                chatMode === 'auto'
-                  ? 'bg-foreground text-background'
-                  : 'text-muted-foreground hover:text-foreground'
-              }`}
+              onClick={() => setShowSkillManager((v) => !v)}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-brand hover:underline"
             >
-              <Wand2 className="h-3 w-3" />
-              智能问答/微调
-            </button>
-            <button
-              type="button"
-              onClick={() => setChatMode('qa_only')}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium ${
-                chatMode === 'qa_only'
-                  ? 'bg-sky-600 text-white'
-                  : 'text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              <MessageCircleQuestion className="h-3 w-3" />
-              仅追问不改稿
+              <Settings2 className="h-3 w-3" />
+              管理/新建技能
             </button>
           </div>
 
-          <span className="text-[11px] text-muted-foreground">
-            {chatMode === 'qa_only'
-              ? '🔒 已锁定右侧简历，只解答溯源/理由/查库'
-              : '提问只作答，明确指令才精准更新右侧对应段'}
-          </span>
+          <div className="flex flex-wrap gap-1">
+            {enabledSkills.map((sk) => {
+              const isPicked = selectedSkillId === sk.id;
+              return (
+                <button
+                  key={sk.id}
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => triggerSkillQuick(sk)}
+                  title={`${sk.slash} · ${sk.description}`}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] transition cursor-pointer ${
+                    isPicked
+                      ? 'border-brand bg-brand text-brand-foreground'
+                      : 'border-border bg-background text-foreground/85 hover:border-foreground/30'
+                  }`}
+                >
+                  <span>{sk.icon}</span>
+                  <span>{sk.shortLabel}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
+
+        {/* Custom Skill Manager Modal / Panel */}
+        {showSkillManager && (
+          <div className="max-h-72 space-y-2.5 overflow-y-auto rounded-lg border border-border bg-background p-3 text-xs shadow-sm">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-foreground">Agent 技能配置（内置预设 + 自定义扩展）</span>
+              <button type="button" onClick={() => setShowSkillManager(false)}>
+                <X className="h-3.5 w-3.5 text-muted-foreground" />
+              </button>
+            </div>
+            <div className="space-y-1">
+              {allSkills.map((sk) => (
+                <div
+                  key={sk.id}
+                  className="flex items-center justify-between gap-2 rounded border border-border/70 px-2 py-1"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-medium">
+                      {sk.icon} {sk.name}{' '}
+                      <span className="text-[10px] text-muted-foreground">{sk.slash}</span>
+                    </div>
+                    <div className="truncate text-[10px] text-muted-foreground">{sk.description}</div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <label className="inline-flex cursor-pointer items-center gap-1 text-[10px]">
+                      <input
+                        type="checkbox"
+                        checked={sk.enabled !== false}
+                        onChange={(e) => toggleAgentSkill(sk.id, e.target.checked)}
+                      />
+                      启用
+                    </label>
+                    {!sk.builtin && (
+                      <button
+                        type="button"
+                        onClick={() => removeCustomAgentSkill(sk.id)}
+                        className="text-rose-600 hover:text-rose-700"
+                        title="删除自定义技能"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="space-y-1.5 border-t border-border pt-2">
+              <div className="font-medium text-foreground">新增自定义技能</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  type="text"
+                  value={newSkillName}
+                  onChange={(e) => setNewSkillName(e.target.value)}
+                  placeholder="技能名称（如：AI商业化对齐）"
+                  className="rounded border border-border bg-background px-2 py-1 text-[11px]"
+                />
+                <input
+                  type="text"
+                  value={newSkillSlash}
+                  onChange={(e) => setNewSkillSlash(e.target.value)}
+                  placeholder="快捷口令（如：/biz-align）"
+                  className="rounded border border-border bg-background px-2 py-1 text-[11px]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  type="text"
+                  value={newSkillKeywords}
+                  onChange={(e) => setNewSkillKeywords(e.target.value)}
+                  placeholder="自动触发关键词（逗号分隔）"
+                  className="rounded border border-border bg-background px-2 py-1 text-[11px]"
+                />
+                <select
+                  value={newSkillPolicy}
+                  onChange={(e) =>
+                    setNewSkillPolicy(e.target.value as AgentSkillDefinition['executionPolicy'])
+                  }
+                  className="rounded border border-border bg-background px-2 py-1 text-[11px]"
+                >
+                  <option value="mutate_allowed">可直接修改简历</option>
+                  <option value="propose_first">先出建议待确认</option>
+                  <option value="read_only">仅分析不改稿</option>
+                </select>
+              </div>
+              <input
+                type="text"
+                value={newSkillDesc}
+                onChange={(e) => setNewSkillDesc(e.target.value)}
+                placeholder="一句话用途说明"
+                className="w-full rounded border border-border bg-background px-2 py-1 text-[11px]"
+              />
+              <textarea
+                rows={2}
+                value={newSkillPrompt}
+                onChange={(e) => setNewSkillPrompt(e.target.value)}
+                placeholder="给 Agent 执行该技能时的核心规则提示词"
+                className="w-full rounded border border-border bg-background px-2 py-1 text-[11px]"
+              />
+              <div className="flex justify-end">
+                <Button
+                  size="xs"
+                  disabled={!newSkillName.trim() || !newSkillPrompt.trim()}
+                  onClick={handleSaveCustomSkill}
+                >
+                  <Plus className="mr-1 h-3 w-3" />
+                  添加技能
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Active Selected Skill Chip */}
+        {selectedSkillObj && (
+          <div className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
+            <span>
+              {selectedSkillObj.icon} 已指定技能：{selectedSkillObj.name}
+            </span>
+            <button type="button" onClick={() => setSelectedSkillId(null)}>
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
+        {/* Floating Slash Skill Picker */}
+        {slashSuggestions.length > 0 && !isBusy && (
+          <div className="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-border bg-background p-1.5 shadow-md">
+            {slashSuggestions.map((sk) => (
+              <button
+                key={sk.id}
+                type="button"
+                onClick={() => {
+                  setSelectedSkillId(sk.id);
+                  setInputText(`${sk.slash} `);
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-xs hover:bg-muted"
+              >
+                <span className="font-medium text-foreground">
+                  {sk.icon} {sk.slash} · {sk.name}
+                </span>
+                <span className="truncate text-[10px] text-muted-foreground">{sk.description}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         <textarea
           rows={3}
@@ -860,11 +1200,7 @@ export function ResumeAgentPanel({
               handleSubmit();
             }
           }}
-          placeholder={
-            chatMode === 'qa_only'
-              ? '追问例：第2段项目用了哪几篇素材？为什么这样拼？库里还有哪些相关资料？'
-              : '追问例：这版用了哪些素材？ / 微调例：把第2段项目改用 Agent 评测资料重写，不动第1段工作经历'
-          }
+          placeholder="直接说需求，系统自动判断改稿还是只答：如「第2段项目用了什么资料？」「第2段是不是太虚了？」「把第2段改成清分方向，不动第1段」"
           className="w-full rounded-lg border border-border bg-background p-2.5 text-xs text-foreground outline-none focus:border-brand"
         />
 
@@ -874,24 +1210,23 @@ export function ResumeAgentPanel({
               type="button"
               disabled={isBusy}
               onClick={() =>
-                onSendAgentMessage(
-                  '请详细说明当前这版工作经历和项目经历分别使用了哪些素材、拼接成了什么内容、为什么这样选？',
-                  'qa_only',
-                )
+                onSendAgentMessage('请说明这一版工作与项目经历分别参考了哪些资料、为什么这么拼？')
               }
               className="rounded border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
             >
-              追问用料与理由
+              问出处与理由
             </button>
             <button
               type="button"
               disabled={isBusy}
               onClick={() =>
-                setInputText('去素材库检索与本岗位最相关的项目或行业切片，把第 2 段项目经历重拼得更契合 JD（保留其他段落）')
+                onSendAgentMessage('/jd-gap 帮我诊断下当前简历对照这份JD还有哪些短板？', {
+                  skillId: 'jd-diagnosis',
+                })
               }
               className="rounded border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
             >
-              搜库强化项目
+              🎯 JD短板诊断
             </button>
           </div>
 

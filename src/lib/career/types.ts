@@ -407,8 +407,74 @@ export interface SectionProvenanceItem {
   rationale: string;
 }
 
+export type AgentIntentCategory =
+  | 'qa_provenance'
+  | 'library_search'
+  | 'jd_diagnosis'
+  | 'ambiguous_critique'
+  | 'targeted_edit'
+  | 'full_recompose';
+
+export type AgentActionPolicy = 'never_mutate' | 'propose_with_confirm_button' | 'direct_mutate';
+
+export type AgentScopeKey = 'summary' | 'skills' | 'work' | 'projects';
+
+export interface AgentDetectedIntent {
+  category: AgentIntentCategory;
+  policy: AgentActionPolicy;
+  label: string;
+  targetScopes?: AgentScopeKey[];
+  targetIndex?: number;
+  matchedSkillId?: string;
+  matchedSkillName?: string;
+  confidence: 'high' | 'medium';
+}
+
+export interface AgentProposedAction {
+  label: string;
+  promptToExecute: string;
+  skillId?: string;
+  targetScopes?: AgentScopeKey[];
+  targetIndex?: number;
+}
+
+export interface AgentSkillDefinition {
+  id: string;
+  slash: string;
+  name: string;
+  shortLabel: string;
+  icon: string;
+  description: string;
+  builtin?: boolean;
+  enabled?: boolean;
+  executionPolicy: 'read_only' | 'mutate_allowed' | 'propose_first';
+  targetScopes?: Array<AgentScopeKey | 'all'>;
+  triggerKeywords: string[];
+  ragQueryBoost?: string;
+  systemPrompt: string;
+}
+
+export interface RagChunkHit {
+  chunkId: string;
+  sourceType: 'master_fact' | 'reference_material';
+  sourceId: string;
+  sourceTitle: string;
+  positioning: string;
+  headingPath: string;
+  content: string;
+  score: number;
+  retrievalMode: 'bm25' | 'hybrid_rrf';
+}
+
 export interface ResumeAgentToolTrace {
-  tool: 'inspect_draft_and_provenance' | 'search_materials' | 'read_material_detail' | 'patch_resume';
+  tool:
+    | 'inspect_draft_and_provenance'
+    | 'search_materials'
+    | 'read_material_detail'
+    | 'patch_resume'
+    | 'rag_search_chunks'
+    | 'rag_expand_doc'
+    | 'activate_skill';
   summary: string;
   detail?: string;
   elapsedMs?: number;
@@ -436,6 +502,9 @@ export interface ResumeAgentMessage {
   changedScopes?: string[];
   snapshotId?: string;
   previousSnapshotId?: string;
+  detectedIntent?: AgentDetectedIntent;
+  proposedAction?: AgentProposedAction;
+  ragHitsCount?: number;
   provenanceHighlights?: SectionProvenanceItem[];
   followUpSuggestions?: string[];
   toolTraces?: ResumeAgentToolTrace[];
@@ -447,6 +516,9 @@ export interface ResumeAgentSession {
   synthesisScaleId: SynthesisScaleId;
   pinnedMaterialIds: string[];
   activeSnapshotId?: string;
+  rollingSummary?: string;
+  summarizedMessageCount?: number;
+  workingMemory?: string[];
   messages: ResumeAgentMessage[];
   snapshots: ResumeAgentSnapshot[];
   updatedAt: string;
@@ -457,6 +529,11 @@ export type ResumeAgentStreamEvent =
       type: 'stage';
       stage: 'selecting' | 'reasoning' | 'generating' | 'applying';
       message: string;
+      elapsedMs: number;
+    }
+  | {
+      type: 'intent';
+      intent: AgentDetectedIntent;
       elapsedMs: number;
     }
   | {

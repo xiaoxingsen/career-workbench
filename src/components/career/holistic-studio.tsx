@@ -55,13 +55,13 @@ import {
 } from '@/lib/career/optimizer/telemetry';
 import { useSettingsStore } from '@/stores/settings-store';
 import type {
+  AgentDetectedIntent,
   Draft,
   FinalRecord,
   HolisticComposeProgressEvent,
   HolisticPlanSnapshot,
   HolisticSelectedMaterialItem,
   Job,
-  ResumeAgentChatMode,
   ResumeAgentMessage,
   ResumeAgentStreamEvent,
   ResumeAgentToolTrace,
@@ -358,9 +358,16 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [synthesisScaleId, setSynthesisScaleId] = useState<SynthesisScaleId>(
     defaultSynthesisScaleId || 'graft',
   );
+  const [scaleChangedPendingRecompose, setScaleChangedPendingRecompose] = useState(false);
   const [agentRunning, setAgentRunning] = useState(false);
   const [rollingBackId, setRollingBackId] = useState<string | null>(null);
   const [liveToolTraces, setLiveToolTraces] = useState<ResumeAgentToolTrace[]>([]);
+  const [liveIntent, setLiveIntent] = useState<AgentDetectedIntent | null>(null);
+
+  const pinnedMaterialIdsRef = useRef<string[]>(pinnedMaterialIds);
+  const synthesisScaleIdRef = useRef<SynthesisScaleId>(synthesisScaleId);
+  pinnedMaterialIdsRef.current = pinnedMaterialIds;
+  synthesisScaleIdRef.current = synthesisScaleId;
 
   // Right editor / preview control
   const [rightView, setRightView] = useState<'edit' | 'preview'>('edit');
@@ -376,6 +383,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   }, [active, agentRunning, composing, draftId, error, onRetain]);
 
   const autoComposeTriggeredRef = useRef(false);
+  const loadedDraftIdRef = useRef<string | null>(null);
   const latestRevisionRef = useRef<number>(0);
   const composeAbortRef = useRef<AbortController | null>(null);
 
@@ -488,6 +496,79 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     }
   }, [draftId]);
 
+  const persistAgentPrefs = useCallback(
+    async (patch: { synthesisScaleId?: SynthesisScaleId; pinnedMaterialIds?: string[] }) => {
+      try {
+        const res = await post<{ draft: DraftDetail }>(`/api/career/drafts/${draftId}/agent-prefs`, patch);
+        if (res?.draft) {
+          setDraft(res.draft);
+        }
+      } catch {
+        // non-blocking preference sync
+      }
+    },
+    [draftId],
+  );
+
+  const handleChangeSynthesisScaleId = useCallback(
+    (nextScaleId: SynthesisScaleId) => {
+      synthesisScaleIdRef.current = nextScaleId;
+      setSynthesisScaleId(nextScaleId);
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              overrides: {
+                ...prev.overrides,
+                agentSession: {
+                  ...(prev.overrides.agentSession ?? {
+                    pinnedMaterialIds: pinnedMaterialIdsRef.current,
+                    messages: [],
+                    snapshots: [],
+                    updatedAt: new Date().toISOString(),
+                  }),
+                  synthesisScaleId: nextScaleId,
+                },
+              },
+            }
+          : prev,
+      );
+      if (draft?.overrides?.holisticPlan) {
+        setScaleChangedPendingRecompose(true);
+      }
+      void persistAgentPrefs({ synthesisScaleId: nextScaleId });
+    },
+    [draft?.overrides?.holisticPlan, persistAgentPrefs],
+  );
+
+  const handleChangePinnedMaterialIds = useCallback(
+    (nextIds: string[]) => {
+      pinnedMaterialIdsRef.current = nextIds;
+      setPinnedMaterialIds(nextIds);
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              overrides: {
+                ...prev.overrides,
+                agentSession: {
+                  ...(prev.overrides.agentSession ?? {
+                    synthesisScaleId: synthesisScaleIdRef.current,
+                    messages: [],
+                    snapshots: [],
+                    updatedAt: new Date().toISOString(),
+                  }),
+                  pinnedMaterialIds: nextIds,
+                },
+              },
+            }
+          : prev,
+      );
+      void persistAgentPrefs({ pinnedMaterialIds: nextIds });
+    },
+    [persistAgentPrefs],
+  );
+
   const runCompose = useCallback(
     async (opts?: {
       instruction?: string;
@@ -498,14 +579,19 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       const controller = new AbortController();
       composeAbortRef.current = controller;
 
+      const activePinned = pinnedMaterialIdsRef.current;
+      const activeScale = synthesisScaleIdRef.current;
+
       setComposing(true);
+      setScaleChangedPendingRecompose(false);
       setStreamStage('selecting');
-      setStageMessage('正在连接 AI 并扫描全库底稿与项目/行业素材…');
+      setStageMessage('正在连接 AI 并构建个人资料库 RAG 索引…');
       setLiveSectionHint('');
       setReasoningStream('');
       setOutputStream('');
       setStreamMaterials([]);
       setLiveToolTraces([]);
+      setLiveIntent(null);
       setLiveTelemetry(null);
       if (!opts?.silentAuto) setError(null);
 
@@ -517,7 +603,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           pricingMap[normalizePricingKey(aiHdrs['x-model'])] ?? pricingMap['*'] ?? undefined;
         const customStrategyObj = useSettingsStore
           .getState()
-          .customSynthesisStrategies.find((s) => s.id === synthesisScaleId);
+          .customSynthesisStrategies.find((s) => s.id === activeScale);
 
         const res = await fetch(`/api/career/drafts/${draftId}/compose`, {
           method: 'POST',
@@ -528,8 +614,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             ...aiHdrs,
           },
           body: JSON.stringify({
-            pinnedMaterialIds,
-            synthesisScaleId,
+            pinnedMaterialIds: activePinned,
+            synthesisScaleId: activeScale,
             ...(customStrategyObj ? { customSynthesisStrategy: customStrategyObj } : {}),
             ...(opts?.instruction?.trim()
               ? { customInstruction: opts.instruction.trim() }
@@ -656,24 +742,32 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         setComposing(false);
       }
     },
-    [draftId, pinnedMaterialIds, synthesisScaleId],
+    [draftId],
   );
 
   const runAgentChat = useCallback(
-    async (userMessage: string, chatMode: ResumeAgentChatMode) => {
+    async (
+      userMessage: string,
+      opts?: { skillId?: string; confirmProposedAction?: boolean },
+    ) => {
       const cleanMsg = userMessage.trim();
       if (!cleanMsg) return;
       composeAbortRef.current?.abort();
       const controller = new AbortController();
       composeAbortRef.current = controller;
 
+      const activePinned = pinnedMaterialIdsRef.current;
+      const activeScale = synthesisScaleIdRef.current;
+      const storeState = useSettingsStore.getState();
+
       setAgentRunning(true);
       setStreamStage('selecting');
-      setStageMessage('Agent 正在读取当前简历、用料配方并检索匹配素材…');
+      setStageMessage('正在识别你的意图并通过资料库 RAG 检索切片…');
       setLiveSectionHint('');
       setReasoningStream('');
       setOutputStream('');
       setLiveToolTraces([]);
+      setLiveIntent(null);
       setLiveTelemetry(null);
       setError(null);
 
@@ -683,9 +777,9 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         const pricingMap = loadCustomModelPricing();
         const activePricing =
           pricingMap[normalizePricingKey(aiHdrs['x-model'])] ?? pricingMap['*'] ?? undefined;
-        const customStrategyObj = useSettingsStore
-          .getState()
-          .customSynthesisStrategies.find((s) => s.id === synthesisScaleId);
+        const customStrategyObj = storeState.customSynthesisStrategies.find(
+          (s) => s.id === activeScale,
+        );
 
         const res = await fetch(`/api/career/drafts/${draftId}/agent-chat`, {
           method: 'POST',
@@ -697,9 +791,13 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           },
           body: JSON.stringify({
             message: cleanMsg,
-            chatMode,
-            pinnedMaterialIds,
-            synthesisScaleId,
+            chatMode: 'auto',
+            ...(opts?.skillId ? { skillId: opts.skillId } : {}),
+            ...(opts?.confirmProposedAction ? { confirmProposedAction: true } : {}),
+            customSkills: storeState.customAgentSkills,
+            disabledSkillIds: storeState.disabledSkillIds,
+            pinnedMaterialIds: activePinned,
+            synthesisScaleId: activeScale,
             ...(customStrategyObj ? { customSynthesisStrategy: customStrategyObj } : {}),
             expectedRevision: latestRevisionRef.current || undefined,
             allowLocalFallback: !hasModel(),
@@ -743,6 +841,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             if (evt.type === 'stage') {
               setStreamStage(evt.stage);
               setStageMessage(evt.message);
+            } else if (evt.type === 'intent') {
+              setLiveIntent(evt.intent);
             } else if (evt.type === 'tool') {
               setLiveToolTraces((prev) => [...prev, evt.trace]);
             } else if (evt.type === 'delta') {
@@ -835,9 +935,10 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           composeAbortRef.current = null;
         }
         setAgentRunning(false);
+        setLiveIntent(null);
       }
     },
-    [draftId, pinnedMaterialIds, synthesisScaleId],
+    [draftId],
   );
 
   const runRollbackSnapshot = useCallback(
@@ -878,6 +979,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   );
 
   useEffect(() => {
+    if (loadedDraftIdRef.current === draftId) return;
+    loadedDraftIdRef.current = draftId;
     let current = true;
     void loadAll().then((loaded) => {
       if (
@@ -891,7 +994,9 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       }
     });
     return () => { current = false; };
-  }, [loadAll, runCompose]);
+    // Only run initial load once per draftId so scale/pin adjustments never get overwritten
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftId]);
 
   const saveResumeSections = async (nextSections: ResumeSection[], successMsg?: string) => {
     if (!resume || !draft) return;
@@ -1109,9 +1214,11 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           job={job}
           allMaterials={allMaterials}
           pinnedMaterialIds={pinnedMaterialIds}
-          onChangePinnedMaterialIds={setPinnedMaterialIds}
+          onChangePinnedMaterialIds={handleChangePinnedMaterialIds}
           synthesisScaleId={synthesisScaleId}
-          onChangeSynthesisScaleId={setSynthesisScaleId}
+          onChangeSynthesisScaleId={handleChangeSynthesisScaleId}
+          scaleChangedPendingRecompose={scaleChangedPendingRecompose}
+          onDismissScalePrompt={() => setScaleChangedPendingRecompose(false)}
           composing={composing}
           agentRunning={agentRunning}
           rollingBackId={rollingBackId}
@@ -1125,12 +1232,13 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           streamMaterials={streamMaterials}
           liveTelemetry={liveTelemetry}
           liveToolTraces={liveToolTraces}
+          liveIntent={liveIntent}
           activeModelId={activeModelId}
           activeBaseURL={activeBaseURL}
           customRate={customRate}
           onSaveCustomRate={handleSaveCustomRate}
           onRunCompose={(opts) => void runCompose(opts)}
-          onSendAgentMessage={(msg, mode) => void runAgentChat(msg, mode)}
+          onSendAgentMessage={(msg, opts) => void runAgentChat(msg, opts)}
           onStopActiveRun={stopActiveRun}
           onRollbackSnapshot={(sid) => void runRollbackSnapshot(sid)}
           onFinalize={() => void runFinalize()}

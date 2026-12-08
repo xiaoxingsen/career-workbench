@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { SynthesisScaleId, SynthesisStrategyDefinition } from '@/lib/career/types';
+import type { AgentSkillDefinition, SynthesisScaleId, SynthesisStrategyDefinition } from '@/lib/career/types';
 import { DEFAULT_SYNTHESIS_SCALE_ID } from '@/lib/career/optimizer/synthesis-presets';
 
 export type BuiltinAIProvider = 'openai' | 'deepseek' | 'anthropic' | 'gemini';
@@ -117,6 +117,45 @@ export const CUSTOM_PROVIDER_TEMPLATES: Array<{
   },
 ];
 
+export interface EmbeddingPreset {
+  id: string;
+  label: string;
+  baseURL: string;
+  model: string;
+  requiresKey: boolean;
+}
+
+export const EMBEDDING_PRESETS: EmbeddingPreset[] = [
+  {
+    id: 'siliconflow',
+    label: '硅基流动 BAAI/bge-m3（中文推荐）',
+    baseURL: 'https://api.siliconflow.cn/v1',
+    model: 'BAAI/bge-m3',
+    requiresKey: true,
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI text-embedding-3-small',
+    baseURL: 'https://api.openai.com/v1',
+    model: 'text-embedding-3-small',
+    requiresKey: true,
+  },
+  {
+    id: 'ollama',
+    label: 'Ollama 本地 bge-m3（免费离线）',
+    baseURL: 'http://localhost:11434/v1',
+    model: 'bge-m3',
+    requiresKey: false,
+  },
+  {
+    id: 'gemini',
+    label: 'Google Gemini text-embedding-004',
+    baseURL: 'https://generativelanguage.googleapis.com/v1beta',
+    model: 'text-embedding-004',
+    requiresKey: true,
+  },
+];
+
 interface ProviderConfig {
   baseURL: string;
   model: string;
@@ -131,6 +170,12 @@ interface SettingsStore {
   customProviders: CustomProviderDefinition[];
   defaultSynthesisScaleId: SynthesisScaleId;
   customSynthesisStrategies: SynthesisStrategyDefinition[];
+  embeddingEnabled: boolean;
+  embeddingBaseURL: string;
+  embeddingApiKey: string;
+  embeddingModel: string;
+  customAgentSkills: AgentSkillDefinition[];
+  disabledSkillIds: string[];
   autoSave: boolean;
   autoSaveInterval: number;
   showLegacyModules: boolean;
@@ -154,6 +199,19 @@ interface SettingsStore {
     patch: Partial<Omit<SynthesisStrategyDefinition, 'id' | 'builtin'>>,
   ) => void;
   removeCustomSynthesisStrategy: (id: string) => void;
+  setEmbeddingConfig: (patch: {
+    enabled?: boolean;
+    baseURL?: string;
+    apiKey?: string;
+    model?: string;
+  }) => void;
+  addCustomAgentSkill: (input: Omit<AgentSkillDefinition, 'id' | 'builtin'>) => string;
+  updateCustomAgentSkill: (
+    id: string,
+    patch: Partial<Omit<AgentSkillDefinition, 'id' | 'builtin'>>,
+  ) => void;
+  removeCustomAgentSkill: (id: string) => void;
+  toggleAgentSkill: (id: string, enabled: boolean) => void;
   addCustomProvider: (input: {
     name: string;
     protocol: AIProtocol;
@@ -179,6 +237,8 @@ const CUSTOM_PROVIDERS_KEY = 'jade_custom_providers';
 const LEGACY_MODULES_KEY = 'jade_show_legacy_modules';
 const SYNTHESIS_STRATEGIES_KEY = 'jade_synthesis_strategies_v1';
 const DEFAULT_SYNTHESIS_SCALE_KEY = 'jade_default_synthesis_scale_v1';
+const EMBEDDING_CONFIG_KEY = 'jade_embedding_config_v1';
+const AGENT_SKILLS_KEY = 'jade_agent_skills_v1';
 
 const PROVIDER_DEFAULTS: Record<BuiltinAIProvider, ProviderConfig> = {
   openai: { baseURL: 'https://api.openai.com/v1', model: 'gpt-4o', apiKey: '' },
@@ -272,6 +332,70 @@ function loadDefaultSynthesisScaleId(): SynthesisScaleId {
   }
 }
 
+interface PersistedEmbeddingConfig {
+  enabled: boolean;
+  baseURL: string;
+  apiKey: string;
+  model: string;
+}
+
+function loadEmbeddingConfig(): PersistedEmbeddingConfig {
+  const defaults: PersistedEmbeddingConfig = {
+    enabled: false,
+    baseURL: 'https://api.siliconflow.cn/v1',
+    apiKey: '',
+    model: 'BAAI/bge-m3',
+  };
+  if (typeof window === 'undefined') return defaults;
+  try {
+    const raw = localStorage.getItem(EMBEDDING_CONFIG_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<PersistedEmbeddingConfig>;
+    return {
+      enabled: parsed.enabled === true,
+      baseURL: typeof parsed.baseURL === 'string' && parsed.baseURL.trim() ? parsed.baseURL.trim() : defaults.baseURL,
+      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
+      model: typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : defaults.model,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveEmbeddingConfig(cfg: PersistedEmbeddingConfig) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(EMBEDDING_CONFIG_KEY, JSON.stringify(cfg));
+  } catch { /* ignore */ }
+}
+
+interface PersistedSkillsState {
+  customAgentSkills: AgentSkillDefinition[];
+  disabledSkillIds: string[];
+}
+
+function loadAgentSkillsState(): PersistedSkillsState {
+  if (typeof window === 'undefined') return { customAgentSkills: [], disabledSkillIds: [] };
+  try {
+    const raw = localStorage.getItem(AGENT_SKILLS_KEY);
+    if (!raw) return { customAgentSkills: [], disabledSkillIds: [] };
+    const parsed = JSON.parse(raw) as Partial<PersistedSkillsState>;
+    return {
+      customAgentSkills: Array.isArray(parsed.customAgentSkills) ? parsed.customAgentSkills : [],
+      disabledSkillIds: Array.isArray(parsed.disabledSkillIds) ? parsed.disabledSkillIds.map(String) : [],
+    };
+  } catch {
+    return { customAgentSkills: [], disabledSkillIds: [] };
+  }
+}
+
+function saveAgentSkillsState(state: PersistedSkillsState) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(AGENT_SKILLS_KEY, JSON.stringify(state));
+  } catch { /* ignore */ }
+}
+
 function getFingerprint(): string | null {
   if (typeof window === 'undefined') return null;
   return localStorage.getItem('jade_fingerprint');
@@ -334,13 +458,29 @@ function loadApiKeyLocally(): string {
 }
 
 export function getAIHeaders(): Record<string, string> {
-  const { aiProvider, aiApiKey, aiBaseURL, aiModel, customProviders } = useSettingsStore.getState();
+  const {
+    aiProvider,
+    aiApiKey,
+    aiBaseURL,
+    aiModel,
+    customProviders,
+    embeddingEnabled,
+    embeddingBaseURL,
+    embeddingApiKey,
+    embeddingModel,
+  } = useSettingsStore.getState();
   const headers: Record<string, string> = {};
   const protocol = resolveProviderProtocol(aiProvider, customProviders);
   headers['x-provider'] = protocol;
   if (aiApiKey) headers['x-api-key'] = aiApiKey;
   if (aiBaseURL) headers['x-base-url'] = aiBaseURL;
   if (aiModel) headers['x-model'] = aiModel;
+  if (embeddingEnabled) {
+    headers['x-embedding-enabled'] = '1';
+    if (embeddingBaseURL) headers['x-embedding-base-url'] = embeddingBaseURL;
+    if (embeddingApiKey) headers['x-embedding-api-key'] = embeddingApiKey;
+    if (embeddingModel) headers['x-embedding-model'] = embeddingModel;
+  }
   return headers;
 }
 
@@ -352,6 +492,12 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   customProviders: [],
   defaultSynthesisScaleId: DEFAULT_SYNTHESIS_SCALE_ID,
   customSynthesisStrategies: [],
+  embeddingEnabled: false,
+  embeddingBaseURL: 'https://api.siliconflow.cn/v1',
+  embeddingApiKey: '',
+  embeddingModel: 'BAAI/bge-m3',
+  customAgentSkills: [],
+  disabledSkillIds: [],
   autoSave: true,
   autoSaveInterval: 500,
   showLegacyModules: false,
@@ -560,6 +706,86 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     }
   },
 
+  setEmbeddingConfig: (patch) => {
+    const next: PersistedEmbeddingConfig = {
+      enabled: patch.enabled !== undefined ? patch.enabled : get().embeddingEnabled,
+      baseURL: patch.baseURL !== undefined ? patch.baseURL : get().embeddingBaseURL,
+      apiKey: patch.apiKey !== undefined ? patch.apiKey : get().embeddingApiKey,
+      model: patch.model !== undefined ? patch.model : get().embeddingModel,
+    };
+    saveEmbeddingConfig(next);
+    set({
+      embeddingEnabled: next.enabled,
+      embeddingBaseURL: next.baseURL,
+      embeddingApiKey: next.apiKey,
+      embeddingModel: next.model,
+    });
+  },
+
+  addCustomAgentSkill: (input) => {
+    const id = `skill-${crypto.randomUUID().slice(0, 8)}`;
+    const cleanSlash = (input.slash || '').trim().replace(/^\/+/, '');
+    const def: AgentSkillDefinition = {
+      ...input,
+      id,
+      slash: `/${cleanSlash || `custom-${id.slice(-4)}`}`,
+      name: input.name.trim() || '自定义技能',
+      shortLabel: (input.shortLabel || input.name).trim().slice(0, 10) || '自定义',
+      icon: input.icon || '⚡',
+      builtin: false,
+      enabled: true,
+    };
+    const nextCustom = [...get().customAgentSkills, def];
+    saveAgentSkillsState({
+      customAgentSkills: nextCustom,
+      disabledSkillIds: get().disabledSkillIds,
+    });
+    set({ customAgentSkills: nextCustom });
+    return id;
+  },
+
+  updateCustomAgentSkill: (id, patch) => {
+    const nextCustom = get().customAgentSkills.map((item) => {
+      if (item.id !== id) return item;
+      const slash =
+        patch.slash !== undefined
+          ? `/${patch.slash.trim().replace(/^\/+/, '') || item.slash.replace(/^\/+/, '')}`
+          : item.slash;
+      return {
+        ...item,
+        ...patch,
+        slash,
+      };
+    });
+    saveAgentSkillsState({
+      customAgentSkills: nextCustom,
+      disabledSkillIds: get().disabledSkillIds,
+    });
+    set({ customAgentSkills: nextCustom });
+  },
+
+  removeCustomAgentSkill: (id) => {
+    const nextCustom = get().customAgentSkills.filter((item) => item.id !== id);
+    const nextDisabled = get().disabledSkillIds.filter((x) => x !== id);
+    saveAgentSkillsState({
+      customAgentSkills: nextCustom,
+      disabledSkillIds: nextDisabled,
+    });
+    set({ customAgentSkills: nextCustom, disabledSkillIds: nextDisabled });
+  },
+
+  toggleAgentSkill: (id, enabled) => {
+    const prev = get().disabledSkillIds;
+    const nextDisabled = enabled
+      ? prev.filter((x) => x !== id)
+      : Array.from(new Set([...prev, id]));
+    saveAgentSkillsState({
+      customAgentSkills: get().customAgentSkills,
+      disabledSkillIds: nextDisabled,
+    });
+    set({ disabledSkillIds: nextDisabled });
+  },
+
   setAutoSave: (enabled) => {
     set({ autoSave: enabled });
     syncToServer(get());
@@ -586,6 +812,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     const customProviders = loadCustomProviders();
     const customSynthesisStrategies = loadCustomSynthesisStrategies();
     const defaultSynthesisScaleId = loadDefaultSynthesisScaleId();
+    const embeddingCfg = loadEmbeddingConfig();
+    const skillsState = loadAgentSkillsState();
     let showLegacyModules = false;
     if (typeof window !== 'undefined') {
       try {
@@ -597,6 +825,12 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       customProviders,
       customSynthesisStrategies,
       defaultSynthesisScaleId,
+      embeddingEnabled: embeddingCfg.enabled,
+      embeddingBaseURL: embeddingCfg.baseURL,
+      embeddingApiKey: embeddingCfg.apiKey,
+      embeddingModel: embeddingCfg.model,
+      customAgentSkills: skillsState.customAgentSkills,
+      disabledSkillIds: skillsState.disabledSkillIds,
       showLegacyModules,
     });
 

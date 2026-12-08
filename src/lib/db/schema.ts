@@ -129,4 +129,5 @@ export {
   careerReferenceMaterials,
   careerPromptPacks,
   careerMatchLenses,
+  careerRagChunks,
 } from './schema-career';

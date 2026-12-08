@@ -3,7 +3,9 @@ import { extractAIConfig, getModel, isLocalBaseURL } from '@/lib/ai/provider';
 import { failure, requireUser, unauthorized } from '@/lib/career/http';
 import { runResumeAgentTurn } from '@/lib/career/optimizer/resume-agent';
 import type { CustomModelPricingOverride } from '@/lib/career/optimizer/telemetry';
+import { extractEmbeddingConfigFromRequest } from '@/lib/career/optimizer/vault-rag';
 import type {
+  AgentSkillDefinition,
   ResumeAgentChatMode,
   ResumeAgentStreamEvent,
   SynthesisScaleId,
@@ -40,6 +42,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const body = (await request.json().catch(() => ({}))) as {
       message?: unknown;
       chatMode?: unknown;
+      skillId?: unknown;
+      confirmProposedAction?: unknown;
+      customSkills?: unknown;
+      disabledSkillIds?: unknown;
       synthesisScaleId?: unknown;
       customSynthesisStrategy?: unknown;
       pinnedMaterialIds?: unknown;
@@ -51,6 +57,19 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const userMessage = typeof body.message === 'string' ? body.message : '';
     const chatMode: ResumeAgentChatMode = body.chatMode === 'qa_only' ? 'qa_only' : 'auto';
+    const skillId =
+      typeof body.skillId === 'string' && body.skillId.trim() ? body.skillId.trim() : undefined;
+    const confirmProposedAction = body.confirmProposedAction === true;
+    const customSkills = Array.isArray(body.customSkills)
+      ? body.customSkills.filter(
+          (x): x is AgentSkillDefinition =>
+            Boolean(x && typeof x === 'object' && typeof (x as Record<string, unknown>).name === 'string'),
+        )
+      : undefined;
+    const disabledSkillIds = Array.isArray(body.disabledSkillIds)
+      ? body.disabledSkillIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : undefined;
+    const embeddingConfig = extractEmbeddingConfigFromRequest(request);
     const synthesisScaleId =
       typeof body.synthesisScaleId === 'string' && body.synthesisScaleId.trim()
         ? (body.synthesisScaleId.trim() as SynthesisScaleId)
@@ -103,6 +122,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
               draftId: id,
               userMessage,
               chatMode,
+              skillId,
+              confirmProposedAction,
+              customSkills,
+              disabledSkillIds,
+              embeddingConfig,
               synthesisScaleId,
               customSynthesisStrategy,
               pinnedMaterialIds,
@@ -156,6 +180,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       draftId: id,
       userMessage,
       chatMode,
+      skillId,
+      confirmProposedAction,
+      customSkills,
+      disabledSkillIds,
+      embeddingConfig,
       synthesisScaleId,
       customSynthesisStrategy,
       pinnedMaterialIds,

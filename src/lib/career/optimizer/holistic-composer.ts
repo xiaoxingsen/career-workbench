@@ -26,6 +26,7 @@ import type {
   SynthesisStrategyDefinition,
 } from '../types';
 import { loadSelectedMaterials, searchMaterialsInPool } from './context';
+import { retrieveVaultRagChunks, type EmbeddingConfig } from './vault-rag';
 import { buildWritingGuardPrompt, resolveEffectivePromptPack } from './prompts';
 import {
   cleanBulletText,
@@ -53,6 +54,7 @@ export interface ComposeTailoredResumeInput {
   pinnedMaterialIds?: string[];
   synthesisScaleId?: SynthesisScaleId;
   customSynthesisStrategy?: SynthesisStrategyDefinition;
+  embeddingConfig?: EmbeddingConfig;
   customInstruction?: string;
   expectedRevision?: number;
   allowLocalFallback?: boolean;
@@ -112,9 +114,10 @@ async function selectCoreMaterials(input: {
   customInstruction?: string;
   explicitMaterialIds?: string[];
   pinnedMaterialIds?: string[];
+  embeddingConfig?: EmbeddingConfig;
   workAnchors: WorkAnchor[];
   model?: LanguageModel;
-}): Promise<{ materials: ContextMaterialItem[]; reasonMap: Map<string, string> }> {
+}): Promise<{ materials: ContextMaterialItem[]; reasonMap: Map<string, string>; ragHitsCount: number }> {
   const reasonMap = new Map<string, string>();
   const queryText = [input.jobTitle, input.jobJd, input.customInstruction].filter(Boolean).join('\n');
 
@@ -131,31 +134,55 @@ async function selectCoreMaterials(input: {
     for (const m of loaded) {
       reasonMap.set(m.id, defaultMaterialUsageNote(m.positioning, true));
     }
-    return { materials: loaded, reasonMap };
+    return { materials: loaded, reasonMap, ragHitsCount: 0 };
   }
 
   const cleanPinned = Array.from(
     new Set((input.pinnedMaterialIds ?? []).map((x) => x.trim()).filter(Boolean)),
   ).slice(0, 8);
 
-  const remainingSlots = Math.max(0, 8 - cleanPinned.length);
-  const hits =
-    remainingSlots > 0
-      ? await searchMaterialsInPool({
+  const [ragRes, poolHits] = await Promise.all([
+    retrieveVaultRagChunks({
+      userId: input.userId,
+      query: queryText,
+      sourceTypeFilter: 'reference_material',
+      pinnedMaterialIds: cleanPinned,
+      embeddingConfig: input.embeddingConfig,
+      topK: 16,
+      maxChunksPerSource: 2,
+    }).catch(() => ({ hits: [], stats: { totalSources: 0, totalChunks: 0, retrievalMode: 'bm25' as const } })),
+    cleanPinned.length < 8
+      ? searchMaterialsInPool({
           userId: input.userId,
           query: queryText,
           excludeIds: cleanPinned,
-          topK: Math.max(remainingSlots, 12),
+          topK: 12,
         })
-      : [];
+      : Promise.resolve([]),
+  ]);
 
-  if (cleanPinned.length === 0 && hits.length === 0) {
-    return { materials: [], reasonMap };
+  const ragChunksBySource = new Map<string, string[]>();
+  const ragOrderedIds: string[] = [];
+  for (const h of ragRes.hits) {
+    if (h.sourceType !== 'reference_material') continue;
+    const list = ragChunksBySource.get(h.sourceId) ?? [];
+    list.push(`【${h.headingPath}】\n${h.content}`);
+    ragChunksBySource.set(h.sourceId, list);
+    if (!ragOrderedIds.includes(h.sourceId)) ragOrderedIds.push(h.sourceId);
   }
 
-  const hitMap = new Map(hits.map((h) => [h.material.id, h]));
-  const chosenAutoIds = hits.slice(0, remainingSlots).map((h) => h.material.id);
-  const chosenIds = [...cleanPinned, ...chosenAutoIds].slice(0, 8);
+  const poolIdOrder = poolHits.map((h) => h.material.id);
+  const autoIdsMerged = Array.from(
+    new Set([...ragOrderedIds.filter((id) => !cleanPinned.includes(id)), ...poolIdOrder]),
+  );
+
+  if (cleanPinned.length === 0 && autoIdsMerged.length === 0) {
+    return { materials: [], reasonMap, ragHitsCount: 0 };
+  }
+
+  const remainingSlots = Math.max(0, 8 - cleanPinned.length);
+  const chosenIds = [...cleanPinned, ...autoIdsMerged.slice(0, remainingSlots)].slice(0, 8);
+  const hitMap = new Map(poolHits.map((h) => [h.material.id, h]));
 
   const loaded = await loadSelectedMaterials(input.userId, chosenIds, 8, {
     queryText,
@@ -163,10 +190,17 @@ async function selectCoreMaterials(input: {
   });
   const pinnedSet = new Set(cleanPinned);
   for (const m of loaded) {
+    const ragBlocks = ragChunksBySource.get(m.id);
+    if (ragBlocks && ragBlocks.length > 0) {
+      const mergedRag = ragBlocks.join('\n\n').slice(0, 3200);
+      if (mergedRag.length > 120) {
+        m.contentSnippet = mergedRag;
+      }
+    }
     const hit = hitMap.get(m.id);
     reasonMap.set(m.id, defaultMaterialUsageNote(m.positioning, pinnedSet.has(m.id), hit?.matchedTerms ?? []));
   }
-  return { materials: loaded, reasonMap };
+  return { materials: loaded, reasonMap, ragHitsCount: ragRes.hits.length };
 }
 
 function detectLiveSectionHint(outputText: string): string {
@@ -383,14 +417,15 @@ export async function composeTailoredResumeForDraft(
     ),
   );
 
-  // Stage 1: Select Top 5~8 materials from A-library (fast deterministic full-pool + .md search)
-  const { materials, reasonMap } = await selectCoreMaterials({
+  // Stage 1: Select Top 5~8 materials from A-library via Personal Vault RAG + pool ranking
+  const { materials, reasonMap, ragHitsCount } = await selectCoreMaterials({
     userId: input.userId,
     jobTitle: job.title,
     jobJd: job.jd ?? '',
     customInstruction: input.customInstruction,
     explicitMaterialIds: input.materialIds,
     pinnedMaterialIds: input.pinnedMaterialIds ?? (input.materialIds ? undefined : pinnedIds),
+    embeddingConfig: input.embeddingConfig,
     workAnchors,
   });
 
@@ -967,19 +1002,19 @@ export async function composeTailoredResumeForDraft(
     .join('\n');
 
   const briefingContent = [
-    `已按 **【${activeStrategy.name}】** 尺度为 **${job.company} · ${job.title}** 生成通盘定制简历（${selectedMaterials.length} 份核心素材参与融合，锁定 ${workAnchors.length} 段真实在职公司与时间硬锚点）。`,
+    `已按 **【${activeStrategy.name}】** 尺度为 **${job.company} · ${job.title}** 生成通盘定制简历（${selectedMaterials.length} 份高相关参考资料参与融合，锁定 ${workAnchors.length} 段真实在职公司与时间硬锚点）。`,
     '',
-    '**核心排兵布阵：**',
+    '**核心写作策略：**',
     ...composed.strategySummary.map((s) => `- ${s}`),
-    ...(selectedMaterials.length > 0 ? ['', '**本版主要选用素材：**', matListSummary] : []),
+    ...(selectedMaterials.length > 0 ? ['', '**本版主要参考资料：**', matListSummary] : []),
     ...(composed.metricsToVerify.length > 0
       ? [
           '',
-          `> ⚠️ 有 **${composed.metricsToVerify.length} 处** 量化数值已作为参考值填入正文（未留方括号占位符），可在上方「待核数字」胶囊或右侧直接确认修改。`,
+          `> ⚠️ 有 **${composed.metricsToVerify.length} 处** AI 估算参考数值已直接填入正文，建议点击上方「AI估算数据待核」或直接在右侧确认修改。`,
         ]
       : []),
     '',
-    '你可以继续在下方**仅追问溯源**（如问我哪段用了什么素材、为什么这样拼，不会改动右侧正文），或直接让我**局部微调指定段落**。',
+    '你可以直接在下方提问（例如问我哪段用了哪些资料、为什么这么拼，不会误改简历），或直接告诉我你想调整哪一段。',
   ].join('\n');
 
   const initialAssistantMessage: ResumeAgentMessage = {
@@ -992,6 +1027,13 @@ export async function composeTailoredResumeForDraft(
     changedScopes: ['整份简历'],
     snapshotId,
     ...(prevSession?.activeSnapshotId ? { previousSnapshotId: prevSession.activeSnapshotId } : {}),
+    detectedIntent: {
+      category: 'full_recompose',
+      policy: 'direct_mutate',
+      label: '通盘生成定制初稿',
+      confidence: 'high',
+    },
+    ...(ragHitsCount > 0 ? { ragHitsCount } : {}),
     provenanceHighlights: finalProvenance.slice(0, 5),
     followUpSuggestions,
     ...(thinkingSummary ? { thinkingSummary } : {}),

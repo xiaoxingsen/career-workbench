@@ -297,3 +297,21 @@ export const careerMatchLenses = sqliteTable('career_match_lenses', {
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });
+
+export const careerRagChunks = sqliteTable('career_rag_chunks', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  sourceType: text('source_type', { enum: ['master_fact', 'reference_material'] }).notNull(),
+  sourceId: text('source_id').notNull(),
+  sourceTitle: text('source_title').notNull().default(''),
+  positioning: text('positioning').notNull().default('unassigned'),
+  headingPath: text('heading_path').notNull().default(''),
+  chunkIndex: integer('chunk_index').notNull().default(0),
+  content: text('content').notNull(),
+  tokenEstimate: integer('token_estimate').notNull().default(0),
+  termsJson: text('terms_json').notNull().default('[]'),
+  contentHash: text('content_hash').notNull().default(''),
+  embeddingJson: text('embedding_json'),
+  embeddingModel: text('embedding_model').notNull().default(''),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
