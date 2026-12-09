@@ -26,6 +26,7 @@ import type {
   SynthesisStrategyDefinition,
 } from '../types';
 import { loadSelectedMaterials, searchMaterialsInPool } from './context';
+import { recordAiTrace } from './ai-trace-log';
 import { retrieveVaultRagChunks, type EmbeddingConfig } from './vault-rag';
 import { buildHolisticWritingStylePrompt, resolveEffectivePromptPack } from './prompts';
 import {
@@ -413,6 +414,22 @@ export async function composeTailoredResumeForDraft(
     input.customSynthesisStrategy ? [input.customSynthesisStrategy] : undefined,
   );
   const isReconstruct = Boolean(activeStrategy.ignoreOriginalBullets || activeStrategy.id === 'reconstruct');
+  recordAiTrace({
+    category: 'compose',
+    event: 'compose.start',
+    status: 'start',
+    provider: input.modelMeta?.provider,
+    model: input.modelMeta?.modelId,
+    baseURL: input.modelMeta?.baseURL,
+    summary: `通盘定制开始（尺度：${activeStrategy.name}）`,
+    detail: {
+      draftId: input.draftId,
+      scaleId: activeStrategy.id,
+      isReconstruct,
+      embeddingEnabled: Boolean(input.embeddingConfig?.enabled),
+      hasModel: Boolean(input.model),
+    },
+  });
   const pinnedIds = Array.from(
     new Set(
       (
@@ -1100,6 +1117,24 @@ export async function composeTailoredResumeForDraft(
   };
 
   const finalDraft = await saveDraftAgentSessionOnly(input.userId, updatedDraft.id, nextSession);
+
+  recordAiTrace({
+    category: 'compose',
+    event: 'compose.done',
+    status: usedModel ? 'ok' : 'fallback',
+    provider: input.modelMeta?.provider,
+    model: input.modelMeta?.modelId,
+    baseURL: input.modelMeta?.baseURL,
+    durationMs: Date.now() - startedAt,
+    summary: `通盘定制完成（选用 ${initialSelectedMaterials.length} 份素材，RAG 命中 ${ragHitsCount} 条）`,
+    detail: {
+      draftId: input.draftId,
+      usedModel,
+      selectedMaterialsCount: initialSelectedMaterials.length,
+      ragHitsCount,
+      scaleId: activeStrategy.id,
+    },
+  });
 
   return {
     draft: finalDraft,

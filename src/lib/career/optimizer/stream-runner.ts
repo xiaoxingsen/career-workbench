@@ -1,5 +1,6 @@
 import { generateText, streamText, type LanguageModel, type LanguageModelUsage } from 'ai';
 import { jsonrepair } from 'jsonrepair';
+import { recordAiTrace } from './ai-trace-log';
 import { findMetricPlaceholders, stripMetricPlaceholders } from './pm-rubric';
 import {
   buildTelemetrySnapshot,
@@ -159,6 +160,16 @@ export async function streamModelPromptWithTelemetry(
   let latestRawUsage: unknown = undefined;
   let ttftMs: number | undefined = undefined;
   const llmStartedAt = Date.now();
+  recordAiTrace({
+    category: 'llm',
+    event: 'llm.start',
+    status: 'start',
+    provider,
+    model: modelId,
+    baseURL,
+    summary: `发起模型调用 ${provider || 'default'}/${modelId || 'unknown'}`,
+    detail: { promptChars: input.prompt.length },
+  });
 
   try {
     const streamRes =
@@ -308,6 +319,22 @@ export async function streamModelPromptWithTelemetry(
       finalUsage = aiRes.usage;
     }
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    recordAiTrace({
+      category: 'llm',
+      event: 'llm.error',
+      status: 'error',
+      provider,
+      model: modelId,
+      baseURL,
+      durationMs: Date.now() - llmStartedAt,
+      summary: `模型调用失败：${errMsg}`.slice(0, 180),
+      detail: {
+        abortReason,
+        errorName: err instanceof Error ? err.name : 'Error',
+        errorMessage: errMsg,
+      },
+    });
     if (abortReason === 'USER_ABORTED' || input.signal?.aborted) {
       throw Object.assign(new Error('已手动停止本次 AI 生成'), {
         status: 499,
@@ -346,6 +373,25 @@ export async function streamModelPromptWithTelemetry(
     rawUsage: latestRawUsage,
     durationMs: Date.now() - llmStartedAt,
     ttftMs,
+  });
+
+  recordAiTrace({
+    category: 'llm',
+    event: 'llm.done',
+    status: 'ok',
+    provider,
+    model: modelId,
+    baseURL,
+    durationMs: telemetry.durationMs,
+    summary: `模型调用完成 ${modelId || 'unknown'}（${telemetry.durationMs}ms，输出 ${telemetry.outputTokens} tok）`,
+    detail: {
+      ttftMs,
+      inputTokens: telemetry.inputTokens,
+      outputTokens: telemetry.outputTokens,
+      reasoningTokens: telemetry.reasoningTokens,
+      tokensPerSecond: telemetry.tokensPerSecond,
+      outputChars: outputText.length,
+    },
   });
 
   return {

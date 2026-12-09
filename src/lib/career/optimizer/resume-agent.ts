@@ -34,6 +34,7 @@ import type {
 } from '../types';
 import { classifyUserIntent } from './agent-intent';
 import { resolveEnabledAgentSkills } from './agent-skills';
+import { recordAiTrace } from './ai-trace-log';
 import { readMaterialsDeepDetail, searchMaterialsInPool, type MaterialPoolSearchHit } from './context';
 import { assembleManagedAgentContext } from './context-manager';
 import { buildHolisticWritingStylePrompt, resolveEffectivePromptPack } from './prompts';
@@ -714,6 +715,19 @@ export async function runResumeAgentTurn(
 
   const startedAt = Date.now();
   const emit = (event: ResumeAgentStreamEvent) => {
+    if (event.type === 'tool') {
+      recordAiTrace({
+        category: 'agent',
+        event: 'agent.tool',
+        status: 'ok',
+        durationMs: event.trace.elapsedMs,
+        summary: event.trace.summary,
+        detail: {
+          tool: event.trace.tool,
+          ...(event.trace.detail ? { detail: event.trace.detail } : {}),
+        },
+      });
+    }
     try {
       input.onEvent?.(event);
     } catch {
@@ -754,6 +768,53 @@ export async function runResumeAgentTurn(
   const activeSkill = detectedIntent.matchedSkillId
     ? enabledSkills.find((s) => s.id === detectedIntent.matchedSkillId)
     : undefined;
+
+  recordAiTrace({
+    category: 'agent',
+    event: 'agent.turn.start',
+    status: 'start',
+    provider: input.modelMeta?.provider,
+    model: input.modelMeta?.modelId,
+    baseURL: input.modelMeta?.baseURL,
+    summary: `Agent 轮次开始：${detectedIntent.label}（${activeStrategy.name}）`,
+    detail: {
+      draftId: input.draftId,
+      intent: detectedIntent.category,
+      policy: detectedIntent.policy,
+      skillId: activeSkill?.id ?? null,
+      scaleId: activeStrategy.id,
+      embeddingEnabled: Boolean(input.embeddingConfig?.enabled),
+      messagePreview: userMessageText.slice(0, 80),
+    },
+  });
+
+  const recordTurnDone = (opts: {
+    mutatedResume: boolean;
+    changedScopes?: string[];
+    settingsChanged?: string[];
+    ragHitsCount?: number;
+    fallback?: boolean;
+  }) => {
+    recordAiTrace({
+      category: 'agent',
+      event: 'agent.turn.done',
+      status: opts.fallback ? 'fallback' : 'ok',
+      provider: input.modelMeta?.provider,
+      model: input.modelMeta?.modelId,
+      baseURL: input.modelMeta?.baseURL,
+      durationMs: Date.now() - startedAt,
+      summary: opts.mutatedResume
+        ? `Agent 轮次完成：更新 ${(opts.changedScopes ?? ['简历']).join('、')}`
+        : 'Agent 轮次完成（仅回复未改稿）',
+      detail: {
+        draftId: input.draftId,
+        mutatedResume: opts.mutatedResume,
+        changedScopes: opts.changedScopes ?? [],
+        settingsChanged: opts.settingsChanged ?? [],
+        ragHitsCount: opts.ragHitsCount ?? 0,
+      },
+    });
+  };
 
   emit({
     type: 'intent',
@@ -901,6 +962,11 @@ export async function runResumeAgentTurn(
       updatedAt: assistantMsg.createdAt,
     };
     const savedDraft = await saveDraftAgentSessionOnly(input.userId, currentDraft.id, nextSession);
+    recordTurnDone({
+      mutatedResume: false,
+      ragHitsCount: ragRes.hits.length,
+      fallback: true,
+    });
     return {
       draft: savedDraft,
       resume: { ...liveResume, revision: savedDraft.revision },
@@ -1533,6 +1599,11 @@ export async function runResumeAgentTurn(
     if (templateSwitched) {
       liveResume = (await resumeRepository.findById(currentDraft.resumeId)) ?? liveResume;
     }
+    recordTurnDone({
+      mutatedResume: false,
+      settingsChanged,
+      ragHitsCount: activeRagHits.length,
+    });
     return {
       draft: savedDraft,
       resume: { ...liveResume, revision: savedDraft.revision },
@@ -1612,6 +1683,11 @@ export async function runResumeAgentTurn(
     if (templateSwitched) {
       liveResume = (await resumeRepository.findById(currentDraft.resumeId)) ?? liveResume;
     }
+    recordTurnDone({
+      mutatedResume: false,
+      settingsChanged,
+      ragHitsCount: activeRagHits.length,
+    });
     return {
       draft: savedDraft,
       resume: { ...liveResume, revision: savedDraft.revision },
@@ -1734,6 +1810,13 @@ export async function runResumeAgentTurn(
   if (!updatedResume) {
     throw new Error('读取更新后的简历失败');
   }
+
+  recordTurnDone({
+    mutatedResume: true,
+    changedScopes: patchApplied.changedScopes,
+    settingsChanged,
+    ragHitsCount: activeRagHits.length,
+  });
 
   return {
     draft: updatedDraft,

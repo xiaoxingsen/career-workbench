@@ -29,7 +29,7 @@ import { ResumePreview } from '@/components/preview/resume-preview';
 import { InterviewStarter } from './draft-editor';
 import { Notice } from './notice';
 import { QuickApplyModal } from './quick-apply-modal';
-import { ResumeAgentPanel } from './resume-agent-panel';
+import { ResumeAgentPanel, type PendingAgentUserMessage } from './resume-agent-panel';
 import { emitSummaryRefresh } from './use-dirty-guard';
 import {
   downloadDraftResume,
@@ -368,6 +368,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [scaleChangedPendingRecompose, setScaleChangedPendingRecompose] = useState(false);
   const [agentRunning, setAgentRunning] = useState(false);
   const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  const [pendingAgentMsg, setPendingAgentMsg] = useState<PendingAgentUserMessage | null>(null);
   const [liveToolTraces, setLiveToolTraces] = useState<ResumeAgentToolTrace[]>([]);
   const [liveIntent, setLiveIntent] = useState<AgentDetectedIntent | null>(null);
 
@@ -503,6 +504,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         setSynthesisScaleId(savedScale);
       }
       setConflictSections(null);
+      setPendingAgentMsg(null);
       setError(null);
       return loadedDraft;
     } catch (err) {
@@ -795,9 +797,9 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     async (
       userMessage: string,
       opts?: { skillId?: string; confirmProposedAction?: boolean },
-    ) => {
+    ): Promise<boolean> => {
       const cleanMsg = userMessage.trim();
-      if (!cleanMsg) return;
+      if (!cleanMsg) return false;
       composeAbortRef.current?.abort();
       const controller = new AbortController();
       composeAbortRef.current = controller;
@@ -806,6 +808,12 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       const activeScale = synthesisScaleIdRef.current;
       const storeState = useSettingsStore.getState();
 
+      setPendingAgentMsg({
+        content: cleanMsg,
+        ...(opts?.skillId ? { skillId: opts.skillId } : {}),
+        ...(opts?.confirmProposedAction ? { confirmProposedAction: true } : {}),
+        status: 'sending',
+      });
       setAgentRunning(true);
       setStreamStage('selecting');
       setStageMessage('正在识别你的意图并通过资料库 RAG 检索切片…');
@@ -989,6 +997,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         setStreamStage('done');
         setStageMessage('Agent 回复完成');
         setLiveSectionHint('');
+        setPendingAgentMsg(null);
+        return true;
       } catch (err) {
         const isAbort =
           controller.signal.aborted ||
@@ -997,14 +1007,29 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         if (isAbort) {
           setStreamStage('error');
           setStageMessage('已手动停止 Agent 响应');
-          toast.info('已停止本轮对话响应');
+          setPendingAgentMsg({
+            content: cleanMsg,
+            ...(opts?.skillId ? { skillId: opts.skillId } : {}),
+            ...(opts?.confirmProposedAction ? { confirmProposedAction: true } : {}),
+            status: 'error',
+            error: '已手动停止 Agent 响应，可点击重试或放回输入框修改。',
+          });
+          toast.info('已停止本轮对话响应，原消息已保留');
         } else {
           const msg = err instanceof Error ? err.message : 'Agent 对话失败';
           setStreamStage('error');
           setStageMessage(msg);
           setError(msg);
+          setPendingAgentMsg({
+            content: cleanMsg,
+            ...(opts?.skillId ? { skillId: opts.skillId } : {}),
+            ...(opts?.confirmProposedAction ? { confirmProposedAction: true } : {}),
+            status: 'error',
+            error: msg,
+          });
           toast.error(msg);
         }
+        return false;
       } finally {
         if (composeAbortRef.current === controller) {
           composeAbortRef.current = null;
@@ -1506,7 +1531,9 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           customRate={customRate}
           onSaveCustomRate={handleSaveCustomRate}
           onRunCompose={(opts) => void runCompose(opts)}
-          onSendAgentMessage={(msg, opts) => void runAgentChat(msg, opts)}
+          onSendAgentMessage={(msg, opts) => runAgentChat(msg, opts)}
+          pendingUserMessage={pendingAgentMsg}
+          onDismissPendingMessage={() => setPendingAgentMsg(null)}
           onStopActiveRun={stopActiveRun}
           onRollbackSnapshot={(sid) => void runRollbackSnapshot(sid)}
           onFinalize={() => void runFinalize()}

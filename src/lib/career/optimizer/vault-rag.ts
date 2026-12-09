@@ -7,6 +7,7 @@ import { conceptsOf } from '../lexicon';
 import { listReferenceMaterials } from '../materials';
 import { normalize } from '../text';
 import type { Fact, RagChunkHit } from '../types';
+import { recordAiTrace } from './ai-trace-log';
 import { getCachedLocalMaterialText } from './context';
 
 export interface EmbeddingConfig {
@@ -365,16 +366,63 @@ async function embedTextsOptional(
   config: EmbeddingConfig,
 ): Promise<number[][] | null> {
   if (texts.length === 0) return [];
+  const startedAt = Date.now();
+  const cleanBase = config.baseURL.replace(/\/+$/, '');
   if (config.embedFn) {
     try {
-      return await config.embedFn(texts, config);
-    } catch {
+      const vecs = await config.embedFn(texts, config);
+      recordAiTrace({
+        category: 'embedding',
+        event: 'embedding.request',
+        status: 'ok',
+        model: config.model,
+        baseURL: cleanBase || 'custom-embedFn',
+        durationMs: Date.now() - startedAt,
+        summary: `自定义向量函数成功（${texts.length} 条文本）`,
+        detail: {
+          textsCount: texts.length,
+          vectorsCount: vecs.length,
+          dimensions: vecs[0]?.length ?? 0,
+        },
+      });
+      return vecs;
+    } catch (err) {
+      const errMessage = err instanceof Error ? err.message : String(err);
+      recordAiTrace({
+        category: 'embedding',
+        event: 'embedding.request',
+        status: 'error',
+        model: config.model,
+        baseURL: cleanBase || 'custom-embedFn',
+        durationMs: Date.now() - startedAt,
+        summary: `自定义向量函数异常：${errMessage}`.slice(0, 180),
+        detail: {
+          textsCount: texts.length,
+          errorName: err instanceof Error ? err.name : 'Error',
+          errorMessage: errMessage,
+        },
+      });
       return null;
     }
   }
-  const cleanBase = config.baseURL.replace(/\/+$/, '');
   const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(cleanBase);
-  if (!config.apiKey && !isLocal) return null;
+  if (!config.apiKey && !isLocal) {
+    recordAiTrace({
+      category: 'embedding',
+      event: 'embedding.request',
+      status: 'fallback',
+      model: config.model,
+      baseURL: cleanBase,
+      durationMs: Date.now() - startedAt,
+      summary: '跳过远程向量请求：未配置 Embedding API Key',
+      detail: { textsCount: texts.length },
+    });
+    return null;
+  }
+
+  const endpoint = cleanBase.includes('generativelanguage.googleapis.com')
+    ? `${cleanBase}/models/${encodeURIComponent(config.model)}:embedContent`
+    : `${cleanBase}/embeddings`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
@@ -393,15 +441,56 @@ async function embedTextsOptional(
             }),
           },
         );
-        if (!res.ok) return null;
+        if (!res.ok) {
+          const httpError =
+            typeof res.text === 'function' ? (await res.text().catch(() => '')).slice(0, 200) : '';
+          recordAiTrace({
+            category: 'embedding',
+            event: 'embedding.request',
+            status: 'error',
+            model: config.model,
+            baseURL: cleanBase,
+            durationMs: Date.now() - startedAt,
+            summary: `向量请求失败 HTTP ${res.status}`,
+            detail: { endpoint, httpStatus: res.status, httpError, textsCount: texts.length },
+          });
+          return null;
+        }
         const json = (await res.json()) as { embedding?: { values?: number[] } };
-        if (!Array.isArray(json.embedding?.values)) return null;
+        if (!Array.isArray(json.embedding?.values)) {
+          recordAiTrace({
+            category: 'embedding',
+            event: 'embedding.request',
+            status: 'error',
+            model: config.model,
+            baseURL: cleanBase,
+            durationMs: Date.now() - startedAt,
+            summary: '向量响应缺少 embedding.values 字段',
+            detail: { endpoint, textsCount: texts.length },
+          });
+          return null;
+        }
         vectors.push(json.embedding.values);
       }
+      recordAiTrace({
+        category: 'embedding',
+        event: 'embedding.request',
+        status: 'ok',
+        model: config.model,
+        baseURL: cleanBase,
+        durationMs: Date.now() - startedAt,
+        summary: `向量请求成功（${vectors.length} 条，${vectors[0]?.length ?? 0} 维）`,
+        detail: {
+          endpoint,
+          textsCount: texts.length,
+          vectorsCount: vectors.length,
+          dimensions: vectors[0]?.length ?? 0,
+        },
+      });
       return vectors;
     }
 
-    const res = await fetch(`${cleanBase}/embeddings`, {
+    const res = await fetch(endpoint, {
       method: 'POST',
       signal: controller.signal,
       headers: {
@@ -413,14 +502,78 @@ async function embedTextsOptional(
         input: texts.map((t) => t.slice(0, 2000)),
       }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const httpError =
+        typeof res.text === 'function' ? (await res.text().catch(() => '')).slice(0, 200) : '';
+      recordAiTrace({
+        category: 'embedding',
+        event: 'embedding.request',
+        status: 'error',
+        model: config.model,
+        baseURL: cleanBase,
+        durationMs: Date.now() - startedAt,
+        summary: `向量请求失败 HTTP ${res.status}`,
+        detail: { endpoint, httpStatus: res.status, httpError, textsCount: texts.length },
+      });
+      return null;
+    }
     const json = (await res.json()) as { data?: Array<{ index: number; embedding: number[] }> };
-    if (!Array.isArray(json.data)) return null;
-    return json.data
+    if (!Array.isArray(json.data)) {
+      recordAiTrace({
+        category: 'embedding',
+        event: 'embedding.request',
+        status: 'error',
+        model: config.model,
+        baseURL: cleanBase,
+        durationMs: Date.now() - startedAt,
+        summary: '向量响应格式异常：缺少 data 数组',
+        detail: { endpoint, textsCount: texts.length },
+      });
+      return null;
+    }
+    const result = json.data
       .slice()
       .sort((a, b) => a.index - b.index)
       .map((item) => item.embedding);
-  } catch {
+    recordAiTrace({
+      category: 'embedding',
+      event: 'embedding.request',
+      status: 'ok',
+      model: config.model,
+      baseURL: cleanBase,
+      durationMs: Date.now() - startedAt,
+      summary: `向量请求成功（${result.length} 条，${result[0]?.length ?? 0} 维）`,
+      detail: {
+        endpoint,
+        textsCount: texts.length,
+        vectorsCount: result.length,
+        dimensions: result[0]?.length ?? 0,
+      },
+    });
+    return result;
+  } catch (err) {
+    const timedOut =
+      (err instanceof Error && err.name === 'AbortError') || controller.signal.aborted;
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    recordAiTrace({
+      category: 'embedding',
+      event: 'embedding.request',
+      status: 'error',
+      model: config.model,
+      baseURL: cleanBase,
+      durationMs: Date.now() - startedAt,
+      summary: timedOut
+        ? '向量请求超时（8000ms），将降级回本地 BM25'
+        : `向量请求异常：${errorMessage}`.slice(0, 180),
+      detail: {
+        endpoint,
+        timedOut,
+        timeoutMs: 8000,
+        errorName: err instanceof Error ? err.name : 'Error',
+        errorMessage,
+        textsCount: texts.length,
+      },
+    });
     return null;
   } finally {
     clearTimeout(timer);
@@ -469,6 +622,7 @@ export async function retrieveVaultRagChunks(input: {
   hits: RagChunkHit[];
   stats: { totalSources: number; totalChunks: number; retrievalMode: 'bm25' | 'hybrid_rrf' };
 }> {
+  const ragStartedAt = Date.now();
   const indexStats = await ensureVaultRagIndex(input.userId);
   const allRows = (await db
     .select()
@@ -546,14 +700,18 @@ export async function retrieveVaultRagChunks(input: {
   bm25Scored.sort((aItem, bItem) => bItem.bm25 - aItem.bm25);
 
   let retrievalMode: 'bm25' | 'hybrid_rrf' = 'bm25';
+  let shortlistCount = 0;
+  let missingVecCount = 0;
   const finalScores = new Map<string, number>(bm25Scored.map((item) => [item.row.id, item.bm25]));
 
   // Optional Dense Embedding Hybrid RRF over Top 48 BM25 shortlist + pinned
   if (input.embeddingConfig?.enabled || input.embeddingConfig?.embedFn) {
     const shortlist = bm25Scored.slice(0, 48).map((x) => x.row);
+    shortlistCount = shortlist.length;
     const missingVecRows = shortlist.filter(
       (r) => !r.embeddingJson || r.embeddingModel !== input.embeddingConfig!.model,
     );
+    missingVecCount = missingVecRows.length;
 
     const queryAndDocs = await embedTextsOptional(
       [input.query, ...missingVecRows.map((r) => `${r.headingPath}\n${r.content}`)],
@@ -649,6 +807,32 @@ export async function retrieveVaultRagChunks(input: {
     score: Number((finalScores.get(row.id) ?? 0).toFixed(3)),
     retrievalMode,
   }));
+
+  const embeddingRequested = Boolean(input.embeddingConfig?.enabled || input.embeddingConfig?.embedFn);
+  const topSources = Array.from(new Set(hits.map((h) => h.sourceTitle))).slice(0, 4);
+  recordAiTrace({
+    category: 'rag',
+    event: 'rag.retrieve',
+    status: embeddingRequested && retrievalMode !== 'hybrid_rrf' ? 'fallback' : 'ok',
+    model: input.embeddingConfig?.model,
+    baseURL: input.embeddingConfig?.baseURL,
+    durationMs: Date.now() - ragStartedAt,
+    summary:
+      retrievalMode === 'hybrid_rrf'
+        ? `RAG 向量混合检索（hybrid_rrf）命中 ${hits.length} 条切片`
+        : embeddingRequested
+          ? `已开启向量但调用失败，已自动降级回本地 BM25（命中 ${hits.length} 条切片）`
+          : `RAG 本地 BM25 检索命中 ${hits.length} 条切片`,
+    detail: {
+      retrievalMode,
+      embeddingEnabled: Boolean(input.embeddingConfig?.enabled),
+      totalChunks: indexStats.totalChunks,
+      shortlistCount,
+      missingVecCount,
+      hitsCount: hits.length,
+      topSources,
+    },
+  });
 
   return {
     hits,

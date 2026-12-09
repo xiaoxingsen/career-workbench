@@ -57,6 +57,14 @@ import { HolisticTelemetryPanel, type HolisticStreamStage } from './holistic-tel
 
 type ActiveDrawer = 'none' | 'materials_provenance' | 'metrics' | 'snapshots' | 'jd';
 
+export interface PendingAgentUserMessage {
+  content: string;
+  skillId?: string;
+  confirmProposedAction?: boolean;
+  status: 'sending' | 'error';
+  error?: string;
+}
+
 interface ResumeAgentPanelProps {
   draft: Draft & {
     latestMasterRevision: number;
@@ -94,7 +102,9 @@ interface ResumeAgentPanelProps {
   onSendAgentMessage: (
     message: string,
     opts?: { skillId?: string; confirmProposedAction?: boolean },
-  ) => void;
+  ) => Promise<boolean> | void;
+  pendingUserMessage?: PendingAgentUserMessage | null;
+  onDismissPendingMessage?: () => void;
   onStopActiveRun: () => void;
   onRollbackSnapshot: (snapshotId: string) => void;
   onFinalize: () => void;
@@ -130,6 +140,8 @@ export function ResumeAgentPanel({
   onSaveCustomRate,
   onRunCompose,
   onSendAgentMessage,
+  pendingUserMessage = null,
+  onDismissPendingMessage,
   onStopActiveRun,
   onRollbackSnapshot,
   onFinalize,
@@ -199,12 +211,20 @@ export function ResumeAgentPanel({
 
   const isBusy = composing || agentRunning;
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     const el = chatScrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [messages.length, isBusy, liveToolTraces.length, reasoningStream.length]);
+  }, [
+    messages.length,
+    isBusy,
+    liveToolTraces.length,
+    reasoningStream.length,
+    pendingUserMessage?.status,
+    pendingUserMessage?.content,
+  ]);
 
   const filteredMaterials = useMemo(() => {
     const q = matSearch.trim().toLowerCase();
@@ -265,13 +285,19 @@ export function ResumeAgentPanel({
     setNewSkillKeywords('');
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     const trimmed = inputText.trim();
     if (!trimmed || isBusy) return;
     const skillId = selectedSkillId || undefined;
     setInputText('');
     setSelectedSkillId(null);
-    onSendAgentMessage(trimmed, skillId ? { skillId } : undefined);
+    const ok = await onSendAgentMessage(trimmed, skillId ? { skillId } : undefined);
+    if (ok === false) {
+      setInputText((curr) => (curr.trim() ? curr : trimmed));
+      if (skillId) {
+        setSelectedSkillId((curr) => curr ?? skillId);
+      }
+    }
   };
 
   const triggerSkillQuick = (skill: AgentSkillDefinition) => {
@@ -963,6 +989,88 @@ export function ResumeAgentPanel({
           );
         })}
 
+        {/* Optimistic Pending / Failed User Message */}
+        {pendingUserMessage && (
+          <div className="space-y-1.5">
+            <div className="flex justify-end">
+              <div
+                className={`max-w-[88%] space-y-1 rounded-2xl rounded-tr-sm px-3.5 py-2.5 text-xs shadow-xs ${
+                  pendingUserMessage.status === 'error'
+                    ? 'border border-rose-300 bg-rose-50 text-rose-950 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-100'
+                    : 'bg-brand text-brand-foreground opacity-90'
+                }`}
+              >
+                <div className="whitespace-pre-wrap leading-5">{pendingUserMessage.content}</div>
+                {pendingUserMessage.status === 'sending' && (
+                  <div className="flex items-center justify-end gap-1 text-[10px] opacity-80">
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    <span>发送中…</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {pendingUserMessage.status === 'error' && (
+              <div className="ml-auto max-w-[92%] space-y-2 rounded-xl border border-rose-200 bg-rose-50/80 px-3 py-2 text-[11px] text-rose-900 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
+                <div className="flex items-start gap-1.5">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                  <span className="break-words">
+                    消息发送失败，内容已保留：{pendingUserMessage.error || '请检查模型设置或网络连接'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={isBusy}
+                    onClick={() => {
+                      if (inputText.trim() === pendingUserMessage.content.trim()) {
+                        setInputText('');
+                        setSelectedSkillId(null);
+                      }
+                      void onSendAgentMessage(pendingUserMessage.content, {
+                        ...(pendingUserMessage.skillId ? { skillId: pendingUserMessage.skillId } : {}),
+                        ...(pendingUserMessage.confirmProposedAction
+                          ? { confirmProposedAction: true }
+                          : {}),
+                      });
+                    }}
+                    className="h-6 bg-rose-600 px-2 text-[11px] text-white hover:bg-rose-700"
+                  >
+                    <RotateCcw className="mr-1 h-2.5 w-2.5" />
+                    重新发送
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setInputText(pendingUserMessage.content);
+                      if (pendingUserMessage.skillId) {
+                        setSelectedSkillId(pendingUserMessage.skillId);
+                      }
+                      setTimeout(() => inputRef.current?.focus(), 20);
+                    }}
+                    className="h-6 px-2 text-[11px]"
+                  >
+                    放回输入框修改
+                  </Button>
+                  {onDismissPendingMessage && (
+                    <button
+                      type="button"
+                      onClick={onDismissPendingMessage}
+                      className="px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      关闭提示
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Live Streaming Assistant Bubble */}
         {isBusy && (
           <div className="space-y-2">
@@ -1196,13 +1304,14 @@ export function ResumeAgentPanel({
         )}
 
         <textarea
+          ref={inputRef}
           rows={3}
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
-              handleSubmit();
+              void handleSubmit();
             }
           }}
           placeholder="追问出处、修改某段，或让 Agent 调整设置（如「取消之前锁定的素材，重新找几篇 AI/Agent 资料」「调成深度重构并重排」）…"
@@ -1245,7 +1354,7 @@ export function ResumeAgentPanel({
               <Button
                 size="xs"
                 disabled={!inputText.trim()}
-                onClick={handleSubmit}
+                onClick={() => void handleSubmit()}
                 className="bg-brand text-brand-foreground hover:bg-brand-hover"
               >
                 <Send className="mr-1 h-3 w-3" />
