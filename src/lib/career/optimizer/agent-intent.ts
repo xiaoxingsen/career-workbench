@@ -159,8 +159,11 @@ export function classifyUserIntent(input: {
   const cleanAfterSettings = hasSettingsAdjust
     ? clean.replace(SETTINGS_ADJUST_STRIP_REGEX, '').trim()
     : clean;
-  const hasImperativeEdit = IMPERATIVE_EDIT_REGEX.test(cleanAfterSettings);
-  const hasStrictQa = STRICT_QA_REGEX.test(clean);
+  const isConceptualHelpQuestion =
+    /(?:区别|差异|优缺点|对比|分别适合|什么意思|怎么选|有什么不同)[？?。\s]*$/.test(clean) &&
+    !/(?:把.{0,24}(?:改|换|调|重写)|改成|换成|重写|重排|帮我改|直接改)/.test(clean);
+  const hasImperativeEdit = !isConceptualHelpQuestion && IMPERATIVE_EDIT_REGEX.test(cleanAfterSettings);
+  const hasStrictQa = STRICT_QA_REGEX.test(clean) || isConceptualHelpQuestion;
   const hasAmbiguous = AMBIGUOUS_CRITIQUE_REGEX.test(clean);
 
   // 2.5 Settings / material pool adjustment only ("取消锁材并调成深度重构", "重新选几篇清分素材")

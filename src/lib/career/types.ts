@@ -375,6 +375,61 @@ export interface Overrides {
   holisticPlan?: HolisticPlanSnapshot;
   /** Persistent multi-turn Resume Agent conversation & snapshot history. */
   agentSession?: ResumeAgentSession;
+  /** User-locked bullets/paragraphs immune to full-resume or Agent overwrites. */
+  lockedItems?: LockedResumeItem[];
+}
+
+export type AgentExecutionTier =
+  | 'tier0_deterministic'
+  | 'tier1_direct_stream'
+  | 'tier2_bounded_agent'
+  | 'tier3_full_react';
+
+export interface InlineEditActionDefinition {
+  id: string;
+  label: string;
+  icon: string;
+  description: string;
+  instruction: string;
+  builtin?: boolean;
+}
+
+export interface LockedResumeItem {
+  key: string;
+  sectionType: 'summary' | 'work_experience' | 'projects' | 'skills';
+  groupLabel: string;
+  anchorId?: string;
+  bulletIndex?: number;
+  textSnapshot: string;
+  lockedAt: string;
+}
+
+export interface QuotedResumeTarget {
+  lockKey: string;
+  sectionType: 'summary' | 'work_experience' | 'projects' | 'skills';
+  sectionId: string;
+  sectionTitle: string;
+  groupLabel: string;
+  anchorId?: string;
+  itemIndex?: number;
+  bulletIndex?: number;
+  text: string;
+  bullets?: string[];
+}
+
+export interface InlineEditSuggestionItem {
+  id: string;
+  lockKey: string;
+  sectionType: 'summary' | 'work_experience' | 'projects' | 'skills';
+  sectionId: string;
+  groupLabel: string;
+  itemIndex?: number;
+  bulletIndex?: number;
+  before: string;
+  after: string;
+  diffSummary: string;
+  evidenceUsed: string[];
+  riskFlags: string[];
 }
 
 export type BuiltinSynthesisScaleId = 'faithful' | 'graft' | 'reconstruct';
@@ -471,6 +526,9 @@ export interface RagChunkHit {
   content: string;
   score: number;
   retrievalMode: 'bm25' | 'hybrid_rrf';
+  rerankScore?: number;
+  rerankMode?: 'local_structural' | 'rankllm' | 'cross_encoder';
+  expandedNeighborCount?: number;
 }
 
 export interface ResumeAgentToolTrace {
@@ -523,6 +581,9 @@ export interface ResumeAgentMessage {
   snapshotId?: string;
   previousSnapshotId?: string;
   detectedIntent?: AgentDetectedIntent;
+  executionTier?: AgentExecutionTier;
+  quotedTarget?: QuotedResumeTarget;
+  inlineSuggestions?: InlineEditSuggestionItem[];
   proposedAction?: AgentProposedAction;
   ragHitsCount?: number;
   settingsChanged?: string[];
@@ -569,6 +630,7 @@ export type ResumeAgentStreamEvent =
   | {
       type: 'intent';
       intent: AgentDetectedIntent;
+      executionTier?: AgentExecutionTier;
       elapsedMs: number;
     }
   | {
@@ -581,6 +643,7 @@ export type ResumeAgentStreamEvent =
       phase: 'reasoning' | 'generating';
       reasoningDelta?: string;
       textDelta?: string;
+      liveReplyMarkdown?: string;
       liveSectionHint: string;
       telemetry: HolisticTelemetrySnapshot;
     };

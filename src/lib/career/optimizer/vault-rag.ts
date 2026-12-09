@@ -8,6 +8,12 @@ import { listReferenceMaterials } from '../materials';
 import { normalize } from '../text';
 import type { Fact, RagChunkHit } from '../types';
 import { recordAiTrace } from './ai-trace-log';
+import {
+  rerankRagCandidates,
+  type RerankedCandidateResult,
+  type RerankerConfig,
+  type RerankerMode,
+} from './rag-reranker';
 import { getCachedLocalMaterialText } from './context';
 
 export interface EmbeddingConfig {
@@ -264,19 +270,32 @@ export async function ensureVaultRagIndex(userId: string): Promise<{
       overlapChars: 60,
     });
 
+    const roleTag =
+      mat.positioning === 'verified_work'
+        ? '亲历项目'
+        : mat.positioning === 'domain_study'
+          ? '行业参考'
+          : '待分配素材';
+    const domainTag = mat.domains.length > 0 ? `｜${mat.domains.slice(0, 3).join('/')}` : '';
+
     pieces.forEach((piece, idx) => {
       const terms = Array.from(
-        new Set(tokenizeForBm25(`${mat.title} ${mat.domains.join(' ')} ${piece.headingPath} ${piece.content}`)),
+        new Set(
+          tokenizeForBm25(
+            `${mat.title} ${mat.category} ${mat.domains.join(' ')} ${piece.headingPath} ${piece.content}`,
+          ),
+        ),
       ).slice(0, 90);
+      const contextualHeading = `[${roleTag}${domainTag}] ${piece.headingPath || mat.title}`;
       const contentHash = sha1Hash(
-        `reference_material\0${mat.id}\0${mat.positioning}\0${piece.headingPath}\0${piece.content}`,
+        `reference_material\0${mat.id}\0${mat.positioning}\0${contextualHeading}\0${piece.content}`,
       );
       desired.push({
         sourceType: 'reference_material',
         sourceId: mat.id,
         sourceTitle: mat.title,
         positioning: mat.positioning,
-        headingPath: piece.headingPath || mat.title,
+        headingPath: contextualHeading,
         chunkIndex: idx,
         content: piece.content,
         tokenEstimate: Math.ceil(piece.content.length / 1.8),
@@ -605,9 +624,14 @@ export async function getVaultRagStats(userId: string): Promise<{
   };
 }
 
+const CHUNK_HAS_METRIC_RE = /\d+(?:\.\d+)?\s*(?:%|倍|万|亿|千|个|家|天|小时|分钟|ms|秒|条|次|人|单|仓|台)/i;
+
 /**
- * Retrieves top-K semantic chunks from `career_rag_chunks` using zero-config Okapi BM25 +
- * concept matching + optional dense vector RRF fusion + per-source MMR diversity cap.
+ * Retrieves top-K semantic chunks from `career_rag_chunks` using:
+ * 1) Metadata filtering (positioning, domainFilter, excludeSourceIds, requireMetrics)
+ * 2) True Dual-Channel Full-Vault Recall (BM25 + full-vault cached Dense Vectors fused via RRF)
+ * 3) Pluggable Reranker (RankLLM / Cross-Encoder / Local Structural MMR)
+ * 4) Relevance threshold cutoff + Small-to-Big adjacent neighbor expansion
  */
 export async function retrieveVaultRagChunks(input: {
   userId: string;
@@ -615,31 +639,80 @@ export async function retrieveVaultRagChunks(input: {
   topK?: number;
   positioningFilter?: string[];
   sourceTypeFilter?: 'master_fact' | 'reference_material';
+  domainFilter?: string[];
+  excludeSourceIds?: string[];
+  requireMetrics?: boolean;
+  minScoreThreshold?: number;
   pinnedMaterialIds?: string[];
   embeddingConfig?: EmbeddingConfig;
+  rerankerConfig?: RerankerConfig;
   maxChunksPerSource?: number;
+  expandNeighbors?: boolean;
+  skipIndexSync?: boolean;
 }): Promise<{
   hits: RagChunkHit[];
-  stats: { totalSources: number; totalChunks: number; retrievalMode: 'bm25' | 'hybrid_rrf' };
+  stats: {
+    totalSources: number;
+    totalChunks: number;
+    retrievalMode: 'bm25' | 'hybrid_rrf';
+    rerankMode: RerankerMode;
+    filteredOutCount: number;
+    droppedBelowThreshold: number;
+    neighborExpandedCount: number;
+  };
 }> {
   const ragStartedAt = Date.now();
-  const indexStats = await ensureVaultRagIndex(input.userId);
+  const indexStats = input.skipIndexSync
+    ? {
+        totalSources: 0,
+        totalChunks: 0,
+        indexedNew: 0,
+        deletedOld: 0,
+      }
+    : await ensureVaultRagIndex(input.userId);
   const allRows = (await db
     .select()
     .from(careerRagChunks)
     .where(eq(careerRagChunks.userId, input.userId))) as Array<typeof careerRagChunks.$inferSelect>;
 
+  const effectiveTotalSources =
+    indexStats.totalSources || new Set(allRows.map((r) => r.sourceId)).size;
+  const effectiveTotalChunks = indexStats.totalChunks || allRows.length;
+
   const posSet = input.positioningFilter?.length ? new Set(input.positioningFilter) : null;
+  const excludeSet = input.excludeSourceIds?.length
+    ? new Set(input.excludeSourceIds.map((x) => x.trim()).filter(Boolean))
+    : null;
+  const domainFilterNorm = input.domainFilter?.length
+    ? input.domainFilter.map((d) => normalize(d)).filter(Boolean)
+    : null;
+
   const candidates = allRows.filter((row) => {
     if (input.sourceTypeFilter && row.sourceType !== input.sourceTypeFilter) return false;
     if (posSet && !posSet.has(row.positioning)) return false;
+    if (excludeSet && excludeSet.has(row.sourceId)) return false;
+    if (domainFilterNorm && domainFilterNorm.length > 0) {
+      const hay = normalize(`${row.headingPath} ${row.termsJson} ${row.content}`);
+      if (!domainFilterNorm.some((dfItem) => hay.includes(dfItem))) return false;
+    }
+    if (input.requireMetrics && !CHUNK_HAS_METRIC_RE.test(row.content)) return false;
     return true;
   });
+
+  const filteredOutCount = Math.max(0, allRows.length - candidates.length);
 
   if (candidates.length === 0) {
     return {
       hits: [],
-      stats: { totalSources: indexStats.totalSources, totalChunks: indexStats.totalChunks, retrievalMode: 'bm25' },
+      stats: {
+        totalSources: effectiveTotalSources,
+        totalChunks: effectiveTotalChunks,
+        retrievalMode: 'bm25',
+        rerankMode: input.rerankerConfig?.mode ?? 'local_structural',
+        filteredOutCount,
+        droppedBelowThreshold: 0,
+        neighborExpandedCount: 0,
+      },
     };
   }
 
@@ -691,7 +764,7 @@ export async function retrieveVaultRagChunks(input: {
     for (const qc of queryConcepts) {
       if (qc && headNorm.includes(qc)) bm25 += 2.2;
     }
-    if (row.positioning === 'verified_work') bm25 += 0.35;
+    if (bm25 > 0 && row.positioning === 'verified_work') bm25 += 0.35;
     if (pinnedSet.has(row.sourceId)) bm25 = bm25 * 1.25 + 3.0;
 
     return { row, bm25 };
@@ -702,16 +775,45 @@ export async function retrieveVaultRagChunks(input: {
   let retrievalMode: 'bm25' | 'hybrid_rrf' = 'bm25';
   let shortlistCount = 0;
   let missingVecCount = 0;
-  const finalScores = new Map<string, number>(bm25Scored.map((item) => [item.row.id, item.bm25]));
+  const baseScores = new Map<string, number>(bm25Scored.map((item) => [item.row.id, item.bm25]));
+  const rowById = new Map(candidates.map((r) => [r.id, r]));
+  let recallPoolIds: string[] = bm25Scored.slice(0, 32).map((x) => x.row.id);
 
-  // Optional Dense Embedding Hybrid RRF over Top 48 BM25 shortlist + pinned
+  // True Dual-Channel Full-Vault Recall:
+  // Scan ALL cached candidate vectors (no BM25 Top-48 blindfold!), embed missing chunks up to budget, then union RRF.
   if (input.embeddingConfig?.enabled || input.embeddingConfig?.embedFn) {
-    const shortlist = bm25Scored.slice(0, 48).map((x) => x.row);
-    shortlistCount = shortlist.length;
-    const missingVecRows = shortlist.filter(
-      (r) => !r.embeddingJson || r.embeddingModel !== input.embeddingConfig!.model,
-    );
+    const targetModel = input.embeddingConfig!.model;
+    const vecByRowId = new Map<string, number[]>();
+    const unembeddedRows: typeof candidates = [];
+
+    for (const r of candidates) {
+      if (r.embeddingJson && r.embeddingModel === targetModel) {
+        try {
+          const parsed = JSON.parse(r.embeddingJson) as number[];
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            vecByRowId.set(r.id, parsed);
+            continue;
+          }
+        } catch {
+          // treat corrupted JSON as missing
+        }
+      }
+      unembeddedRows.push(r);
+    }
+
+    // Prioritize pinned & high-BM25 missing chunks first, capped at 32 per call so latency stays bounded
+    const bm25Order = new Map(bm25Scored.map((item, idx) => [item.row.id, idx]));
+    const missingVecRows = unembeddedRows
+      .slice()
+      .sort((a, bItem) => {
+        const ap = pinnedSet.has(a.sourceId) ? -1000 : 0;
+        const bp = pinnedSet.has(bItem.sourceId) ? -1000 : 0;
+        return ap + (bm25Order.get(a.id) ?? 999) - (bp + (bm25Order.get(bItem.id) ?? 999));
+      })
+      .slice(0, 32);
+
     missingVecCount = missingVecRows.length;
+    shortlistCount = candidates.length;
 
     const queryAndDocs = await embedTextsOptional(
       [input.query, ...missingVecRows.map((r) => `${r.headingPath}\n${r.content}`)],
@@ -720,18 +822,6 @@ export async function retrieveVaultRagChunks(input: {
 
     if (queryAndDocs && queryAndDocs.length === missingVecRows.length + 1) {
       const queryVec = queryAndDocs[0];
-      const vecByRowId = new Map<string, number[]>();
-
-      for (const r of shortlist) {
-        if (r.embeddingJson && r.embeddingModel === input.embeddingConfig!.model) {
-          try {
-            vecByRowId.set(r.id, JSON.parse(r.embeddingJson) as number[]);
-          } catch {
-            // re-embedded if broken
-          }
-        }
-      }
-
       if (missingVecRows.length > 0) {
         db.transaction((tx: { update: typeof db.update }) => {
           missingVecRows.forEach((r, idx) => {
@@ -741,7 +831,7 @@ export async function retrieveVaultRagChunks(input: {
               tx.update(careerRagChunks)
                 .set({
                   embeddingJson: JSON.stringify(vec),
-                  embeddingModel: input.embeddingConfig!.model,
+                  embeddingModel: targetModel,
                 })
                 .where(eq(careerRagChunks.id, r.id))
                 .run();
@@ -750,29 +840,98 @@ export async function retrieveVaultRagChunks(input: {
         });
       }
 
-      const vecRanked = shortlist
+      const vecRanked = candidates
+        .filter((r) => vecByRowId.has(r.id))
         .map((r) => ({
           id: r.id,
-          sim: cosineSimilarity(queryVec, vecByRowId.get(r.id) ?? []),
+          sim: cosineSimilarity(queryVec, vecByRowId.get(r.id)!),
         }))
         .sort((aItem, bItem) => bItem.sim - aItem.sim);
 
       const vecRankMap = new Map(vecRanked.map((item, idx) => [item.id, idx + 1]));
+      const vecSimMap = new Map(vecRanked.map((item) => [item.id, item.sim]));
       const bm25RankMap = new Map(bm25Scored.map((item, idx) => [item.row.id, idx + 1]));
 
+      const unionIds = new Set<string>([
+        ...bm25Scored.slice(0, 24).map((x) => x.row.id),
+        ...vecRanked.slice(0, 24).map((x) => x.id),
+        ...candidates.filter((r) => pinnedSet.has(r.sourceId)).map((r) => r.id),
+      ]);
+      recallPoolIds = Array.from(unionIds);
+
       retrievalMode = 'hybrid_rrf';
-      for (const row of shortlist) {
-        const rBm = bm25RankMap.get(row.id) ?? 999;
-        const rVec = vecRankMap.get(row.id) ?? 999;
-        const rrf = (1 / (60 + rBm) + 1 / (60 + rVec)) * (pinnedSet.has(row.sourceId) ? 1.2 : 1.0);
-        finalScores.set(row.id, Number((rrf * 1000).toFixed(4)));
+      for (const id of recallPoolIds) {
+        const rBm = bm25RankMap.get(id) ?? candidates.length + 1;
+        const rVec = vecRankMap.get(id) ?? candidates.length + 1;
+        const sim = vecSimMap.get(id) ?? 0;
+        const row = rowById.get(id);
+        const pinBoost = row && pinnedSet.has(row.sourceId) ? 1.25 : 1.0;
+        const rrf = (1 / (60 + rBm) + 1 / (60 + rVec) + Math.max(0, sim) * 0.015) * pinBoost;
+        baseScores.set(id, Number((rrf * 1000).toFixed(4)));
       }
     }
   }
 
-  const sortedAll = candidates
-    .slice()
-    .sort((a, bItem) => (finalScores.get(bItem.id) ?? 0) - (finalScores.get(a.id) ?? 0));
+  // Also ensure pinned rows appear in recallPool even under BM25-only mode
+  for (const r of candidates) {
+    if (pinnedSet.has(r.sourceId) && !recallPoolIds.includes(r.id)) {
+      recallPoolIds.push(r.id);
+    }
+  }
+
+  // Relevance threshold filtering: drop zero-evidence noise unless pinned or score clears floor
+  const minFloor =
+    typeof input.minScoreThreshold === 'number'
+      ? input.minScoreThreshold
+      : retrievalMode === 'hybrid_rrf'
+        ? 0.01
+        : queryTerms.length > 0 || queryConcepts.size > 0
+          ? 0.05
+          : 0;
+
+  const filteredPoolIds = recallPoolIds.filter((id) => {
+    const row = rowById.get(id);
+    if (!row) return false;
+    if (pinnedSet.has(row.sourceId)) return true;
+    return (baseScores.get(id) ?? 0) >= minFloor;
+  });
+
+  const droppedBelowThreshold = Math.max(0, recallPoolIds.length - filteredPoolIds.length);
+  const rerankPoolIds =
+    filteredPoolIds.length > 0
+      ? filteredPoolIds
+      : minFloor > 0 && typeof input.minScoreThreshold !== 'number'
+        ? []
+        : recallPoolIds.slice(0, topK);
+
+  const rerankCandidates = rerankPoolIds
+    .map((id) => rowById.get(id))
+    .filter((r): r is NonNullable<typeof r> => Boolean(r))
+    .slice(0, 24)
+    .map((row) => ({
+      id: row.id,
+      sourceType: row.sourceType as 'master_fact' | 'reference_material',
+      sourceId: row.sourceId,
+      sourceTitle: row.sourceTitle,
+      positioning: row.positioning,
+      headingPath: row.headingPath,
+      content: row.content,
+      baseScore: baseScores.get(row.id) ?? 0,
+      pinned: pinnedSet.has(row.sourceId),
+    }));
+
+  const rerankedRes = await rerankRagCandidates({
+    query: input.query,
+    candidates: rerankCandidates,
+    config: input.rerankerConfig,
+  });
+
+  const rerankedById = new Map<string, RerankedCandidateResult>(
+    rerankedRes.ranked.map((r) => [r.id, r]),
+  );
+  const sortedAll = rerankedRes.ranked
+    .map((r) => rowById.get(r.id))
+    .filter((r): r is NonNullable<typeof r> => Boolean(r));
 
   // Diversity-aware selection: ensure pinned materials get at least 1 chunk, then cap per source
   const chosen: typeof candidates = [];
@@ -796,17 +955,56 @@ export async function retrieveVaultRagChunks(input: {
     countPerSource.set(row.sourceId, used + 1);
   }
 
-  const hits: RagChunkHit[] = chosen.map((row) => ({
-    chunkId: row.id,
-    sourceType: row.sourceType,
-    sourceId: row.sourceId,
-    sourceTitle: row.sourceTitle,
-    positioning: row.positioning,
-    headingPath: row.headingPath,
-    content: row.content,
-    score: Number((finalScores.get(row.id) ?? 0).toFixed(3)),
-    retrievalMode,
-  }));
+  // Optional Small-to-Big adjacent neighbor window merging for top chosen chunks
+  const neighborMap = new Map<string, { content: string; expandedCount: number }>();
+  let neighborExpandedCount = 0;
+  if (input.expandNeighbors && chosen.length > 0) {
+    const bySource = new Map<string, Array<typeof careerRagChunks.$inferSelect>>();
+    for (const r of allRows) {
+      const list = bySource.get(r.sourceId) ?? [];
+      list.push(r);
+      bySource.set(r.sourceId, list);
+    }
+    for (const list of bySource.values()) {
+      list.sort((a, bItem) => a.chunkIndex - bItem.chunkIndex);
+    }
+    for (const row of chosen.slice(0, 6)) {
+      const siblings = bySource.get(row.sourceId) ?? [];
+      if (siblings.length <= 1) continue;
+      const windowRows = siblings.filter(
+        (s) => Math.abs(s.chunkIndex - row.chunkIndex) <= 1,
+      );
+      if (windowRows.length <= 1) continue;
+      const mergedText = windowRows
+        .map((w) => w.content.trim())
+        .filter(Boolean)
+        .join('\n')
+        .slice(0, 1200);
+      if (mergedText.length > row.content.length) {
+        const extra = windowRows.length - 1;
+        neighborMap.set(row.id, { content: mergedText, expandedCount: extra });
+        neighborExpandedCount += extra;
+      }
+    }
+  }
+
+  const hits: RagChunkHit[] = chosen.map((row) => {
+    const rr = rerankedById.get(row.id);
+    const expanded = neighborMap.get(row.id);
+    return {
+      chunkId: row.id,
+      sourceType: row.sourceType,
+      sourceId: row.sourceId,
+      sourceTitle: row.sourceTitle,
+      positioning: row.positioning,
+      headingPath: row.headingPath,
+      content: expanded?.content ?? row.content,
+      score: Number((baseScores.get(row.id) ?? 0).toFixed(3)),
+      retrievalMode,
+      ...(rr ? { rerankScore: rr.rerankScore, rerankMode: rr.rerankMode } : {}),
+      ...(expanded ? { expandedNeighborCount: expanded.expandedCount } : {}),
+    };
+  });
 
   const embeddingRequested = Boolean(input.embeddingConfig?.enabled || input.embeddingConfig?.embedFn);
   const topSources = Array.from(new Set(hits.map((h) => h.sourceTitle))).slice(0, 4);
@@ -819,14 +1017,18 @@ export async function retrieveVaultRagChunks(input: {
     durationMs: Date.now() - ragStartedAt,
     summary:
       retrievalMode === 'hybrid_rrf'
-        ? `RAG 向量混合检索（hybrid_rrf）命中 ${hits.length} 条切片`
+        ? `RAG 全库双路召回 + ${rerankedRes.appliedMode} 精排命中 ${hits.length} 条切片`
         : embeddingRequested
-          ? `已开启向量但调用失败，已自动降级回本地 BM25（命中 ${hits.length} 条切片）`
-          : `RAG 本地 BM25 检索命中 ${hits.length} 条切片`,
+          ? `已开启向量但调用失败，降级回本地 BM25 + ${rerankedRes.appliedMode}（命中 ${hits.length} 条）`
+          : `RAG BM25 + ${rerankedRes.appliedMode} 精排命中 ${hits.length} 条切片`,
     detail: {
       retrievalMode,
+      rerankMode: rerankedRes.appliedMode,
       embeddingEnabled: Boolean(input.embeddingConfig?.enabled),
-      totalChunks: indexStats.totalChunks,
+      totalChunks: effectiveTotalChunks,
+      filteredOutCount,
+      droppedBelowThreshold,
+      neighborExpandedCount,
       shortlistCount,
       missingVecCount,
       hitsCount: hits.length,
@@ -837,10 +1039,97 @@ export async function retrieveVaultRagChunks(input: {
   return {
     hits,
     stats: {
-      totalSources: indexStats.totalSources,
-      totalChunks: indexStats.totalChunks,
+      totalSources: effectiveTotalSources,
+      totalChunks: effectiveTotalChunks,
       retrievalMode,
+      rerankMode: rerankedRes.appliedMode,
+      filteredOutCount,
+      droppedBelowThreshold,
+      neighborExpandedCount,
     },
+  };
+}
+
+/**
+ * Splits a multi-requirement JD into 3-5 focused sub-queries, runs RAG v2 per sub-query,
+ * and aggregates deduplicated evidence across all dimensions.
+ */
+export async function retrieveMultiQueryVaultRag(input: {
+  userId: string;
+  jobTitle: string;
+  jdText: string;
+  pinnedMaterialIds?: string[];
+  embeddingConfig?: EmbeddingConfig;
+  rerankerConfig?: RerankerConfig;
+  topK?: number;
+}): Promise<{
+  hits: RagChunkHit[];
+  subQueries: string[];
+  rerankMode: RerankerMode;
+}> {
+  const indexStats = await ensureVaultRagIndex(input.userId);
+  if (indexStats.totalChunks === 0) {
+    return {
+      hits: [],
+      subQueries: [],
+      rerankMode: input.rerankerConfig?.mode ?? 'local_structural',
+    };
+  }
+
+  const jdLines = input.jdText
+    .replace(/\r\n/g, '\n')
+    .split(/[\n；;。]/)
+    .map((line) => line.replace(/^\s*(?:\d+[.、)）]|[-*•])\s*/, '').trim())
+    .filter((line) => line.length >= 10 && line.length <= 160);
+
+  const subQueries: string[] = [input.jobTitle.trim()].filter(Boolean);
+  for (const line of jdLines) {
+    if (subQueries.length >= 4) break;
+    if (!subQueries.some((q) => q === line)) subQueries.push(`${input.jobTitle} ${line}`.trim());
+  }
+  if (subQueries.length === 0 && input.jdText.trim()) {
+    subQueries.push(input.jdText.trim().slice(0, 400));
+  }
+
+  const perQueryResults = await Promise.all(
+    subQueries.map((q) =>
+      retrieveVaultRagChunks({
+        userId: input.userId,
+        query: q,
+        topK: 6,
+        pinnedMaterialIds: input.pinnedMaterialIds,
+        embeddingConfig: input.embeddingConfig,
+        rerankerConfig: input.rerankerConfig,
+        maxChunksPerSource: 2,
+        expandNeighbors: true,
+        skipIndexSync: true,
+      }),
+    ),
+  );
+
+  const merged = new Map<string, RagChunkHit>();
+  let appliedRerankMode: RerankerMode = input.rerankerConfig?.mode ?? 'local_structural';
+  for (const res of perQueryResults) {
+    appliedRerankMode = res.stats.rerankMode;
+    for (const hit of res.hits) {
+      const prev = merged.get(hit.chunkId);
+      const rankScore = hit.rerankScore ?? hit.score;
+      const prevScore = prev ? (prev.rerankScore ?? prev.score) : -1;
+      if (!prev || rankScore > prevScore) {
+        merged.set(hit.chunkId, hit);
+      }
+    }
+  }
+
+  const topK = Math.max(4, Math.min(20, input.topK ?? 12));
+  const sorted = Array.from(merged.values())
+    .sort((a, bItem) => (bItem.rerankScore ?? bItem.score) - (a.rerankScore ?? a.score))
+    .slice(0, topK);
+
+  return {
+    hits: sorted,
+    subQueries,
+    rerankMode: appliedRerankMode,
   };
 }
 

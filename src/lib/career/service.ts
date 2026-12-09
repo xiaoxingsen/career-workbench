@@ -1149,6 +1149,11 @@ export async function reviseDraft(
       : current.overrides.agentSession !== undefined
         ? { agentSession: current.overrides.agentSession }
         : {}),
+    ...(overrides.lockedItems !== undefined
+      ? { lockedItems: overrides.lockedItems }
+      : current.overrides.lockedItems !== undefined
+        ? { lockedItems: current.overrides.lockedItems }
+        : {}),
   };
   // Taking a paragraph back in cancels taking it out; restoring its wording cancels the edit.
   merged.pinned = merged.pinned?.filter((id) => !merged.removed?.includes(id));
@@ -3538,6 +3543,7 @@ export async function updateDraftAgentPrefs(
     synthesisScaleId?: SynthesisScaleId;
     promptPackId?: string;
     pinnedMaterialIds?: string[];
+    lockedItems?: Overrides['lockedItems'];
   },
 ): Promise<NonNullable<Awaited<ReturnType<typeof getDraft>>>> {
   await dbReady;
@@ -3588,6 +3594,7 @@ export async function updateDraftAgentPrefs(
     const nextOverrides: Overrides = {
       ...latestOverrides,
       agentSession: nextSession,
+      ...(patch.lockedItems !== undefined ? { lockedItems: patch.lockedItems } : {}),
     };
 
     tx.update(careerDrafts)

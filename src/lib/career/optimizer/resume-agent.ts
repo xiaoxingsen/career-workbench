@@ -14,6 +14,7 @@ import { ALL_TEMPLATES } from '../templates';
 import type { ResumeSection } from '../render';
 import type {
   AgentDetectedIntent,
+  AgentExecutionTier,
   AgentImageAttachment,
   AgentProposedAction,
   AgentScopeKey,
@@ -22,6 +23,9 @@ import type {
   HolisticMetricCheckItem,
   HolisticPlanSnapshot,
   HolisticSelectedMaterialItem,
+  InlineEditSuggestionItem,
+  LockedResumeItem,
+  QuotedResumeTarget,
   RagChunkHit,
   ResumeAgentChatMode,
   ResumeAgentMessage,
@@ -35,6 +39,7 @@ import type {
   SynthesisStrategyDefinition,
 } from '../types';
 import { classifyUserIntent } from './agent-intent';
+import { routeAgentExecution } from './agent-router';
 import { resolveEnabledAgentSkills } from './agent-skills';
 import {
   deriveThreadTitle,
@@ -44,6 +49,7 @@ import {
 import { recordAiTrace } from './ai-trace-log';
 import { readMaterialsDeepDetail, searchMaterialsInPool, type MaterialPoolSearchHit } from './context';
 import { assembleManagedAgentContext } from './context-manager';
+import { runInlineResumeEdit } from './inline-editor';
 import {
   buildHolisticWritingStylePrompt,
   findPromptPackByQuery,
@@ -51,8 +57,10 @@ import {
   resolvePromptPackForDraftJob,
   toEffectivePromptPack,
 } from './prompts';
+import type { RerankerConfig } from './rag-reranker';
 import {
   cleanBulletText,
+  extractPartialJsonStringField,
   parseJsonObjectRobust,
   streamModelPromptWithTelemetry,
   stripThinkBlocks,
@@ -85,6 +93,8 @@ export interface RunResumeAgentTurnInput {
   customSkills?: AgentSkillDefinition[];
   disabledSkillIds?: string[];
   embeddingConfig?: EmbeddingConfig;
+  rerankerConfig?: RerankerConfig;
+  quotedTarget?: QuotedResumeTarget;
   synthesisScaleId?: SynthesisScaleId;
   promptPackId?: string;
   customSynthesisStrategy?: SynthesisStrategyDefinition;
@@ -277,15 +287,19 @@ function applyAgentPatchToSections(params: {
   existingMetrics: HolisticMetricCheckItem[];
   existingProvenance: SectionProvenanceItem[];
   allowedScopes?: AgentScopeKey[];
+  lockedItems?: LockedResumeItem[];
 }): {
   nextSections: ResumeSection[];
   changedScopes: string[];
+  skippedLockedLabels: string[];
   nextMetrics: HolisticMetricCheckItem[];
   nextProvenance: SectionProvenanceItem[];
   usedMaterialsDelta: HolisticSelectedMaterialItem[];
 } {
   const nextSections = cloneSections(params.liveSections);
   const changedScopes: string[] = [];
+  const skippedLockedLabels: string[] = [];
+  const lockedItems = params.lockedItems ?? [];
   const replacedMetricSections = new Set<string>();
   const newMetrics: HolisticMetricCheckItem[] = [];
   const newProvenance: SectionProvenanceItem[] = [];
@@ -351,28 +365,33 @@ function applyAgentPatchToSections(params: {
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
   };
 
-  // 1. Optional Summary Update (NEVER touch personal_info / education)
+  // 1. Optional Summary Update (NEVER touch personal_info / education, and respect summary lock!)
   if (isScopeAllowed('summary') && typeof params.patchObj.summary === 'string' && params.patchObj.summary.trim()) {
-    const cleaned = cleanBulletText(params.patchObj.summary);
-    registerPlaceholders('个人简介', '个人简介', cleaned.strippedPlaceholders, cleaned.text);
-    const idx = nextSections.findIndex((s) => s.type === 'summary');
-    if (idx >= 0) {
-      nextSections[idx] = {
-        ...nextSections[idx],
-        visible: true,
-        content: { ...(nextSections[idx].content ?? {}), text: cleaned.text },
-      };
+    const lockedSummary = lockedItems.find((l) => l.sectionType === 'summary');
+    if (lockedSummary) {
+      skippedLockedLabels.push('个人简介（已锁定）');
     } else {
-      const insertAt = Math.max(1, nextSections.findIndex((s) => s.type === 'personal_info') + 1);
-      nextSections.splice(insertAt, 0, {
-        type: 'summary',
-        title: '个人简介',
-        visible: true,
-        content: { text: cleaned.text },
-      });
+      const cleaned = cleanBulletText(params.patchObj.summary);
+      registerPlaceholders('个人简介', '个人简介', cleaned.strippedPlaceholders, cleaned.text);
+      const idx = nextSections.findIndex((s) => s.type === 'summary');
+      if (idx >= 0) {
+        nextSections[idx] = {
+          ...nextSections[idx],
+          visible: true,
+          content: { ...(nextSections[idx].content ?? {}), text: cleaned.text },
+        };
+      } else {
+        const insertAt = Math.max(1, nextSections.findIndex((s) => s.type === 'personal_info') + 1);
+        nextSections.splice(insertAt, 0, {
+          type: 'summary',
+          title: '个人简介',
+          visible: true,
+          content: { text: cleaned.text },
+        });
+      }
+      replacedMetricSections.add('个人简介');
+      changedScopes.push('个人简介');
     }
-    replacedMetricSections.add('个人简介');
-    changedScopes.push('个人简介');
   }
 
   // 2. Optional Skills Update
@@ -469,10 +488,45 @@ function applyAgentPatchToSections(params: {
 
       const targetSec = nextSections[matched.secIdx];
       const secItems = ((targetSec.content as Record<string, unknown>).items as Array<Record<string, unknown>>).slice();
+      const existingItem = secItems[matched.itemIdx];
+      const existingBullets = Array.isArray(existingItem?.highlights)
+        ? (existingItem.highlights as unknown[]).map(String)
+        : [];
+      const locksForWork = lockedItems.filter(
+        (l) =>
+          l.sectionType === 'work_experience' &&
+          (l.anchorId === String(existingItem?.id ?? '') ||
+            l.groupLabel === labelName ||
+            (labelName && l.groupLabel.includes(labelName))),
+      );
+
+      let finalWorkBullets = [...cleanedBullets];
+      if (locksForWork.length > 0) {
+        let protectedCount = 0;
+        for (const lock of locksForWork) {
+          if (lock.bulletIndex !== undefined && lock.bulletIndex >= 0) {
+            const lockedText = existingBullets[lock.bulletIndex] || lock.textSnapshot;
+            if (lock.bulletIndex < finalWorkBullets.length) {
+              finalWorkBullets[lock.bulletIndex] = lockedText;
+            } else {
+              finalWorkBullets.push(lockedText);
+            }
+            protectedCount += 1;
+          } else {
+            finalWorkBullets = [...existingBullets];
+            protectedCount = existingBullets.length;
+            break;
+          }
+        }
+        if (protectedCount > 0) {
+          skippedLockedLabels.push(`${labelName}（保留 ${protectedCount} 条锁定要点）`);
+        }
+      }
+
       // Hard-anchor lock: keep company, position, startDate, endDate, current, location strictly unchanged!
       secItems[matched.itemIdx] = {
-        ...secItems[matched.itemIdx],
-        highlights: cleanedBullets,
+        ...existingItem,
+        highlights: finalWorkBullets,
       };
       nextSections[matched.secIdx] = {
         ...targetSec,
@@ -598,6 +652,64 @@ function applyAgentPatchToSections(params: {
       changedScopes.push(`移除项目「${removedName}」`);
     }
 
+    // Re-enforce project bullet/item locks so replace_all/replace_index/remove_index cannot clobber locked entries
+    const projectLocks = lockedItems.filter((l) => l.sectionType === 'projects');
+    if (projectLocks.length > 0) {
+      const locksByGroup = new Map<string, LockedResumeItem[]>();
+      for (const lock of projectLocks) {
+        const list = locksByGroup.get(lock.groupLabel) ?? [];
+        list.push(lock);
+        locksByGroup.set(lock.groupLabel, list);
+      }
+      for (const [grpLabel, grpLocks] of locksByGroup.entries()) {
+        const prefix = grpLabel.split(/[·｜|]/)[0]?.trim() || grpLabel;
+        let matchProjIdx = nextItems.findIndex(
+          (item) =>
+            grpLocks.some((l) => l.anchorId && String(item.id ?? '') === l.anchorId) ||
+            String(item.name ?? '') === grpLabel ||
+            (prefix && String(item.name ?? '').includes(prefix)),
+        );
+        if (matchProjIdx < 0) {
+          const origItem = existingItems.find(
+            (item) =>
+              grpLocks.some((l) => l.anchorId && String(item.id ?? '') === l.anchorId) ||
+              String(item.name ?? '') === grpLabel ||
+              (prefix && String(item.name ?? '').includes(prefix)),
+          );
+          if (origItem) {
+            nextItems.push({ ...origItem });
+            matchProjIdx = nextItems.length - 1;
+          } else {
+            nextItems.push({
+              id: `agent-proj-locked-${crypto.randomUUID().slice(0, 6)}`,
+              name: prefix || '已锁定项目',
+              url: '',
+              startDate: '',
+              endDate: '',
+              description: '',
+              technologies: [] as string[],
+              highlights: [],
+            });
+            matchProjIdx = nextItems.length - 1;
+          }
+        }
+        const targetItem = { ...nextItems[matchProjIdx] };
+        const bullets = Array.isArray(targetItem.highlights)
+          ? (targetItem.highlights as unknown[]).map(String)
+          : [];
+        for (const lock of grpLocks) {
+          if (lock.bulletIndex !== undefined && lock.bulletIndex >= 0 && lock.bulletIndex < bullets.length) {
+            bullets[lock.bulletIndex] = lock.textSnapshot;
+          } else if (!bullets.includes(lock.textSnapshot)) {
+            bullets.push(lock.textSnapshot);
+          }
+        }
+        targetItem.highlights = bullets;
+        nextItems[matchProjIdx] = targetItem;
+        skippedLockedLabels.push(`${prefix || '项目经历'}（保留 ${grpLocks.length} 条锁定）`);
+      }
+    }
+
     if (projSecIdx >= 0) {
       nextSections[projSecIdx] = {
         ...nextSections[projSecIdx],
@@ -622,6 +734,7 @@ function applyAgentPatchToSections(params: {
   return {
     nextSections,
     changedScopes: Array.from(new Set(changedScopes)),
+    skippedLockedLabels: Array.from(new Set(skippedLockedLabels)),
     nextMetrics: mergeMetrics(params.existingMetrics, newMetrics, replacedMetricSections),
     nextProvenance: mergeProvenance(params.existingProvenance, newProvenance),
     usedMaterialsDelta,
@@ -816,6 +929,24 @@ export async function runResumeAgentTurn(
   const activeSkill = detectedIntent.matchedSkillId
     ? enabledSkills.find((s) => s.id === detectedIntent.matchedSkillId)
     : undefined;
+  const lockedItems = currentDraft.overrides.lockedItems ?? [];
+
+  const route = routeAgentExecution({
+    userMessage: userMessageText,
+    detectedIntent,
+    activeSkill,
+    attachments: cleanAttachments,
+    quotedTarget: input.quotedTarget,
+    allStrategies,
+    allPromptPacks,
+    activeScaleId: activeStrategy.id,
+    activePromptPackId: activePromptPackPref,
+    pinnedMaterialIds,
+    currentTemplateId: currentDraft.template,
+    jobTitle: job.title,
+    jobJd: job.jd ?? '',
+  });
+  const executionTier: AgentExecutionTier = route.tier;
 
   recordAiTrace({
     category: 'agent',
@@ -824,14 +955,18 @@ export async function runResumeAgentTurn(
     provider: input.modelMeta?.provider,
     model: input.modelMeta?.modelId,
     baseURL: input.modelMeta?.baseURL,
-    summary: `Agent 轮次开始：${detectedIntent.label}（${activeStrategy.name}）`,
+    summary: `Agent 轮次开始：${detectedIntent.label}（${executionTier} · maxSteps=${route.maxSteps}）`,
     detail: {
       draftId: input.draftId,
+      executionTier,
+      maxSteps: route.maxSteps,
+      skipVaultRag: route.skipVaultRag,
       intent: detectedIntent.category,
       policy: detectedIntent.policy,
       skillId: activeSkill?.id ?? null,
       scaleId: activeStrategy.id,
       embeddingEnabled: Boolean(input.embeddingConfig?.enabled),
+      rerankMode: input.rerankerConfig?.mode ?? 'local_structural',
       messagePreview: userMessageText.slice(0, 80),
     },
   });
@@ -867,6 +1002,7 @@ export async function runResumeAgentTurn(
   emit({
     type: 'intent',
     intent: detectedIntent,
+    executionTier,
     elapsedMs: Date.now() - startedAt,
   });
 
@@ -877,6 +1013,7 @@ export async function runResumeAgentTurn(
     content: userMessageText,
     createdAt: nowIso,
     ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
+    ...(input.quotedTarget ? { quotedTarget: input.quotedTarget } : {}),
     chatMode,
   };
 
@@ -919,42 +1056,294 @@ export async function runResumeAgentTurn(
     return upsertThreadInSession(baseSession, updatedThread);
   };
 
+  // Tier 0: Deterministic Local Execution (0 LLM calls, <50ms)
+  if (executionTier === 'tier0_deterministic' && route.deterministicAction) {
+    if (route.deterministicAction.kind === 'help_comparison') {
+      const assistantMsg: ResumeAgentMessage = {
+        id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+        role: 'assistant',
+        content: route.deterministicAction.markdown,
+        createdAt: new Date().toISOString(),
+        chatMode,
+        mutatedResume: false,
+        detectedIntent,
+        executionTier: 'tier0_deterministic',
+        toolTraces: [
+          {
+            tool: 'inspect_draft_and_provenance',
+            summary: 'Tier 0 本地预设直答（0 次模型调用）',
+            elapsedMs: Date.now() - startedAt,
+          },
+        ],
+      };
+      const nextSession = buildUpdatedSession({
+        activeSnapshotId: prevSession?.activeSnapshotId,
+        rollingSummary: prevRollingSummary,
+        summarizedMessageCount: prevSummarizedCount,
+        workingMemory: prevWorkingMemory,
+        messages: [...prevMessages, userMsg, assistantMsg],
+        snapshots: prevSession?.snapshots ?? [],
+        updatedAt: assistantMsg.createdAt,
+      });
+      const savedDraft = await saveDraftAgentSessionOnly(input.userId, currentDraft.id, nextSession);
+      recordTurnDone({ mutatedResume: false, ragHitsCount: 0 });
+      return {
+        draft: savedDraft,
+        resume: { ...liveResume, revision: savedDraft.revision },
+        message: assistantMsg,
+        mutatedResume: false,
+      };
+    }
+
+    const act = route.deterministicAction;
+    const settingsChangedLocal: string[] = [];
+    let tplUpdated = false;
+    if (act.scaleId) {
+      const foundScale = allStrategies.find((s) => s.id === act.scaleId);
+      if (foundScale) {
+        activeStrategy = foundScale;
+        settingsChangedLocal.push(`拼接尺度 → ${foundScale.name.replace('（推荐）', '')}`);
+      }
+    }
+    if (act.promptPackId) {
+      if (act.promptPackId === 'auto') {
+        activePromptPackPref = 'auto';
+        const rec = recommendPromptPackKeyForJob(job);
+        const recView = allPromptPacks.find((p) => p.key === rec.packKey);
+        if (recView) {
+          activePack = toEffectivePromptPack(recView);
+          promptPackChanged = true;
+        }
+        settingsChangedLocal.push(`PM 文风 → 自动按JD(${activePack.name})`);
+      } else {
+        const foundPack = allPromptPacks.find((p) => p.key === act.promptPackId);
+        if (foundPack) {
+          activePromptPackPref = foundPack.key;
+          activePack = toEffectivePromptPack(foundPack);
+          promptPackChanged = true;
+          settingsChangedLocal.push(`PM 文风 → ${foundPack.name}`);
+        }
+      }
+    }
+    if (act.clearPinnedMaterials) {
+      pinnedMaterialIds = [];
+      settingsChangedLocal.push('已清空必用素材锁定');
+    }
+    if (act.templateId && act.templateId !== currentDraft.template) {
+      const switched = await updateDraftTemplate(input.userId, currentDraft.id, act.templateId, baseDraftRevision);
+      if (switched) {
+        currentDraft = switched;
+        tplUpdated = true;
+        settingsChangedLocal.push(`简历模板 → ${act.templateLabel ?? act.templateId}`);
+      }
+    }
+    if (act.scaleId || act.promptPackId || act.clearPinnedMaterials) {
+      await updateDraftAgentPrefs(input.userId, currentDraft.id, {
+        synthesisScaleId: activeStrategy.id,
+        promptPackId: activePromptPackPref,
+        pinnedMaterialIds,
+      });
+    }
+    const assistantMsg: ResumeAgentMessage = {
+      id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: `⚡ 已即时完成工作台设置调整：\n${settingsChangedLocal.map((c) => `- **${c}**`).join('\n')}${tplUpdated ? '\n\n右侧预览已实时刷新。' : '\n\n若需按新尺度/文风重新改写整份简历，可点击下方按钮。'}`,
+      createdAt: new Date().toISOString(),
+      chatMode,
+      mutatedResume: false,
+      detectedIntent,
+      executionTier: 'tier0_deterministic',
+      settingsChanged: settingsChangedLocal,
+      ...(!tplUpdated
+        ? {
+            proposedAction: {
+              label: '✨ 按新设置重写简历',
+              promptToExecute: '请按刚更新的尺度、文风与素材配置重排整份简历',
+            },
+          }
+        : {}),
+      toolTraces: [
+        {
+          tool: 'update_studio_settings',
+          summary: `Tier 0 本地秒切：${settingsChangedLocal.join(' · ')}`,
+          elapsedMs: Date.now() - startedAt,
+        },
+      ],
+    };
+    const nextSession = buildUpdatedSession({
+      activeSnapshotId: prevSession?.activeSnapshotId,
+      rollingSummary: prevRollingSummary,
+      summarizedMessageCount: prevSummarizedCount,
+      workingMemory: prevWorkingMemory,
+      messages: [...prevMessages, userMsg, assistantMsg],
+      snapshots: prevSession?.snapshots ?? [],
+      updatedAt: assistantMsg.createdAt,
+    });
+    const savedDraft = await saveDraftAgentSessionOnly(
+      input.userId,
+      currentDraft.id,
+      nextSession,
+      {
+        synthesisScaleId: activeStrategy.id,
+        ...(promptPackChanged ? { promptPackId: activePack.key, promptPackName: activePack.name } : {}),
+      },
+    );
+    if (tplUpdated) {
+      liveResume = (await resumeRepository.findById(currentDraft.resumeId)) ?? liveResume;
+    }
+    recordTurnDone({ mutatedResume: false, settingsChanged: settingsChangedLocal, ragHitsCount: 0 });
+    return {
+      draft: savedDraft,
+      resume: { ...liveResume, revision: savedDraft.revision },
+      message: assistantMsg,
+      mutatedResume: false,
+    };
+  }
+
+  // Tier 1A: Quoted side-pane micro-edit (1 model call, skips vault RAG, returns per-item Before/After suggestions!)
+  if (input.quotedTarget) {
+    emit({
+      type: 'stage',
+      stage: 'generating',
+      message: `正在按「${input.quotedTarget.groupLabel}」已有证据单轮微调引用内容…`,
+      elapsedMs: Date.now() - startedAt,
+    });
+    const inlineRes = await runInlineResumeEdit({
+      userId: input.userId,
+      draftId: input.draftId,
+      target: input.quotedTarget,
+      actionId: 'quote_custom',
+      customAction: {
+        id: 'quote_custom',
+        label: '对话引用微调',
+        icon: '💬',
+        description: userMessageText,
+        instruction: userMessageText,
+      },
+      promptPackId: activePromptPackPref,
+      model: input.model,
+      modelMeta: input.modelMeta,
+      customPricing: input.customPricing,
+      allowLocalFallback: input.allowLocalFallback || !input.model,
+      signal: input.signal,
+    });
+    const inlineSuggestions: InlineEditSuggestionItem[] = inlineRes.items;
+    const summaryText =
+      inlineSuggestions.length > 0
+        ? [
+            `🚀 已针对引用的 **「${input.quotedTarget.groupLabel}」** 生成 **${inlineSuggestions.length} 条**对比微调建议（只读该段与绑定证据，1 轮完成）：`,
+            '',
+            ...inlineSuggestions.map(
+              (sug, idx) =>
+                `${idx + 1}. **${sug.diffSummary}**\n   - 改后参考：${sug.after}`,
+            ),
+            '',
+            '你可以在下方逐条点击 **✓ 采用** 或 **✓ 采用并锁定 🔒**，未确认前绝不覆盖原文。',
+          ].join('\n')
+        : '暂未生成可替代的微调版本，请补充具体的改写要求。';
+
+    const assistantMsg: ResumeAgentMessage = {
+      id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: summaryText,
+      createdAt: new Date().toISOString(),
+      chatMode,
+      mutatedResume: false,
+      detectedIntent,
+      executionTier: 'tier1_direct_stream',
+      inlineSuggestions,
+      toolTraces: [
+        {
+          tool: 'inspect_draft_and_provenance',
+          summary: `引用直改（1 轮 · 0 全库 RAG）：${inlineRes.usedEvidenceTitles.join('、') || '原句与母稿'}`,
+          elapsedMs: Date.now() - startedAt,
+        },
+      ],
+      ...(inlineRes.telemetry ? { telemetry: inlineRes.telemetry } : {}),
+    };
+    const nextSession = buildUpdatedSession({
+      activeSnapshotId: prevSession?.activeSnapshotId,
+      rollingSummary: prevRollingSummary,
+      summarizedMessageCount: prevSummarizedCount,
+      workingMemory: prevWorkingMemory,
+      messages: [...prevMessages, userMsg, assistantMsg],
+      snapshots: prevSession?.snapshots ?? [],
+      updatedAt: assistantMsg.createdAt,
+    });
+    const savedDraft = await saveDraftAgentSessionOnly(input.userId, currentDraft.id, nextSession);
+    recordTurnDone({ mutatedResume: false, ragHitsCount: 0 });
+    return {
+      draft: savedDraft,
+      resume: { ...liveResume, revision: savedDraft.revision },
+      message: assistantMsg,
+      mutatedResume: false,
+    };
+  }
+
   emit({
     type: 'stage',
     stage: 'selecting',
-    message: activeSkill
-      ? `正在激活「${activeSkill.name}」并用 RAG 检索个人资料库…`
-      : '正在识别意图并通过个人资料库 RAG 检索匹配切片…',
+    message: route.skipVaultRag
+      ? '已命中 1 轮直连快速通道，正在整理上下文直接流式回答…'
+      : activeSkill
+        ? `正在激活「${activeSkill.name}」并用 RAG v2 检索重排个人资料库…`
+        : '正在通过个人资料库 RAG v2（全库召回 + 精排重排）匹配切片…',
     elapsedMs: Date.now() - startedAt,
   });
 
+  // Query Purification: during conversation, never drown user query inside 600 chars of JD!
   const ragQuery = [
     userMessageText,
     activeSkill?.ragQueryBoost,
-    job.title,
-    (job.jd ?? '').slice(0, 600),
+    userMessageText.length < 14 ? job.title : '',
   ]
     .filter(Boolean)
     .join('\n');
 
-  const [ragRes, preSearchHits] = await Promise.all([
-    retrieveVaultRagChunks({
-      userId: input.userId,
-      query: ragQuery,
-      pinnedMaterialIds,
-      embeddingConfig: input.embeddingConfig,
-      topK: 10,
-      maxChunksPerSource: 2,
-    }).catch(() => ({
-      hits: [] as RagChunkHit[],
-      stats: { totalSources: 0, totalChunks: 0, retrievalMode: 'bm25' as const },
-    })),
-    searchMaterialsInPool({
-      userId: input.userId,
-      query: ragQuery,
-      topK: 8,
-    }),
-  ]);
+  const [ragRes, preSearchHits] = route.skipVaultRag
+    ? [
+        {
+          hits: [] as RagChunkHit[],
+          stats: {
+            totalSources: 0,
+            totalChunks: 0,
+            retrievalMode: 'bm25' as const,
+            rerankMode: 'local_structural' as const,
+            filteredOutCount: 0,
+            droppedBelowThreshold: 0,
+            neighborExpandedCount: 0,
+          },
+        },
+        [] as MaterialPoolSearchHit[],
+      ]
+    : await Promise.all([
+        retrieveVaultRagChunks({
+          userId: input.userId,
+          query: ragQuery,
+          pinnedMaterialIds,
+          embeddingConfig: input.embeddingConfig,
+          rerankerConfig: input.rerankerConfig,
+          topK: 10,
+          maxChunksPerSource: 2,
+          expandNeighbors: true,
+        }).catch(() => ({
+          hits: [] as RagChunkHit[],
+          stats: {
+            totalSources: 0,
+            totalChunks: 0,
+            retrievalMode: 'bm25' as const,
+            rerankMode: 'local_structural' as const,
+            filteredOutCount: 0,
+            droppedBelowThreshold: 0,
+            neighborExpandedCount: 0,
+          },
+        })),
+        searchMaterialsInPool({
+          userId: input.userId,
+          query: ragQuery,
+          topK: 8,
+        }),
+      ]);
 
   const toolTraces: ResumeAgentToolTrace[] = [];
   if (activeSkill) {
@@ -968,9 +1357,15 @@ export async function runResumeAgentTurn(
     emit({ type: 'tool', trace: skillTrace, elapsedMs: Date.now() - startedAt });
   }
   if (ragRes.hits.length > 0) {
+    const rerankLabel =
+      ragRes.stats.rerankMode === 'rankllm'
+        ? 'RankLLM精排'
+        : ragRes.stats.rerankMode === 'cross_encoder'
+          ? 'CrossEncoder精排'
+          : '结构精排';
     const ragTrace: ResumeAgentToolTrace = {
       tool: 'rag_search_chunks',
-      summary: `RAG 检索个人资料库：命中 ${ragRes.hits.length} 个语义切片（${ragRes.stats.retrievalMode === 'hybrid_rrf' ? 'BM25+向量混合' : '本地BM25'}）`,
+      summary: `RAG v2：命中 ${ragRes.hits.length} 条切片（${ragRes.stats.retrievalMode === 'hybrid_rrf' ? 'BM25+向量双路' : 'BM25'} · ${rerankLabel}）`,
       detail: Array.from(new Set(ragRes.hits.map((h) => `《${h.sourceTitle}》`))).slice(0, 4).join('、'),
       elapsedMs: Date.now() - startedAt,
     };
@@ -1080,16 +1475,72 @@ export async function runResumeAgentTurn(
   let finalRawText = '';
 
   const canOutputPatch = detectedIntent.policy === 'direct_mutate';
+  const effectiveMaxSteps = Math.max(1, route.maxSteps || 1);
 
-  for (let step = 1; step <= MAX_REACT_STEPS; step += 1) {
-    if (input.signal?.aborted) {
-      throw Object.assign(new Error('已手动停止本次 Agent 对话'), {
-        status: 499,
-        code: 'ABORTED_BY_USER',
-      });
-    }
+  if (route.streamPlainMarkdown && effectiveMaxSteps === 1) {
+    const managedCtx = assembleManagedAgentContext({
+      sections: liveSections,
+      intent: detectedIntent,
+      provenance: existingProvenance,
+      selectedMaterials: existingSelectedMaterials,
+      ragHits: activeRagHits,
+      messages: prevMessages,
+      prevRollingSummary,
+      prevSummarizedCount,
+      prevWorkingMemory,
+      toolObservations: [],
+    });
 
-    const allowToolCall = step < MAX_REACT_STEPS;
+    const plainPrompt = [
+      `你是「${job.company} · ${job.title}」的专属简历定制顾问。候选人正在向你追问当前简历的出处、选材理由或面试防追问问题。`,
+      '请直接输出清晰、紧凑、接地气的中文 Markdown 正文回答（不要输出 JSON 外壳或代码块包裹），严格只基于下方当前简历、溯源账本与母稿真实信息作答，不要编造任何数字或经历。',
+      '',
+      `【当前目标岗位】${job.company} · ${job.title}\nJD 摘要：\n${(job.jd ?? '').slice(0, 1200)}`,
+      managedCtx.formattedContext,
+      `【本轮用户输入】\n${userMessageText}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+      .slice(0, 22000);
+
+    const streamRes = await streamModelPromptWithTelemetry({
+      model: input.model,
+      prompt: plainPrompt,
+      modelMeta: input.modelMeta,
+      customPricing: input.customPricing,
+      signal: input.signal,
+      startedAt,
+      reasoningHint: '已识别为纯追问解答，1 轮直连流式生成中…',
+      fallbackGeneratingMsg: '正在流式输出解答…',
+      detectSectionHint: () => '正在流式输出解答正文…',
+      extractLiveReply: (txt) => stripThinkBlocks(txt),
+      onStage: (stage, message, elapsedMs) => {
+        emit({ type: 'stage', stage, message, elapsedMs });
+      },
+      onDelta: (delta) => {
+        emit({ type: 'delta', ...delta });
+      },
+    });
+    stepTelemetries.push(streamRes.telemetry);
+    if (streamRes.thinkingSummary) stepThinkingParts.push(streamRes.thinkingSummary);
+    finalRawText = stripThinkBlocks(streamRes.outputText);
+    const parsedPlain = parseJsonObjectRobust(finalRawText);
+    finalActionObj = parsedPlain
+      ? parsedPlain
+      : {
+          action: 'respond_only',
+          replyMarkdown: finalRawText || '已为你结合当前简历与溯源账本完成解答。',
+        };
+  } else {
+    for (let step = 1; step <= effectiveMaxSteps; step += 1) {
+      if (input.signal?.aborted) {
+        throw Object.assign(new Error('已手动停止本次 Agent 对话'), {
+          status: 499,
+          code: 'ABORTED_BY_USER',
+        });
+      }
+
+      const allowToolCall = step < effectiveMaxSteps;
     const managedCtx = assembleManagedAgentContext({
       sections: liveSections,
       intent: detectedIntent,
@@ -1198,6 +1649,7 @@ export async function runResumeAgentTurn(
         onStage: (stage, message, elapsedMs) => {
           emit({ type: 'stage', stage, message, elapsedMs });
         },
+        extractLiveReply: (txt) => extractPartialJsonStringField(stripThinkBlocks(txt), 'replyMarkdown'),
         onDelta: (delta) => {
           emit({ type: 'delta', ...delta });
         },
@@ -1217,7 +1669,7 @@ export async function runResumeAgentTurn(
     stepTelemetries.push(streamRes.telemetry);
     if (streamRes.thinkingSummary) {
       stepThinkingParts.push(
-        MAX_REACT_STEPS > 1 && step > 1
+        effectiveMaxSteps > 1 && step > 1
           ? `【第 ${step} 步思考】\n${streamRes.thinkingSummary}`
           : streamRes.thinkingSummary,
       );
@@ -1660,6 +2112,7 @@ export async function runResumeAgentTurn(
     finalActionObj = parsed;
     break;
   }
+  }
 
   const aggregatedTelemetry = accumulateTelemetry(
     stepTelemetries,
@@ -1716,6 +2169,7 @@ export async function runResumeAgentTurn(
       chatMode,
       mutatedResume: false,
       detectedIntent,
+      executionTier,
       ...(proposedAction ? { proposedAction } : {}),
       ragHitsCount: activeRagHits.length,
       ...(settingsChanged.length > 0 ? { settingsChanged } : {}),
@@ -1795,6 +2249,7 @@ export async function runResumeAgentTurn(
     existingMetrics: existingPlan?.metricsToVerify ?? [],
     existingProvenance,
     allowedScopes,
+    lockedItems,
   });
 
   // If patch_resume had zero concrete effective field changes, treat as respond_only cleanly
@@ -1802,7 +2257,9 @@ export async function runResumeAgentTurn(
     const fallbackReply =
       typeof finalActionObj?.replyMarkdown === 'string' && finalActionObj.replyMarkdown.trim()
         ? finalActionObj.replyMarkdown.trim()
-        : '暂未检测到可直接改写的有效段落字段，右侧简历保持原样。请更具体地说明要修改哪一段或如何重拼。';
+        : patchApplied.skippedLockedLabels.length > 0
+          ? `目标条目均已锁定保护（${patchApplied.skippedLockedLabels.join('、')}），右侧简历保持原样。如需修改请先点击对应条目的解锁图标。`
+          : '暂未检测到可直接改写的有效段落字段，右侧简历保持原样。请更具体地说明要修改哪一段或如何重拼。';
     const assistantMsg: ResumeAgentMessage = {
       id: `msg-${crypto.randomUUID().slice(0, 8)}`,
       role: 'assistant',
@@ -1811,6 +2268,7 @@ export async function runResumeAgentTurn(
       chatMode,
       mutatedResume: false,
       detectedIntent,
+      executionTier,
       ragHitsCount: activeRagHits.length,
       ...(settingsChanged.length > 0 ? { settingsChanged } : {}),
       ...(toolTraces.length > 0 ? { toolTraces } : {}),
@@ -1916,10 +2374,14 @@ export async function runResumeAgentTurn(
     holisticPlan: nextPlan,
   };
 
-  const replyMarkdown =
+  const rawReply =
     typeof finalActionObj?.replyMarkdown === 'string' && finalActionObj.replyMarkdown.trim()
       ? finalActionObj.replyMarkdown.trim()
       : `已为你精准更新：**${patchApplied.changedScopes.join('、')}**，其余已确认内容与右侧手改文字均已保留。`;
+  const replyMarkdown =
+    patchApplied.skippedLockedLabels.length > 0
+      ? `${rawReply}\n\n> 🔒 已按你的锁定设置原样保留：${patchApplied.skippedLockedLabels.join('、')}`
+      : rawReply;
 
   const assistantMsg: ResumeAgentMessage = {
     id: msgId,
@@ -1929,6 +2391,7 @@ export async function runResumeAgentTurn(
     chatMode,
     mutatedResume: true,
     detectedIntent,
+    executionTier,
     ragHitsCount: activeRagHits.length,
     ...(settingsChanged.length > 0 ? { settingsChanged } : {}),
     changedScopes: patchApplied.changedScopes,

@@ -3,10 +3,12 @@ import { extractAIConfig, getModel, isLocalBaseURL } from '@/lib/ai/provider';
 import { failure, requireUser, unauthorized } from '@/lib/career/http';
 import { runResumeAgentTurn } from '@/lib/career/optimizer/resume-agent';
 import type { CustomModelPricingOverride } from '@/lib/career/optimizer/telemetry';
+import { extractRerankerConfigFromRequest } from '@/lib/career/optimizer/rag-reranker';
 import { extractEmbeddingConfigFromRequest } from '@/lib/career/optimizer/vault-rag';
 import { sanitizeImageAttachments } from '@/lib/career/optimizer/vision-support';
 import type {
   AgentSkillDefinition,
+  QuotedResumeTarget,
   ResumeAgentChatMode,
   ResumeAgentStreamEvent,
   SynthesisScaleId,
@@ -47,6 +49,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       chatMode?: unknown;
       skillId?: unknown;
       confirmProposedAction?: unknown;
+      quotedTarget?: unknown;
       customSkills?: unknown;
       disabledSkillIds?: unknown;
       synthesisScaleId?: unknown;
@@ -68,6 +71,13 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const skillId =
       typeof body.skillId === 'string' && body.skillId.trim() ? body.skillId.trim() : undefined;
     const confirmProposedAction = body.confirmProposedAction === true;
+    const quotedTarget =
+      body.quotedTarget &&
+      typeof body.quotedTarget === 'object' &&
+      !Array.isArray(body.quotedTarget) &&
+      typeof (body.quotedTarget as Record<string, unknown>).text === 'string'
+        ? (body.quotedTarget as QuotedResumeTarget)
+        : undefined;
     const customSkills = Array.isArray(body.customSkills)
       ? body.customSkills.filter(
           (x): x is AgentSkillDefinition =>
@@ -113,6 +123,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const modelMeta = hasConfiguredModel
       ? { provider: config.provider, modelId: config.model, baseURL: config.baseURL }
       : undefined;
+    const rerankerConfig = extractRerankerConfigFromRequest(request, config);
 
     if (body.stream === true) {
       const encoder = new TextEncoder();
@@ -147,6 +158,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
               customSkills,
               disabledSkillIds,
               embeddingConfig,
+              rerankerConfig,
+              ...(quotedTarget ? { quotedTarget } : {}),
               synthesisScaleId,
               promptPackId,
               customSynthesisStrategy,
@@ -209,6 +222,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       customSkills,
       disabledSkillIds,
       embeddingConfig,
+      rerankerConfig,
+      ...(quotedTarget ? { quotedTarget } : {}),
       synthesisScaleId,
       promptPackId,
       customSynthesisStrategy,

@@ -17,18 +17,22 @@ import {
   FolderPlus,
   Loader2,
   Lock,
+  MessageSquare,
   Pencil,
   Plus,
   RefreshCw,
   Send,
   Sparkles,
   Trash2,
+  Unlock,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Link, useRouter } from '@/i18n/routing';
 import { Button } from '@/components/ui/button';
 import { ResumePreview } from '@/components/preview/resume-preview';
 import { InterviewStarter } from './draft-editor';
+import { InlineDiffPopover } from './inline-diff-popover';
 import { Notice } from './notice';
 import { QuickApplyModal } from './quick-apply-modal';
 import { ResizableSplitHandle } from './resizable-split-handle';
@@ -51,6 +55,10 @@ import type {
 } from '@/lib/career/materials-types';
 import { type HolisticStreamStage } from './holistic-telemetry-panel';
 import { resolveSynthesisStrategy } from '@/lib/career/optimizer/synthesis-presets';
+import {
+  buildLockedItemKey,
+  listAllInlineEditActions,
+} from '@/lib/career/optimizer/inline-edit-presets';
 import { recommendPromptPackKeyForJob } from '@/lib/career/optimizer/pm-rubric';
 import type { PromptPackView } from '@/lib/career/optimizer/types';
 import {
@@ -71,13 +79,18 @@ import {
 import { useSettingsStore } from '@/stores/settings-store';
 import type {
   AgentDetectedIntent,
+  AgentExecutionTier,
   AgentImageAttachment,
   Draft,
   FinalRecord,
   HolisticComposeProgressEvent,
   HolisticPlanSnapshot,
   HolisticSelectedMaterialItem,
+  InlineEditActionDefinition,
+  InlineEditSuggestionItem,
   Job,
+  LockedResumeItem,
+  QuotedResumeTarget,
   ResumeAgentMessage,
   ResumeAgentStreamEvent,
   ResumeAgentToolTrace,
@@ -388,13 +401,24 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [pendingAgentMsg, setPendingAgentMsg] = useState<PendingAgentUserMessage | null>(null);
   const [liveToolTraces, setLiveToolTraces] = useState<ResumeAgentToolTrace[]>([]);
   const [liveIntent, setLiveIntent] = useState<AgentDetectedIntent | null>(null);
+  const [liveExecutionTier, setLiveExecutionTier] = useState<AgentExecutionTier | null>(null);
+  const [liveReplyMarkdown, setLiveReplyMarkdown] = useState('');
+  const [lockedItems, setLockedItems] = useState<LockedResumeItem[]>([]);
+  const [quotedTarget, setQuotedTarget] = useState<QuotedResumeTarget | null>(null);
+  const [inlineTarget, setInlineTarget] = useState<QuotedResumeTarget | null>(null);
+  const [inlineLoading, setInlineLoading] = useState(false);
+  const [inlineActiveActionId, setInlineActiveActionId] = useState<string | undefined>(undefined);
+  const [inlineSuggestions, setInlineSuggestions] = useState<InlineEditSuggestionItem[]>([]);
+  const [previewMatchedTarget, setPreviewMatchedTarget] = useState<QuotedResumeTarget | null>(null);
 
   const pinnedMaterialIdsRef = useRef<string[]>(pinnedMaterialIds);
   const synthesisScaleIdRef = useRef<SynthesisScaleId>(synthesisScaleId);
   const promptPackIdRef = useRef<string>(promptPackId);
+  const lockedItemsRef = useRef<LockedResumeItem[]>(lockedItems);
   pinnedMaterialIdsRef.current = pinnedMaterialIds;
   synthesisScaleIdRef.current = synthesisScaleId;
   promptPackIdRef.current = promptPackId;
+  lockedItemsRef.current = lockedItems;
 
   // Right editor / preview control (3 modes: preview | edit | split)
   const [rightView, setRightView] = useState<'preview' | 'edit' | 'split'>(() => {
@@ -560,6 +584,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         loadedDraft.overrides?.initialContext?.promptPackId ??
         'auto';
       setPromptPackId(savedPackId || 'auto');
+      setLockedItems(loadedDraft.overrides?.lockedItems ?? []);
       setConflictSections(null);
       setPendingAgentMsg(null);
       setError(null);
@@ -592,18 +617,24 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       synthesisScaleId?: SynthesisScaleId;
       pinnedMaterialIds?: string[];
       promptPackId?: string;
+      lockedItems?: LockedResumeItem[];
     }) => {
       try {
-        const res = await post<{ draft: DraftDetail }>(`/api/career/drafts/${draftId}/agent-prefs`, patch);
+        const res = await post<{ draft: DraftDetail; lockedItems?: LockedResumeItem[] }>(
+          `/api/career/drafts/${draftId}/agent-prefs`,
+          patch,
+        );
         const latestSession = res?.draft?.overrides?.agentSession;
-        if (latestSession) {
+        const latestLocks = res?.draft?.overrides?.lockedItems ?? res?.lockedItems;
+        if (latestSession || latestLocks !== undefined) {
           setDraft((prev) =>
             prev
               ? {
                   ...prev,
                   overrides: {
                     ...prev.overrides,
-                    agentSession: latestSession,
+                    ...(latestSession ? { agentSession: latestSession } : {}),
+                    ...(latestLocks !== undefined ? { lockedItems: latestLocks } : {}),
                   },
                 }
               : res.draft,
@@ -903,6 +934,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         skillId?: string;
         confirmProposedAction?: boolean;
         attachments?: AgentImageAttachment[];
+        quotedTarget?: QuotedResumeTarget;
         threadId?: string;
       },
     ): Promise<boolean> => {
@@ -928,10 +960,12 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       });
       setAgentRunning(true);
       setStreamStage('selecting');
-      setStageMessage('正在识别你的意图并通过资料库 RAG 检索切片…');
+      setStageMessage('正在识别你的意图与执行路径…');
       setLiveSectionHint('');
       setReasoningStream('');
       setOutputStream('');
+      setLiveReplyMarkdown('');
+      setLiveExecutionTier(null);
       setLiveToolTraces([]);
       setLiveIntent(null);
       setLiveTelemetry(null);
@@ -958,6 +992,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           body: JSON.stringify({
             message: cleanMsg,
             ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
+            ...(opts?.quotedTarget ? { quotedTarget: opts.quotedTarget } : {}),
             ...(opts?.threadId ? { threadId: opts.threadId } : {}),
             chatMode: 'auto',
             ...(opts?.skillId ? { skillId: opts.skillId } : {}),
@@ -1013,6 +1048,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
               setStageMessage(evt.message);
             } else if (evt.type === 'intent') {
               setLiveIntent(evt.intent);
+              if (evt.executionTier) setLiveExecutionTier(evt.executionTier);
             } else if (evt.type === 'tool') {
               setLiveToolTraces((prev) => [...prev, evt.trace]);
             } else if (evt.type === 'delta') {
@@ -1022,6 +1058,9 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
               }
               if (evt.textDelta) {
                 setOutputStream((prev) => prev + evt.textDelta);
+              }
+              if (evt.liveReplyMarkdown !== undefined && evt.liveReplyMarkdown) {
+                setLiveReplyMarkdown(evt.liveReplyMarkdown);
               }
               if (evt.liveSectionHint) {
                 setLiveSectionHint(evt.liveSectionHint);
@@ -1158,6 +1197,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         }
         setAgentRunning(false);
         setLiveIntent(null);
+        setLiveExecutionTier(null);
+        setLiveReplyMarkdown('');
       }
     },
     [draftId],
@@ -1473,6 +1514,435 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     }
   };
 
+  const handleToggleLockItem = useCallback(
+    (target: QuotedResumeTarget, overrideText?: string) => {
+      const current = lockedItemsRef.current;
+      const exists = current.some((l) => l.key === target.lockKey);
+      const nextLocks = exists
+        ? current.filter((l) => l.key !== target.lockKey)
+        : [
+            ...current,
+            {
+              key: target.lockKey,
+              sectionType: target.sectionType,
+              groupLabel: target.groupLabel,
+              ...(target.anchorId ? { anchorId: target.anchorId } : {}),
+              ...(target.bulletIndex !== undefined ? { bulletIndex: target.bulletIndex } : {}),
+              textSnapshot: (overrideText ?? target.text).trim(),
+              lockedAt: new Date().toISOString(),
+            },
+          ];
+      lockedItemsRef.current = nextLocks;
+      setLockedItems(nextLocks);
+      void persistAgentPrefs({ lockedItems: nextLocks });
+      toast.success(
+        exists
+          ? `🔓 已解锁「${target.groupLabel}」`
+          : `🔒 已锁定「${target.groupLabel}」— 整稿重写与深度重构将保留原句`,
+      );
+    },
+    [persistAgentPrefs],
+  );
+
+  const handleQuoteToChat = useCallback((target: QuotedResumeTarget) => {
+    setQuotedTarget(target);
+    toast.info(`已引用「${target.groupLabel}${target.bulletIndex !== undefined ? ` #${target.bulletIndex + 1}` : ''}」到左侧对话栏`);
+  }, []);
+
+  const applySuggestionToSections = (
+    baseSections: ResumeSection[],
+    sug: InlineEditSuggestionItem,
+  ): ResumeSection[] => {
+    return baseSections.map((sec) => {
+      if (sec.type !== sug.sectionType && sec.id !== sug.sectionId) return sec;
+      if (sec.type === 'summary' && sug.sectionType === 'summary') {
+        return {
+          ...sec,
+          content: { ...(sec.content as SummaryContent), text: sug.after },
+        };
+      }
+      if (sec.type === 'work_experience' && sug.sectionType === 'work_experience') {
+        const items = [...((sec.content as WorkExperienceContent).items ?? [])];
+        const targetIdx =
+          sug.itemIndex !== undefined
+            ? sug.itemIndex
+            : items.findIndex((it) => it.company === sug.groupLabel || sug.groupLabel.includes(it.company));
+        if (targetIdx >= 0 && targetIdx < items.length) {
+          const item = { ...items[targetIdx] };
+          const bullets = [...(item.highlights ?? [])];
+          const bIdx =
+            sug.bulletIndex !== undefined
+              ? sug.bulletIndex
+              : bullets.findIndex((b) => b.trim() === sug.before.trim());
+          if (bIdx >= 0 && bIdx < bullets.length) {
+            bullets[bIdx] = sug.after;
+          } else if (bIdx >= 0) {
+            bullets.push(sug.after);
+          }
+          item.highlights = bullets;
+          items[targetIdx] = item;
+          return { ...sec, content: { items } };
+        }
+      }
+      if (sec.type === 'projects' && sug.sectionType === 'projects') {
+        const items = [...((sec.content as ProjectsContent).items ?? [])];
+        const targetIdx =
+          sug.itemIndex !== undefined
+            ? sug.itemIndex
+            : items.findIndex((it) => it.name === sug.groupLabel || sug.groupLabel.includes(it.name));
+        if (targetIdx >= 0 && targetIdx < items.length) {
+          const item = { ...items[targetIdx] };
+          const bullets = [...(item.highlights ?? [])];
+          const bIdx =
+            sug.bulletIndex !== undefined
+              ? sug.bulletIndex
+              : bullets.findIndex((b) => b.trim() === sug.before.trim());
+          if (bIdx >= 0 && bIdx < bullets.length) {
+            bullets[bIdx] = sug.after;
+          } else if (bIdx >= 0) {
+            bullets.push(sug.after);
+          }
+          item.highlights = bullets;
+          items[targetIdx] = item;
+          return { ...sec, content: { items } };
+        }
+      }
+      return sec;
+    });
+  };
+
+  const handleRunInlineAction = async (
+    target: QuotedResumeTarget,
+    action: InlineEditActionDefinition,
+    customInstruction?: string,
+  ) => {
+    if (!draft) return;
+    setInlineTarget(target);
+    setInlineLoading(true);
+    setInlineActiveActionId(action.id);
+    setInlineSuggestions([]);
+    try {
+      const res = await post<{ items: InlineEditSuggestionItem[]; actionLabel: string }>(
+        `/api/career/drafts/${draft.id}/inline-edit`,
+        {
+          target,
+          actionId: action.id,
+          ...(!action.builtin || action.id === 'custom_inline_prompt'
+            ? { customAction: action }
+            : {}),
+          ...(customInstruction ? { customInstruction } : {}),
+          promptPackId: promptPackIdRef.current,
+          allowLocalFallback: !hasModel(),
+        },
+        modelHeaders(),
+      );
+      setInlineSuggestions(res.items ?? []);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '单句精修失败';
+      toast.error(msg);
+    } finally {
+      setInlineLoading(false);
+    }
+  };
+
+  const handleAdoptInlineSuggestion = async (
+    sug: InlineEditSuggestionItem,
+    lockAfterAdopt: boolean,
+  ) => {
+    const baseSections = livePreviewSectionsRef.current ?? resume?.sections;
+    if (!baseSections) return;
+    const nextSections = applySuggestionToSections(baseSections, sug);
+    const saved = await saveResumeSections(
+      nextSections,
+      lockAfterAdopt ? '已采用修改并锁定防重写 🔒' : '已采用本条精修',
+    );
+    if (!saved) return;
+
+    if (lockAfterAdopt && !lockedItemsRef.current.some((l) => l.key === sug.lockKey)) {
+      handleToggleLockItem(
+        {
+          lockKey: sug.lockKey,
+          sectionType: sug.sectionType,
+          sectionId: sug.sectionId,
+          sectionTitle: sug.sectionType,
+          groupLabel: sug.groupLabel,
+          itemIndex: sug.itemIndex,
+          bulletIndex: sug.bulletIndex,
+          text: sug.after,
+        },
+        sug.after,
+      );
+    }
+
+    setInlineSuggestions((prev) => {
+      const rest = prev.filter((item) => item.id !== sug.id);
+      if (rest.length === 0) setInlineTarget(null);
+      return rest;
+    });
+    if (previewMatchedTarget?.lockKey === sug.lockKey) {
+      setPreviewMatchedTarget((prev) => (prev ? { ...prev, text: sug.after } : null));
+    }
+  };
+
+  const handleAdoptAllInlineSuggestions = async (items: InlineEditSuggestionItem[]) => {
+    const baseSections = livePreviewSectionsRef.current ?? resume?.sections;
+    if (!baseSections || items.length === 0) return;
+    let accSections = baseSections;
+    for (const sug of items) {
+      accSections = applySuggestionToSections(accSections, sug);
+    }
+    const saved = await saveResumeSections(accSections, `已批量采用 ${items.length} 条精修建议`);
+    if (saved) {
+      setInlineSuggestions([]);
+      setInlineTarget(null);
+    }
+  };
+
+  const handleDismissInlineSuggestion = (sugIdOrMsgId: string, maybeSugId?: string) => {
+    if (maybeSugId) {
+      setDraft((prev) => {
+        if (!prev?.overrides?.agentSession) return prev;
+        const sess = prev.overrides.agentSession;
+        const patchMsgs = (list: ResumeAgentMessage[]) =>
+          list.map((m) =>
+            m.id === sugIdOrMsgId
+              ? {
+                  ...m,
+                  inlineSuggestions: (m.inlineSuggestions ?? []).filter(
+                    (s) => s.id !== maybeSugId,
+                  ),
+                }
+              : m,
+          );
+        return {
+          ...prev,
+          overrides: {
+            ...prev.overrides,
+            agentSession: {
+              ...sess,
+              messages: patchMsgs(sess.messages ?? []),
+              ...(sess.threads
+                ? {
+                    threads: sess.threads.map((th) => ({
+                      ...th,
+                      messages: patchMsgs(th.messages),
+                    })),
+                  }
+                : {}),
+            },
+          },
+        };
+      });
+      return;
+    }
+    setInlineSuggestions((prev) => {
+      const rest = prev.filter((item) => item.id !== sugIdOrMsgId);
+      if (rest.length === 0) setInlineTarget(null);
+      return rest;
+    });
+  };
+
+  const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const currentSections = livePreviewSections ?? resume?.sections;
+    if (!currentSections) return;
+
+    const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
+    const clickedEl = (e.target as HTMLElement | null)?.closest('li, p, span, div');
+    const rawText = (sel && sel.length >= 6 ? sel : clickedEl?.textContent?.trim()) ?? '';
+    if (!rawText || rawText.length < 6) return;
+
+    const norm = (s: string) => s.replace(/\s+/g, '').toLowerCase();
+    const probe = norm(rawText.slice(0, 80));
+
+    let found: QuotedResumeTarget | null = null;
+    for (const sec of currentSections) {
+      if (sec.visible === false) continue;
+      if (sec.type === 'summary') {
+        const txt = String((sec.content as SummaryContent)?.text ?? '').trim();
+        if (txt && (norm(txt).includes(probe) || probe.includes(norm(txt).slice(0, 20)))) {
+          found = {
+            lockKey: 'summary',
+            sectionType: 'summary',
+            sectionId: sec.id,
+            sectionTitle: sec.title || '个人简介',
+            groupLabel: sec.title || '个人简介',
+            text: txt,
+          };
+          break;
+        }
+      } else if (sec.type === 'work_experience') {
+        const items = (sec.content as WorkExperienceContent)?.items ?? [];
+        for (let iIdx = 0; iIdx < items.length; iIdx += 1) {
+          const item = items[iIdx];
+          const bullets = item.highlights ?? [];
+          for (let bIdx = 0; bIdx < bullets.length; bIdx += 1) {
+            const b = bullets[bIdx].trim();
+            if (!b) continue;
+            if (norm(b).includes(probe) || probe.includes(norm(b).slice(0, 18))) {
+              found = {
+                lockKey: buildLockedItemKey({
+                  sectionType: 'work_experience',
+                  anchorId: item.id,
+                  groupLabel: item.company,
+                  bulletIndex: bIdx,
+                }),
+                sectionType: 'work_experience',
+                sectionId: sec.id,
+                sectionTitle: sec.title || '工作经历',
+                groupLabel: item.company || '工作经历',
+                anchorId: item.id,
+                itemIndex: iIdx,
+                bulletIndex: bIdx,
+                text: b,
+              };
+              break;
+            }
+          }
+          if (found) break;
+        }
+      } else if (sec.type === 'projects') {
+        const items = (sec.content as ProjectsContent)?.items ?? [];
+        for (let pIdx = 0; pIdx < items.length; pIdx += 1) {
+          const proj = items[pIdx];
+          const bullets = proj.highlights ?? [];
+          for (let bIdx = 0; bIdx < bullets.length; bIdx += 1) {
+            const b = bullets[bIdx].trim();
+            if (!b) continue;
+            if (norm(b).includes(probe) || probe.includes(norm(b).slice(0, 18))) {
+              found = {
+                lockKey: buildLockedItemKey({
+                  sectionType: 'projects',
+                  anchorId: proj.id,
+                  groupLabel: proj.name,
+                  bulletIndex: bIdx,
+                }),
+                sectionType: 'projects',
+                sectionId: sec.id,
+                sectionTitle: sec.title || '项目经历',
+                groupLabel: proj.name || '项目经历',
+                anchorId: proj.id,
+                itemIndex: pIdx,
+                bulletIndex: bIdx,
+                text: b,
+              };
+              break;
+            }
+          }
+          if (found) break;
+        }
+      }
+      if (found) break;
+    }
+
+    if (found) {
+      setPreviewMatchedTarget(found);
+      if (inlineTarget?.lockKey !== found.lockKey) {
+        setInlineSuggestions([]);
+      }
+    }
+  };
+
+  const renderInteractivePreviewBar = () => {
+    if (!previewMatchedTarget) return null;
+    const isLocked = lockedItems.some((l) => l.key === previewMatchedTarget.lockKey);
+    const quickPresets = listAllInlineEditActions([]).slice(0, 3);
+    const showPopoverHere = inlineTarget?.lockKey === previewMatchedTarget.lockKey;
+
+    return (
+      <div className="mb-2.5 space-y-2 rounded-lg border border-brand/40 bg-background/95 p-2 text-xs shadow-sm backdrop-blur">
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span className="shrink-0 rounded bg-brand/10 px-1.5 py-0.5 text-[10px] font-semibold text-brand">
+              已选：{previewMatchedTarget.groupLabel}
+              {previewMatchedTarget.bulletIndex !== undefined
+                ? ` #${previewMatchedTarget.bulletIndex + 1}`
+                : ''}
+            </span>
+            <span className="truncate text-[11px] text-muted-foreground">
+              {previewMatchedTarget.text}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1">
+            {quickPresets.map((act) => (
+              <button
+                key={act.id}
+                type="button"
+                disabled={inlineLoading}
+                onClick={() => void handleRunInlineAction(previewMatchedTarget, act)}
+                className="inline-flex items-center gap-0.5 rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium hover:border-brand/50"
+              >
+                <span>{act.icon}</span>
+                <span>{act.label}</span>
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => {
+                if (showPopoverHere) {
+                  setInlineTarget(null);
+                  setInlineSuggestions([]);
+                } else {
+                  setInlineTarget(previewMatchedTarget);
+                  setInlineSuggestions([]);
+                }
+              }}
+              className="inline-flex items-center gap-0.5 rounded border border-brand/40 bg-brand/5 px-1.5 py-0.5 text-[10px] font-medium text-brand"
+            >
+              <Sparkles className="h-2.5 w-2.5" />
+              更多
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToggleLockItem(previewMatchedTarget)}
+              className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                isLocked
+                  ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200'
+                  : 'border-border bg-card text-muted-foreground hover:text-foreground'
+              }`}
+              title={isLocked ? '点击解锁，允许整稿重写' : '锁定本条，整稿重写或深度重构时不覆盖'}
+            >
+              {isLocked ? <Lock className="h-2.5 w-2.5" /> : <Unlock className="h-2.5 w-2.5" />}
+              {isLocked ? '已锁' : '锁定'}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleQuoteToChat(previewMatchedTarget)}
+              className="inline-flex items-center gap-0.5 rounded border border-sky-300 bg-sky-50/70 px-1.5 py-0.5 text-[10px] font-medium text-sky-900 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200"
+            >
+              <MessageSquare className="h-2.5 w-2.5" />
+              引用到对话
+            </button>
+            <button
+              type="button"
+              onClick={() => setPreviewMatchedTarget(null)}
+              className="rounded p-0.5 text-muted-foreground hover:text-foreground"
+              title="取消点选"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+
+        {showPopoverHere && (
+          <InlineDiffPopover
+            target={previewMatchedTarget}
+            loading={inlineLoading}
+            suggestions={inlineSuggestions}
+            activeActionId={inlineActiveActionId}
+            onRunAction={(act, custom) => void handleRunInlineAction(previewMatchedTarget, act, custom)}
+            onAdoptItem={(sug, lock) => void handleAdoptInlineSuggestion(sug, lock)}
+            onAdoptAll={(items) => void handleAdoptAllInlineSuggestions(items)}
+            onDismissItem={(id) => handleDismissInlineSuggestion(id)}
+            onClose={() => {
+              setInlineTarget(null);
+              setInlineSuggestions([]);
+            }}
+          />
+        )}
+      </div>
+    );
+  };
+
   const plan = draft?.overrides?.holisticPlan;
   const latestFinal = finals[0] ?? null;
   const appliedScaleId = plan?.synthesisScaleId ?? synthesisScaleId;
@@ -1727,6 +2197,15 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             liveTelemetry={liveTelemetry}
             liveToolTraces={liveToolTraces}
             liveIntent={liveIntent}
+            liveExecutionTier={liveExecutionTier}
+            liveReplyMarkdown={liveReplyMarkdown}
+            quotedTarget={quotedTarget}
+            onClearQuotedTarget={() => setQuotedTarget(null)}
+            lockedItems={lockedItems}
+            onAdoptInlineSuggestion={(sug, lock) => void handleAdoptInlineSuggestion(sug, lock)}
+            onDismissInlineSuggestion={(msgId, sugId) =>
+              handleDismissInlineSuggestion(msgId, sugId)
+            }
             activeModelId={activeModelId}
             activeBaseURL={activeBaseURL}
             customRate={customRate}
@@ -1942,6 +2421,29 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                     aiBusy={composing || agentRunning}
                     promotedKeys={promotedKeys}
                     busyKey={busyKey}
+                    lockedItems={lockedItems}
+                    inlineTarget={inlineTarget}
+                    inlineSuggestions={inlineSuggestions}
+                    inlineLoading={inlineLoading}
+                    inlineActiveActionId={inlineActiveActionId}
+                    onToggleLockItem={handleToggleLockItem}
+                    onOpenInlineEdit={(target) => {
+                      setInlineTarget(target);
+                      setInlineSuggestions([]);
+                    }}
+                    onRunInlineAction={(t, a, c) => void handleRunInlineAction(t, a, c)}
+                    onAdoptInlineSuggestion={(sug, lock) =>
+                      void handleAdoptInlineSuggestion(sug, lock)
+                    }
+                    onAdoptAllInlineSuggestions={(items) =>
+                      void handleAdoptAllInlineSuggestions(items)
+                    }
+                    onDismissInlineSuggestion={(id) => handleDismissInlineSuggestion(id)}
+                    onCloseInlineEdit={() => {
+                      setInlineTarget(null);
+                      setInlineSuggestions([]);
+                    }}
+                    onQuoteToChat={handleQuoteToChat}
                     onDirtyChange={handleInlineDirtyChange}
                     onSectionsChange={handleLiveSectionsChange}
                     onSave={(nextSections) =>
@@ -2012,9 +2514,16 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                 }}
               />
 
-              <div className="cw-scroll min-h-0 min-w-0 flex-1 overflow-y-auto bg-zinc-100/80 p-3 dark:bg-zinc-900/60">
+              <div
+                onClick={handlePreviewClick}
+                className="cw-scroll min-h-0 min-w-0 flex-1 overflow-y-auto bg-zinc-100/80 p-3 dark:bg-zinc-900/60"
+              >
+                {renderInteractivePreviewBar()}
                 {previewResume ? (
-                  <div className="mx-auto w-full max-w-[794px] rounded bg-white shadow-sm">
+                  <div
+                    className="mx-auto w-full max-w-[794px] cursor-pointer rounded bg-white shadow-sm"
+                    title="点击任意经历要点即可选中精修、锁定或引用到左侧对话"
+                  >
                     <ResumePreview resume={previewResume} />
                   </div>
                 ) : (
@@ -2033,6 +2542,29 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                   aiBusy={composing || agentRunning}
                   promotedKeys={promotedKeys}
                   busyKey={busyKey}
+                  lockedItems={lockedItems}
+                  inlineTarget={inlineTarget}
+                  inlineSuggestions={inlineSuggestions}
+                  inlineLoading={inlineLoading}
+                  inlineActiveActionId={inlineActiveActionId}
+                  onToggleLockItem={handleToggleLockItem}
+                  onOpenInlineEdit={(target) => {
+                    setInlineTarget(target);
+                    setInlineSuggestions([]);
+                  }}
+                  onRunInlineAction={(t, a, c) => void handleRunInlineAction(t, a, c)}
+                  onAdoptInlineSuggestion={(sug, lock) =>
+                    void handleAdoptInlineSuggestion(sug, lock)
+                  }
+                  onAdoptAllInlineSuggestions={(items) =>
+                    void handleAdoptAllInlineSuggestions(items)
+                  }
+                  onDismissInlineSuggestion={(id) => handleDismissInlineSuggestion(id)}
+                  onCloseInlineEdit={() => {
+                    setInlineTarget(null);
+                    setInlineSuggestions([]);
+                  }}
+                  onQuoteToChat={handleQuoteToChat}
                   onDirtyChange={handleInlineDirtyChange}
                   onSectionsChange={handleLiveSectionsChange}
                   onSave={(nextSections) =>
@@ -2045,9 +2577,16 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
               )}
             </div>
           ) : (
-            <div className="cw-scroll flex-1 min-h-0 overflow-y-auto bg-zinc-100/80 p-3 dark:bg-zinc-900/60">
+            <div
+              onClick={handlePreviewClick}
+              className="cw-scroll flex-1 min-h-0 overflow-y-auto bg-zinc-100/80 p-3 dark:bg-zinc-900/60"
+            >
+              {renderInteractivePreviewBar()}
               {previewResume ? (
-                <div className="mx-auto w-full max-w-[794px] rounded bg-white shadow-sm">
+                <div
+                  className="mx-auto w-full max-w-[794px] cursor-pointer rounded bg-white shadow-sm"
+                  title="点击任意经历要点即可选中精修、锁定或引用到左侧对话"
+                >
                   <ResumePreview resume={previewResume} />
                 </div>
               ) : (
@@ -2083,6 +2622,19 @@ function InlineResumeSectionEditor({
   aiBusy,
   promotedKeys,
   busyKey,
+  lockedItems,
+  inlineTarget,
+  inlineSuggestions,
+  inlineLoading,
+  inlineActiveActionId,
+  onToggleLockItem,
+  onOpenInlineEdit,
+  onRunInlineAction,
+  onAdoptInlineSuggestion,
+  onAdoptAllInlineSuggestions,
+  onDismissInlineSuggestion,
+  onCloseInlineEdit,
+  onQuoteToChat,
   onDirtyChange,
   onSectionsChange,
   onSave,
@@ -2093,6 +2645,23 @@ function InlineResumeSectionEditor({
   aiBusy?: boolean;
   promotedKeys: Record<string, boolean>;
   busyKey: string | null;
+  lockedItems: LockedResumeItem[];
+  inlineTarget: QuotedResumeTarget | null;
+  inlineSuggestions: InlineEditSuggestionItem[];
+  inlineLoading: boolean;
+  inlineActiveActionId?: string;
+  onToggleLockItem: (target: QuotedResumeTarget, overrideText?: string) => void;
+  onOpenInlineEdit: (target: QuotedResumeTarget) => void;
+  onRunInlineAction: (
+    target: QuotedResumeTarget,
+    action: InlineEditActionDefinition,
+    custom?: string,
+  ) => void;
+  onAdoptInlineSuggestion: (sug: InlineEditSuggestionItem, lockAfterAdopt: boolean) => void;
+  onAdoptAllInlineSuggestions: (items: InlineEditSuggestionItem[]) => void;
+  onDismissInlineSuggestion: (id: string) => void;
+  onCloseInlineEdit: () => void;
+  onQuoteToChat: (target: QuotedResumeTarget) => void;
   onDirtyChange?: (dirty: boolean) => void;
   onSectionsChange?: (nextSections: ResumeSection[]) => void;
   onSave: (nextSections: ResumeSection[]) => void;
@@ -2462,15 +3031,69 @@ function InlineResumeSectionEditor({
 
             if (sec.type === 'summary') {
               const content = sec.content as SummaryContent;
+              const sumText = content.text ?? '';
+              const sumTarget: QuotedResumeTarget = {
+                lockKey: 'summary',
+                sectionType: 'summary',
+                sectionId: sec.id,
+                sectionTitle: sec.title || '个人简介',
+                groupLabel: sec.title || '个人简介',
+                text: sumText,
+              };
+              const sumLocked = lockedItems.some((l) => l.key === 'summary');
               return (
-                <div key={sec.id} id={`editor-sec-${sec.id}`} className="scroll-mt-24 space-y-1.5 rounded-lg border border-border/80 p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="font-semibold text-foreground">{sec.title}</div>
-                    {renderSectionVisibilityActions(sec)}
+                <div
+                  key={sec.id}
+                  id={`editor-sec-${sec.id}`}
+                  className={`scroll-mt-24 space-y-1.5 rounded-lg border p-3 ${
+                    sumLocked
+                      ? 'border-amber-300 bg-amber-50/30 dark:border-amber-800 dark:bg-amber-950/20'
+                      : 'border-border/80'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                      <span>{sec.title}</span>
+                      {sumLocked && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                          🔒 已锁防重写
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!sumText.trim()}
+                        onClick={() => onOpenInlineEdit(sumTarget)}
+                        className="inline-flex items-center gap-0.5 rounded border border-brand/40 bg-brand/5 px-1.5 py-0.5 text-[10px] font-medium text-brand hover:bg-brand/10"
+                      >
+                        <Sparkles className="h-2.5 w-2.5" />
+                        选中即改
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!sumText.trim()}
+                        onClick={() => onToggleLockItem(sumTarget)}
+                        className="inline-flex items-center gap-0.5 rounded border border-border bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                      >
+                        {sumLocked ? <Lock className="h-2.5 w-2.5 text-amber-600" /> : <Unlock className="h-2.5 w-2.5" />}
+                        {sumLocked ? '解锁' : '锁定'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!sumText.trim()}
+                        onClick={() => onQuoteToChat(sumTarget)}
+                        className="inline-flex items-center gap-0.5 rounded border border-sky-300 bg-sky-50/70 px-1.5 py-0.5 text-[10px] text-sky-900 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200"
+                      >
+                        <MessageSquare className="h-2.5 w-2.5" />
+                        引用修改
+                      </button>
+                      {renderSectionVisibilityActions(sec)}
+                    </div>
                   </div>
                   <textarea
                     rows={3}
-                    value={content.text ?? ''}
+                    value={sumText}
                     onChange={(e) =>
                       mutateSection(sec.id, (s) => ({
                         ...s,
@@ -2479,6 +3102,19 @@ function InlineResumeSectionEditor({
                     }
                     className="w-full rounded-md border border-border bg-card p-2 text-xs leading-5 text-foreground"
                   />
+                  {inlineTarget?.lockKey === 'summary' && (
+                    <InlineDiffPopover
+                      target={sumTarget}
+                      loading={inlineLoading}
+                      suggestions={inlineSuggestions}
+                      activeActionId={inlineActiveActionId}
+                      onRunAction={(act, custom) => onRunInlineAction(sumTarget, act, custom)}
+                      onAdoptItem={onAdoptInlineSuggestion}
+                      onAdoptAll={onAdoptAllInlineSuggestions}
+                      onDismissItem={onDismissInlineSuggestion}
+                      onClose={onCloseInlineEdit}
+                    />
+                  )}
                 </div>
               );
             }
@@ -2593,58 +3229,61 @@ function InlineResumeSectionEditor({
                             ? ` (${item.startDate} – ${item.endDate || '至今'})`
                             : ''}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            mutateSection(sec.id, (s) => {
-                              const items = (s.content as WorkExperienceContent).items ?? [];
-                              return {
-                                ...s,
-                                content: {
-                                  items: items.map((w, wIdx) =>
-                                    wIdx === idx
-                                      ? { ...w, highlights: [...(w.highlights ?? []), ''] }
-                                      : w,
-                                  ),
-                                },
-                              };
-                            })
-                          }
-                          className="text-[11px] text-sky-700 hover:underline dark:text-sky-300"
-                        >
-                          + 新增要点
-                        </button>
-                      </div>
-                      {(item.highlights ?? []).map((bullet, bIdx) => (
-                        <div key={bIdx} className="flex items-start gap-1.5">
-                          <textarea
-                            rows={2}
-                            value={bullet}
-                            onChange={(e) =>
-                              mutateSection(sec.id, (s) => {
-                                const items = (s.content as WorkExperienceContent).items ?? [];
-                                return {
-                                  ...s,
-                                  content: {
-                                    items: items.map((w, wIdx) =>
-                                      wIdx === idx
-                                        ? {
-                                            ...w,
-                                            highlights: (w.highlights ?? []).map((b, i) =>
-                                              i === bIdx ? e.target.value : b,
-                                            ),
-                                          }
-                                        : w,
-                                    ),
-                                  },
-                                };
-                              })
-                            }
-                            className="flex-1 rounded border border-border bg-card p-1.5 text-xs leading-5 text-foreground"
-                          />
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {(item.highlights ?? []).length > 0 && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenInlineEdit({
+                                    lockKey: buildLockedItemKey({
+                                      sectionType: 'work_experience',
+                                      anchorId: item.id,
+                                      groupLabel: item.company,
+                                    }),
+                                    sectionType: 'work_experience',
+                                    sectionId: sec.id,
+                                    sectionTitle: sec.title || '工作经历',
+                                    groupLabel: item.company || '工作经历',
+                                    anchorId: item.id,
+                                    itemIndex: idx,
+                                    text: (item.highlights ?? []).join('\n'),
+                                    bullets: item.highlights ?? [],
+                                  })
+                                }
+                                className="inline-flex items-center gap-0.5 rounded border border-brand/40 bg-brand/5 px-1.5 py-0.5 text-[10px] font-medium text-brand hover:bg-brand/10"
+                              >
+                                <Sparkles className="h-2.5 w-2.5" />
+                                整段微调
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onQuoteToChat({
+                                    lockKey: buildLockedItemKey({
+                                      sectionType: 'work_experience',
+                                      anchorId: item.id,
+                                      groupLabel: item.company,
+                                    }),
+                                    sectionType: 'work_experience',
+                                    sectionId: sec.id,
+                                    sectionTitle: sec.title || '工作经历',
+                                    groupLabel: item.company || '工作经历',
+                                    anchorId: item.id,
+                                    itemIndex: idx,
+                                    text: (item.highlights ?? []).join('\n'),
+                                    bullets: item.highlights ?? [],
+                                  })
+                                }
+                                className="inline-flex items-center gap-0.5 rounded border border-sky-300 bg-sky-50/70 px-1.5 py-0.5 text-[10px] text-sky-900 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200"
+                              >
+                                <MessageSquare className="h-2.5 w-2.5" />
+                                引用整段
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
-                            aria-label="删除要点"
                             onClick={() =>
                               mutateSection(sec.id, (s) => {
                                 const items = (s.content as WorkExperienceContent).items ?? [];
@@ -2653,24 +3292,175 @@ function InlineResumeSectionEditor({
                                   content: {
                                     items: items.map((w, wIdx) =>
                                       wIdx === idx
-                                        ? {
-                                            ...w,
-                                            highlights: (w.highlights ?? []).filter(
-                                              (_, i) => i !== bIdx,
-                                            ),
-                                          }
+                                        ? { ...w, highlights: [...(w.highlights ?? []), ''] }
                                         : w,
                                     ),
                                   },
                                 };
                               })
                             }
-                            className="mt-1 rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                            className="text-[11px] text-sky-700 hover:underline dark:text-sky-300"
                           >
-                            <Trash2 className="h-3 w-3" />
+                            + 新增要点
                           </button>
                         </div>
-                      ))}
+                      </div>
+                      {inlineTarget?.lockKey ===
+                        buildLockedItemKey({
+                          sectionType: 'work_experience',
+                          anchorId: item.id,
+                          groupLabel: item.company,
+                        }) && (
+                        <InlineDiffPopover
+                          target={inlineTarget}
+                          loading={inlineLoading}
+                          suggestions={inlineSuggestions}
+                          activeActionId={inlineActiveActionId}
+                          onRunAction={(act, custom) =>
+                            onRunInlineAction(inlineTarget, act, custom)
+                          }
+                          onAdoptItem={onAdoptInlineSuggestion}
+                          onAdoptAll={onAdoptAllInlineSuggestions}
+                          onDismissItem={onDismissInlineSuggestion}
+                          onClose={onCloseInlineEdit}
+                        />
+                      )}
+                      {(item.highlights ?? []).map((bullet, bIdx) => {
+                        const bLockKey = buildLockedItemKey({
+                          sectionType: 'work_experience',
+                          anchorId: item.id,
+                          groupLabel: item.company,
+                          bulletIndex: bIdx,
+                        });
+                        const isBulletLocked = lockedItems.some((l) => l.key === bLockKey);
+                        const bTarget: QuotedResumeTarget = {
+                          lockKey: bLockKey,
+                          sectionType: 'work_experience',
+                          sectionId: sec.id,
+                          sectionTitle: sec.title || '工作经历',
+                          groupLabel: item.company || '工作经历',
+                          anchorId: item.id,
+                          itemIndex: idx,
+                          bulletIndex: bIdx,
+                          text: bullet,
+                        };
+                        return (
+                          <div key={bIdx} className="space-y-1">
+                            <div className="flex items-start gap-1.5">
+                              <textarea
+                                rows={2}
+                                value={bullet}
+                                onChange={(e) =>
+                                  mutateSection(sec.id, (s) => {
+                                    const items = (s.content as WorkExperienceContent).items ?? [];
+                                    return {
+                                      ...s,
+                                      content: {
+                                        items: items.map((w, wIdx) =>
+                                          wIdx === idx
+                                            ? {
+                                                ...w,
+                                                highlights: (w.highlights ?? []).map((b, i) =>
+                                                  i === bIdx ? e.target.value : b,
+                                                ),
+                                              }
+                                            : w,
+                                        ),
+                                      },
+                                    };
+                                  })
+                                }
+                                className={`flex-1 rounded border p-1.5 text-xs leading-5 text-foreground ${
+                                  isBulletLocked
+                                    ? 'border-amber-400 bg-amber-50/40 dark:border-amber-700 dark:bg-amber-950/20'
+                                    : 'border-border bg-card'
+                                }`}
+                              />
+                              <div className="mt-0.5 flex shrink-0 items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  disabled={!bullet.trim()}
+                                  onClick={() => onOpenInlineEdit(bTarget)}
+                                  title="选中即改（精简 / 突出个人贡献 / 结果前置）"
+                                  className="rounded border border-brand/30 bg-brand/5 p-1 text-brand hover:bg-brand/15"
+                                >
+                                  <Sparkles className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!bullet.trim()}
+                                  onClick={() => onToggleLockItem(bTarget)}
+                                  title={
+                                    isBulletLocked
+                                      ? '点击解锁本条'
+                                      : '锁定本条（整稿重写与深度重构不可覆盖）'
+                                  }
+                                  className={`rounded border p-1 ${
+                                    isBulletLocked
+                                      ? 'border-amber-400 bg-amber-100 text-amber-800 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200'
+                                      : 'border-border bg-card text-muted-foreground hover:text-foreground'
+                                  }`}
+                                >
+                                  {isBulletLocked ? (
+                                    <Lock className="h-3 w-3" />
+                                  ) : (
+                                    <Unlock className="h-3 w-3" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!bullet.trim()}
+                                  onClick={() => onQuoteToChat(bTarget)}
+                                  title="引用本条到左侧对话修改"
+                                  className="rounded border border-sky-300 bg-sky-50/70 p-1 text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200"
+                                >
+                                  <MessageSquare className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="删除要点"
+                                  onClick={() =>
+                                    mutateSection(sec.id, (s) => {
+                                      const items = (s.content as WorkExperienceContent).items ?? [];
+                                      return {
+                                        ...s,
+                                        content: {
+                                          items: items.map((w, wIdx) =>
+                                            wIdx === idx
+                                              ? {
+                                                  ...w,
+                                                  highlights: (w.highlights ?? []).filter(
+                                                    (_, i) => i !== bIdx,
+                                                  ),
+                                                }
+                                              : w,
+                                          ),
+                                        },
+                                      };
+                                    })
+                                  }
+                                  className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                            {inlineTarget?.lockKey === bLockKey && (
+                              <InlineDiffPopover
+                                target={bTarget}
+                                loading={inlineLoading}
+                                suggestions={inlineSuggestions}
+                                activeActionId={inlineActiveActionId}
+                                onRunAction={(act, custom) => onRunInlineAction(bTarget, act, custom)}
+                                onAdoptItem={onAdoptInlineSuggestion}
+                                onAdoptAll={onAdoptAllInlineSuggestions}
+                                onDismissItem={onDismissInlineSuggestion}
+                                onClose={onCloseInlineEdit}
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   ))}
                 </div>
@@ -2716,7 +3506,59 @@ function InlineResumeSectionEditor({
                             }
                             className="min-w-[200px] flex-1 rounded border border-border bg-card px-2 py-1 font-semibold text-foreground"
                           />
-                          <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            {(proj.highlights ?? []).length > 0 && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenInlineEdit({
+                                      lockKey: buildLockedItemKey({
+                                        sectionType: 'projects',
+                                        anchorId: proj.id,
+                                        groupLabel: proj.name,
+                                      }),
+                                      sectionType: 'projects',
+                                      sectionId: sec.id,
+                                      sectionTitle: sec.title || '项目经历',
+                                      groupLabel: proj.name || '项目经历',
+                                      anchorId: proj.id,
+                                      itemIndex: pIdx,
+                                      text: (proj.highlights ?? []).join('\n'),
+                                      bullets: proj.highlights ?? [],
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-0.5 rounded border border-brand/40 bg-brand/5 px-1.5 py-0.5 text-[10px] font-medium text-brand hover:bg-brand/10"
+                                >
+                                  <Sparkles className="h-2.5 w-2.5" />
+                                  整段微调
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onQuoteToChat({
+                                      lockKey: buildLockedItemKey({
+                                        sectionType: 'projects',
+                                        anchorId: proj.id,
+                                        groupLabel: proj.name,
+                                      }),
+                                      sectionType: 'projects',
+                                      sectionId: sec.id,
+                                      sectionTitle: sec.title || '项目经历',
+                                      groupLabel: proj.name || '项目经历',
+                                      anchorId: proj.id,
+                                      itemIndex: pIdx,
+                                      text: (proj.highlights ?? []).join('\n'),
+                                      bullets: proj.highlights ?? [],
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-0.5 rounded border border-sky-300 bg-sky-50/70 px-1.5 py-0.5 text-[10px] text-sky-900 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200"
+                                >
+                                  <MessageSquare className="h-2.5 w-2.5" />
+                                  引用整段
+                                </button>
+                              </>
+                            )}
                             <button
                               type="button"
                               disabled={isPromoted || busyKey === `promote:${pKey}`}
@@ -2787,62 +3629,163 @@ function InlineResumeSectionEditor({
                           </div>
                         </div>
 
-                        {(proj.highlights ?? []).map((bullet, bIdx) => (
-                          <div key={bIdx} className="flex items-start gap-1.5">
-                            <textarea
-                              rows={2}
-                              value={bullet}
-                              onChange={(e) =>
-                                mutateSection(sec.id, (s) => {
-                                  const items = (s.content as ProjectsContent).items ?? [];
-                                  return {
-                                    ...s,
-                                    content: {
-                                      items: items.map((p, i) =>
-                                        i === pIdx
-                                          ? {
-                                              ...p,
-                                              highlights: (p.highlights ?? []).map((b, bi) =>
-                                                bi === bIdx ? e.target.value : b,
-                                              ),
-                                            }
-                                          : p,
-                                      ),
-                                    },
-                                  };
-                                })
-                              }
-                              className="flex-1 rounded border border-border bg-card p-1.5 text-xs leading-5 text-foreground"
-                            />
-                            <button
-                              type="button"
-                              aria-label="删除项目要点"
-                              onClick={() =>
-                                mutateSection(sec.id, (s) => {
-                                  const items = (s.content as ProjectsContent).items ?? [];
-                                  return {
-                                    ...s,
-                                    content: {
-                                      items: items.map((p, i) =>
-                                        i === pIdx
-                                          ? {
-                                              ...p,
-                                              highlights: (p.highlights ?? []).filter(
-                                                (_, bi) => bi !== bIdx,
-                                              ),
-                                            }
-                                          : p,
-                                      ),
-                                    },
-                                  };
-                                })
-                              }
-                              className="mt-1 rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
-                          </div>
-                        ))}
+                        {inlineTarget?.lockKey ===
+                          buildLockedItemKey({
+                            sectionType: 'projects',
+                            anchorId: proj.id,
+                            groupLabel: proj.name,
+                          }) && (
+                          <InlineDiffPopover
+                            target={inlineTarget}
+                            loading={inlineLoading}
+                            suggestions={inlineSuggestions}
+                            activeActionId={inlineActiveActionId}
+                            onRunAction={(act, custom) =>
+                              onRunInlineAction(inlineTarget, act, custom)
+                            }
+                            onAdoptItem={onAdoptInlineSuggestion}
+                            onAdoptAll={onAdoptAllInlineSuggestions}
+                            onDismissItem={onDismissInlineSuggestion}
+                            onClose={onCloseInlineEdit}
+                          />
+                        )}
+
+                        {(proj.highlights ?? []).map((bullet, bIdx) => {
+                          const pLockKey = buildLockedItemKey({
+                            sectionType: 'projects',
+                            anchorId: proj.id,
+                            groupLabel: proj.name,
+                            bulletIndex: bIdx,
+                          });
+                          const isBulletLocked = lockedItems.some((l) => l.key === pLockKey);
+                          const pTarget: QuotedResumeTarget = {
+                            lockKey: pLockKey,
+                            sectionType: 'projects',
+                            sectionId: sec.id,
+                            sectionTitle: sec.title || '项目经历',
+                            groupLabel: proj.name || '项目经历',
+                            anchorId: proj.id,
+                            itemIndex: pIdx,
+                            bulletIndex: bIdx,
+                            text: bullet,
+                          };
+                          return (
+                            <div key={bIdx} className="space-y-1">
+                              <div className="flex items-start gap-1.5">
+                                <textarea
+                                  rows={2}
+                                  value={bullet}
+                                  onChange={(e) =>
+                                    mutateSection(sec.id, (s) => {
+                                      const items = (s.content as ProjectsContent).items ?? [];
+                                      return {
+                                        ...s,
+                                        content: {
+                                          items: items.map((p, i) =>
+                                            i === pIdx
+                                              ? {
+                                                  ...p,
+                                                  highlights: (p.highlights ?? []).map((b, bi) =>
+                                                    bi === bIdx ? e.target.value : b,
+                                                  ),
+                                                }
+                                              : p,
+                                          ),
+                                        },
+                                      };
+                                    })
+                                  }
+                                  className={`flex-1 rounded border p-1.5 text-xs leading-5 text-foreground ${
+                                    isBulletLocked
+                                      ? 'border-amber-400 bg-amber-50/40 dark:border-amber-700 dark:bg-amber-950/20'
+                                      : 'border-border bg-card'
+                                  }`}
+                                />
+                                <div className="mt-0.5 flex shrink-0 items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    disabled={!bullet.trim()}
+                                    onClick={() => onOpenInlineEdit(pTarget)}
+                                    title="选中即改（精简 / 突出个人贡献 / 结果前置）"
+                                    className="rounded border border-brand/30 bg-brand/5 p-1 text-brand hover:bg-brand/15"
+                                  >
+                                    <Sparkles className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!bullet.trim()}
+                                    onClick={() => onToggleLockItem(pTarget)}
+                                    title={
+                                      isBulletLocked
+                                        ? '点击解锁本条'
+                                        : '锁定本条（整稿重写与深度重构不可覆盖）'
+                                    }
+                                    className={`rounded border p-1 ${
+                                      isBulletLocked
+                                        ? 'border-amber-400 bg-amber-100 text-amber-800 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200'
+                                        : 'border-border bg-card text-muted-foreground hover:text-foreground'
+                                    }`}
+                                  >
+                                    {isBulletLocked ? (
+                                      <Lock className="h-3 w-3" />
+                                    ) : (
+                                      <Unlock className="h-3 w-3" />
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!bullet.trim()}
+                                    onClick={() => onQuoteToChat(pTarget)}
+                                    title="引用本条到左侧对话修改"
+                                    className="rounded border border-sky-300 bg-sky-50/70 p-1 text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200"
+                                  >
+                                    <MessageSquare className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label="删除项目要点"
+                                    onClick={() =>
+                                      mutateSection(sec.id, (s) => {
+                                        const items = (s.content as ProjectsContent).items ?? [];
+                                        return {
+                                          ...s,
+                                          content: {
+                                            items: items.map((p, i) =>
+                                              i === pIdx
+                                                ? {
+                                                    ...p,
+                                                    highlights: (p.highlights ?? []).filter(
+                                                      (_, bi) => bi !== bIdx,
+                                                    ),
+                                                  }
+                                                : p,
+                                            ),
+                                          },
+                                        };
+                                      })
+                                    }
+                                    className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              </div>
+                              {inlineTarget?.lockKey === pLockKey && (
+                                <InlineDiffPopover
+                                  target={pTarget}
+                                  loading={inlineLoading}
+                                  suggestions={inlineSuggestions}
+                                  activeActionId={inlineActiveActionId}
+                                  onRunAction={(act, custom) => onRunInlineAction(pTarget, act, custom)}
+                                  onAdoptItem={onAdoptInlineSuggestion}
+                                  onAdoptAll={onAdoptAllInlineSuggestions}
+                                  onDismissItem={onDismissInlineSuggestion}
+                                  onClose={onCloseInlineEdit}
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     );
                   })}

@@ -49,6 +49,7 @@ import {
   listAllAgentSkills,
   resolveEnabledAgentSkills,
 } from '@/lib/career/optimizer/agent-skills';
+import { computeTextDiffSegments } from '@/lib/career/optimizer/inline-edit-presets';
 import { normalizeAgentSessionThreads } from '@/lib/career/optimizer/agent-threads';
 import { recommendPromptPackKeyForJob } from '@/lib/career/optimizer/pm-rubric';
 import {
@@ -72,11 +73,15 @@ import {
 } from '@/lib/career/studio-layout';
 import type {
   AgentDetectedIntent,
+  AgentExecutionTier,
   AgentImageAttachment,
   AgentSkillDefinition,
   Draft,
   HolisticSelectedMaterialItem,
+  InlineEditSuggestionItem,
   Job,
+  LockedResumeItem,
+  QuotedResumeTarget,
   ResumeAgentMessage,
   ResumeAgentToolTrace,
   SynthesisScaleId,
@@ -128,6 +133,13 @@ interface ResumeAgentPanelProps {
   liveTelemetry: HolisticTelemetrySnapshot | null;
   liveToolTraces: ResumeAgentToolTrace[];
   liveIntent?: AgentDetectedIntent | null;
+  liveExecutionTier?: AgentExecutionTier | null;
+  liveReplyMarkdown?: string;
+  quotedTarget?: QuotedResumeTarget | null;
+  onClearQuotedTarget?: () => void;
+  lockedItems?: LockedResumeItem[];
+  onAdoptInlineSuggestion?: (sug: InlineEditSuggestionItem, lockAfterAdopt: boolean) => void;
+  onDismissInlineSuggestion?: (messageId: string, sugId: string) => void;
   activeModelId?: string;
   activeBaseURL?: string;
   customRate: CustomModelPricingOverride | null;
@@ -139,6 +151,7 @@ interface ResumeAgentPanelProps {
       skillId?: string;
       confirmProposedAction?: boolean;
       attachments?: AgentImageAttachment[];
+      quotedTarget?: QuotedResumeTarget;
       threadId?: string;
     },
   ) => Promise<boolean> | void;
@@ -179,6 +192,13 @@ export function ResumeAgentPanel({
   liveTelemetry,
   liveToolTraces,
   liveIntent,
+  liveExecutionTier = null,
+  liveReplyMarkdown = '',
+  quotedTarget = null,
+  onClearQuotedTarget,
+  lockedItems = [],
+  onAdoptInlineSuggestion,
+  onDismissInlineSuggestion,
   activeModelId,
   activeBaseURL,
   customRate,
@@ -504,7 +524,10 @@ export function ResumeAgentPanel({
     }
     const skillId = selectedSkillId || undefined;
     const sentImages = [...pendingAttachments];
-    const messageToSend = trimmed || '请结合我发送的图片内容帮我分析并给出建议';
+    const sentQuote = quotedTarget ?? undefined;
+    const messageToSend =
+      trimmed ||
+      (sentQuote ? '请帮我精简并优化这段内容' : '请结合我发送的图片内容帮我分析并给出建议');
 
     setInputText('');
     setSelectedSkillId(null);
@@ -514,6 +537,7 @@ export function ResumeAgentPanel({
     const ok = await onSendAgentMessage(messageToSend, {
       ...(skillId ? { skillId } : {}),
       ...(sentImages.length > 0 ? { attachments: sentImages } : {}),
+      ...(sentQuote ? { quotedTarget: sentQuote } : {}),
       ...(activeThreadId ? { threadId: activeThreadId } : {}),
     });
 
@@ -525,6 +549,8 @@ export function ResumeAgentPanel({
       if (skillId) {
         setSelectedSkillId((curr) => curr ?? skillId);
       }
+    } else if (sentQuote) {
+      onClearQuotedTarget?.();
     }
   };
 
@@ -1325,6 +1351,15 @@ export function ResumeAgentPanel({
                           ))}
                         </div>
                       )}
+                      {msg.quotedTarget && (
+                        <div className="rounded border border-white/25 bg-black/15 px-2 py-1 text-[10px]">
+                          💬 引用：{msg.quotedTarget.groupLabel}
+                          {msg.quotedTarget.bulletIndex !== undefined
+                            ? ` #${msg.quotedTarget.bulletIndex + 1}`
+                            : ''}
+                          <div className="mt-0.5 line-clamp-2 opacity-90">{msg.quotedTarget.text}</div>
+                        </div>
+                      )}
                       <div className="whitespace-pre-wrap leading-5">{msg.content}</div>
                     </div>
                   </div>
@@ -1334,8 +1369,21 @@ export function ResumeAgentPanel({
               return (
                 <div key={msg.id} className="space-y-2">
                   <div className="rounded-2xl rounded-tl-sm border border-border bg-background p-3 text-xs shadow-xs">
-                    {(msg.detectedIntent || typeof msg.ragHitsCount === 'number') && (
+                    {(msg.detectedIntent ||
+                      msg.executionTier ||
+                      typeof msg.ragHitsCount === 'number') && (
                       <div className="mb-1.5 flex flex-wrap items-center gap-1 text-[10px]">
+                        {msg.executionTier && (
+                          <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-50 px-2 py-0.5 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+                            {msg.executionTier === 'tier0_deterministic'
+                              ? '⚡ 秒切 · 0轮'
+                              : msg.executionTier === 'tier1_direct_stream'
+                                ? '🚀 1轮直出'
+                                : msg.executionTier === 'tier2_bounded_agent'
+                                  ? '🧠 2轮精修'
+                                  : '🔬 深度多步'}
+                          </span>
+                        )}
                         {msg.detectedIntent && (
                           <span
                             className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${
@@ -1399,6 +1447,88 @@ export function ResumeAgentPanel({
                     <div className="prose prose-xs dark:prose-invert max-w-none leading-6 [&_li]:my-0.5 [&_p]:my-1 [&_ul]:my-1">
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
                     </div>
+
+                    {msg.inlineSuggestions && msg.inlineSuggestions.length > 0 && (
+                      <div className="mt-2.5 space-y-2 border-t border-border/70 pt-2">
+                        {msg.inlineSuggestions.map((sug) => {
+                          const segs = computeTextDiffSegments(sug.before, sug.after);
+                          const isLocked = lockedItems.some((l) => l.key === sug.lockKey);
+                          return (
+                            <div
+                              key={sug.id}
+                              className="space-y-1.5 rounded-lg border border-border bg-muted/20 p-2"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                                <span className="font-semibold text-brand">
+                                  {sug.groupLabel}
+                                  {sug.bulletIndex !== undefined ? ` #${sug.bulletIndex + 1}` : ''} ·{' '}
+                                  {sug.diffSummary}
+                                </span>
+                                {isLocked && (
+                                  <span className="inline-flex items-center gap-0.5 text-amber-700 dark:text-amber-300">
+                                    <Lock className="h-2.5 w-2.5" /> 已锁
+                                  </span>
+                                )}
+                              </div>
+                              <div className="rounded border border-border/60 bg-background p-2 text-[11px] leading-5">
+                                {segs.map((seg, idx) =>
+                                  seg.type === 'del' ? (
+                                    <del
+                                      key={idx}
+                                      className="mx-0.5 rounded bg-rose-100 px-0.5 text-rose-800 line-through dark:bg-rose-950/70 dark:text-rose-200"
+                                    >
+                                      {seg.text}
+                                    </del>
+                                  ) : seg.type === 'add' ? (
+                                    <ins
+                                      key={idx}
+                                      className="mx-0.5 rounded bg-emerald-100 px-0.5 font-medium text-emerald-900 no-underline dark:bg-emerald-950/70 dark:text-emerald-200"
+                                    >
+                                      {seg.text}
+                                    </ins>
+                                  ) : (
+                                    <span key={idx}>{seg.text}</span>
+                                  ),
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                {onDismissInlineSuggestion && (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    onClick={() => onDismissInlineSuggestion(msg.id, sug.id)}
+                                    className="h-6 px-2 text-[11px] text-muted-foreground"
+                                  >
+                                    放弃
+                                  </Button>
+                                )}
+                                {onAdoptInlineSuggestion && (
+                                  <>
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      onClick={() => onAdoptInlineSuggestion(sug, false)}
+                                      className="h-6 border-emerald-400 px-2 text-[11px] text-emerald-800 dark:border-emerald-700 dark:text-emerald-200"
+                                    >
+                                      <Check className="mr-1 h-3 w-3" />
+                                      采用
+                                    </Button>
+                                    <Button
+                                      size="xs"
+                                      onClick={() => onAdoptInlineSuggestion(sug, true)}
+                                      className="h-6 bg-amber-600 px-2 text-[11px] text-white hover:bg-amber-700"
+                                    >
+                                      <Lock className="mr-1 h-3 w-3" />
+                                      采用并锁定
+                                    </Button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     {msg.proposedAction && isLatestAssistant && (
                       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50/70 px-2.5 py-1.5 dark:border-amber-800 dark:bg-amber-950/35">
@@ -1574,9 +1704,29 @@ export function ResumeAgentPanel({
             {isBusy && (
               <div className="space-y-2">
                 {liveIntent && (
-                  <div className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 py-1 text-[11px] font-medium text-foreground">
-                    🎯 识别为：{liveIntent.label}
+                  <div className="inline-flex flex-wrap items-center gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 py-1 text-[11px] font-medium text-foreground">
+                    <span>🎯 识别为：{liveIntent.label}</span>
+                    {liveExecutionTier && (
+                      <span className="rounded bg-amber-100 px-1.5 py-0.2 text-[10px] text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+                        {liveExecutionTier === 'tier1_direct_stream'
+                          ? '🚀 1轮直连'
+                          : liveExecutionTier === 'tier2_bounded_agent'
+                            ? '🧠 2轮精修'
+                            : '🔬 深度多步'}
+                      </span>
+                    )}
                     {liveIntent.matchedSkillName ? ` · 技能：${liveIntent.matchedSkillName}` : ''}
+                  </div>
+                )}
+                {liveReplyMarkdown.trim() && (
+                  <div className="rounded-2xl rounded-tl-sm border border-brand/30 bg-background p-3 text-xs shadow-xs">
+                    <div className="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-brand">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      实时生成回复中…
+                    </div>
+                    <div className="prose prose-xs dark:prose-invert max-w-none leading-6 [&_li]:my-0.5 [&_p]:my-1 [&_ul]:my-1">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{liveReplyMarkdown}</ReactMarkdown>
+                    </div>
                   </div>
                 )}
                 {liveToolTraces.length > 0 && (
@@ -1811,6 +1961,32 @@ export function ResumeAgentPanel({
               <button type="button" onClick={() => setSelectedSkillId(null)}>
                 <X className="h-3 w-3" />
               </button>
+            </div>
+          )}
+
+          {/* Side-Pane Quoted Resume Target Chip */}
+          {quotedTarget && (
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-sky-300 bg-sky-50/80 px-2.5 py-1.5 text-[11px] text-sky-950 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-100">
+              <div className="min-w-0 flex-1">
+                <div className="font-semibold">
+                  💬 引用微调：{quotedTarget.groupLabel}
+                  {quotedTarget.bulletIndex !== undefined ? ` #${quotedTarget.bulletIndex + 1}` : ''}
+                  <span className="ml-1.5 rounded bg-sky-200/70 px-1 py-0.2 text-[9px] font-normal dark:bg-sky-900">
+                    1 轮快速对比 · 不跑全库 RAG
+                  </span>
+                </div>
+                <div className="mt-0.5 line-clamp-2 text-[10px] opacity-85">{quotedTarget.text}</div>
+              </div>
+              {onClearQuotedTarget && (
+                <button
+                  type="button"
+                  onClick={onClearQuotedTarget}
+                  className="shrink-0 rounded p-0.5 text-sky-700 hover:bg-sky-200/60 dark:text-sky-300"
+                  title="取消引用"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           )}
 

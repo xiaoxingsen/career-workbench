@@ -1,5 +1,11 @@
 import { create } from 'zustand';
-import type { AgentSkillDefinition, SynthesisScaleId, SynthesisStrategyDefinition } from '@/lib/career/types';
+import type {
+  AgentSkillDefinition,
+  InlineEditActionDefinition,
+  SynthesisScaleId,
+  SynthesisStrategyDefinition,
+} from '@/lib/career/types';
+import { type RerankerMode } from '@/lib/career/optimizer/rag-reranker-presets';
 import { DEFAULT_SYNTHESIS_SCALE_ID } from '@/lib/career/optimizer/synthesis-presets';
 
 export type BuiltinAIProvider = 'openai' | 'deepseek' | 'anthropic' | 'gemini';
@@ -176,6 +182,13 @@ interface SettingsStore {
   embeddingBaseURL: string;
   embeddingApiKey: string;
   embeddingModel: string;
+  rerankerMode: RerankerMode;
+  rerankerBaseURL: string;
+  rerankerApiKey: string;
+  rerankerModel: string;
+  rerankerUseChatModel: boolean;
+  rerankerWindowSize: number;
+  customInlineEditActions: InlineEditActionDefinition[];
   customAgentSkills: AgentSkillDefinition[];
   disabledSkillIds: string[];
   autoSave: boolean;
@@ -207,6 +220,16 @@ interface SettingsStore {
     apiKey?: string;
     model?: string;
   }) => void;
+  setRerankerConfig: (patch: {
+    mode?: RerankerMode;
+    baseURL?: string;
+    apiKey?: string;
+    model?: string;
+    useChatModel?: boolean;
+    windowSize?: number;
+  }) => void;
+  addCustomInlineEditAction: (input: Omit<InlineEditActionDefinition, 'id' | 'builtin'>) => string;
+  removeCustomInlineEditAction: (id: string) => void;
   addCustomAgentSkill: (input: Omit<AgentSkillDefinition, 'id' | 'builtin'>) => string;
   updateCustomAgentSkill: (
     id: string,
@@ -241,6 +264,8 @@ const LEGACY_MODULES_KEY = 'jade_show_legacy_modules';
 const SYNTHESIS_STRATEGIES_KEY = 'jade_synthesis_strategies_v1';
 const DEFAULT_SYNTHESIS_SCALE_KEY = 'jade_default_synthesis_scale_v1';
 const EMBEDDING_CONFIG_KEY = 'jade_embedding_config_v1';
+const RERANKER_CONFIG_KEY = 'jade_reranker_config_v1';
+const INLINE_EDIT_ACTIONS_KEY = 'jade_inline_edit_actions_v1';
 const AGENT_SKILLS_KEY = 'jade_agent_skills_v1';
 
 const PROVIDER_DEFAULTS: Record<BuiltinAIProvider, ProviderConfig> = {
@@ -372,6 +397,80 @@ function saveEmbeddingConfig(cfg: PersistedEmbeddingConfig) {
   } catch { /* ignore */ }
 }
 
+interface PersistedRerankerConfig {
+  mode: RerankerMode;
+  baseURL: string;
+  apiKey: string;
+  model: string;
+  useChatModel: boolean;
+  windowSize: number;
+}
+
+function loadRerankerConfig(): PersistedRerankerConfig {
+  const defaults: PersistedRerankerConfig = {
+    mode: 'local_structural',
+    baseURL: '',
+    apiKey: '',
+    model: 'qwen2.5:7b',
+    useChatModel: true,
+    windowSize: 12,
+  };
+  if (typeof window === 'undefined') return defaults;
+  try {
+    const raw = localStorage.getItem(RERANKER_CONFIG_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<PersistedRerankerConfig>;
+    const mode: RerankerMode =
+      parsed.mode === 'rankllm' || parsed.mode === 'cross_encoder' || parsed.mode === 'local_structural'
+        ? parsed.mode
+        : defaults.mode;
+    return {
+      mode,
+      baseURL: typeof parsed.baseURL === 'string' ? parsed.baseURL.trim() : '',
+      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
+      model: typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : defaults.model,
+      useChatModel: parsed.useChatModel !== false,
+      windowSize:
+        typeof parsed.windowSize === 'number' && parsed.windowSize >= 4
+          ? Math.min(20, Math.floor(parsed.windowSize))
+          : 12,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveRerankerConfig(cfg: PersistedRerankerConfig) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(RERANKER_CONFIG_KEY, JSON.stringify(cfg));
+  } catch { /* ignore */ }
+}
+
+function loadCustomInlineEditActions(): InlineEditActionDefinition[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(INLINE_EDIT_ACTIONS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter(
+          (item): item is InlineEditActionDefinition =>
+            Boolean(item && typeof item.id === 'string' && typeof item.label === 'string'),
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomInlineEditActions(list: InlineEditActionDefinition[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(INLINE_EDIT_ACTIONS_KEY, JSON.stringify(list));
+  } catch { /* ignore */ }
+}
+
 interface PersistedSkillsState {
   customAgentSkills: AgentSkillDefinition[];
   disabledSkillIds: string[];
@@ -471,6 +570,12 @@ export function getAIHeaders(): Record<string, string> {
     embeddingBaseURL,
     embeddingApiKey,
     embeddingModel,
+    rerankerMode,
+    rerankerBaseURL,
+    rerankerApiKey,
+    rerankerModel,
+    rerankerUseChatModel,
+    rerankerWindowSize,
   } = useSettingsStore.getState();
   const headers: Record<string, string> = {};
   const protocol = resolveProviderProtocol(aiProvider, customProviders);
@@ -483,6 +588,14 @@ export function getAIHeaders(): Record<string, string> {
     if (embeddingBaseURL) headers['x-embedding-base-url'] = embeddingBaseURL;
     if (embeddingApiKey) headers['x-embedding-api-key'] = embeddingApiKey;
     if (embeddingModel) headers['x-embedding-model'] = embeddingModel;
+  }
+  if (rerankerMode && rerankerMode !== 'local_structural') {
+    headers['x-reranker-mode'] = rerankerMode;
+    headers['x-reranker-use-chat-model'] = rerankerUseChatModel ? '1' : '0';
+    headers['x-reranker-window-size'] = String(rerankerWindowSize || 12);
+    if (rerankerBaseURL) headers['x-reranker-base-url'] = rerankerBaseURL;
+    if (rerankerApiKey) headers['x-reranker-api-key'] = rerankerApiKey;
+    if (rerankerModel) headers['x-reranker-model'] = rerankerModel;
   }
   return headers;
 }
@@ -499,6 +612,13 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   embeddingBaseURL: 'https://api.siliconflow.cn/v1',
   embeddingApiKey: '',
   embeddingModel: 'BAAI/bge-m3',
+  rerankerMode: 'local_structural',
+  rerankerBaseURL: '',
+  rerankerApiKey: '',
+  rerankerModel: 'qwen2.5:7b',
+  rerankerUseChatModel: true,
+  rerankerWindowSize: 12,
+  customInlineEditActions: [],
   customAgentSkills: [],
   disabledSkillIds: [],
   autoSave: true,
@@ -731,6 +851,52 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     });
   },
 
+  setRerankerConfig: (patch) => {
+    const next: PersistedRerankerConfig = {
+      mode: patch.mode ?? get().rerankerMode,
+      baseURL: patch.baseURL !== undefined ? patch.baseURL : get().rerankerBaseURL,
+      apiKey: patch.apiKey !== undefined ? patch.apiKey : get().rerankerApiKey,
+      model: patch.model !== undefined ? patch.model : get().rerankerModel,
+      useChatModel:
+        patch.useChatModel !== undefined ? patch.useChatModel : get().rerankerUseChatModel,
+      windowSize:
+        patch.windowSize !== undefined
+          ? Math.max(4, Math.min(20, Math.floor(patch.windowSize)))
+          : get().rerankerWindowSize,
+    };
+    saveRerankerConfig(next);
+    set({
+      rerankerMode: next.mode,
+      rerankerBaseURL: next.baseURL,
+      rerankerApiKey: next.apiKey,
+      rerankerModel: next.model,
+      rerankerUseChatModel: next.useChatModel,
+      rerankerWindowSize: next.windowSize,
+    });
+  },
+
+  addCustomInlineEditAction: (input) => {
+    const id = `inline-act-${crypto.randomUUID().slice(0, 8)}`;
+    const def: InlineEditActionDefinition = {
+      id,
+      label: input.label.trim() || '自定义改写',
+      icon: input.icon?.trim() || '✨',
+      description: input.description?.trim() || input.instruction.trim().slice(0, 60),
+      instruction: input.instruction.trim(),
+      builtin: false,
+    };
+    const nextList = [...get().customInlineEditActions, def];
+    saveCustomInlineEditActions(nextList);
+    set({ customInlineEditActions: nextList });
+    return id;
+  },
+
+  removeCustomInlineEditAction: (id) => {
+    const nextList = get().customInlineEditActions.filter((item) => item.id !== id);
+    saveCustomInlineEditActions(nextList);
+    set({ customInlineEditActions: nextList });
+  },
+
   addCustomAgentSkill: (input) => {
     const id = `skill-${crypto.randomUUID().slice(0, 8)}`;
     const cleanSlash = (input.slash || '').trim().replace(/^\/+/, '');
@@ -822,6 +988,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     const customSynthesisStrategies = loadCustomSynthesisStrategies();
     const defaultSynthesisScaleId = loadDefaultSynthesisScaleId();
     const embeddingCfg = loadEmbeddingConfig();
+    const rerankerCfg = loadRerankerConfig();
+    const customInlineEditActions = loadCustomInlineEditActions();
     const skillsState = loadAgentSkillsState();
     let showLegacyModules = false;
     if (typeof window !== 'undefined') {
@@ -838,6 +1006,13 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       embeddingBaseURL: embeddingCfg.baseURL,
       embeddingApiKey: embeddingCfg.apiKey,
       embeddingModel: embeddingCfg.model,
+      rerankerMode: rerankerCfg.mode,
+      rerankerBaseURL: rerankerCfg.baseURL,
+      rerankerApiKey: rerankerCfg.apiKey,
+      rerankerModel: rerankerCfg.model,
+      rerankerUseChatModel: rerankerCfg.useChatModel,
+      rerankerWindowSize: rerankerCfg.windowSize,
+      customInlineEditActions,
       customAgentSkills: skillsState.customAgentSkills,
       disabledSkillIds: skillsState.disabledSkillIds,
       showLegacyModules,

@@ -28,7 +28,12 @@ import type {
 import { loadSelectedMaterials, searchMaterialsInPool } from './context';
 import { normalizeAgentSessionThreads, upsertThreadInSession } from './agent-threads';
 import { recordAiTrace } from './ai-trace-log';
-import { retrieveVaultRagChunks, type EmbeddingConfig } from './vault-rag';
+import {
+  retrieveMultiQueryVaultRag,
+  retrieveVaultRagChunks,
+  type EmbeddingConfig,
+} from './vault-rag';
+import type { RerankerConfig } from './rag-reranker';
 import {
   buildHolisticWritingStylePrompt,
   resolvePromptPackForDraftJob,
@@ -61,6 +66,7 @@ export interface ComposeTailoredResumeInput {
   promptPackId?: string;
   customSynthesisStrategy?: SynthesisStrategyDefinition;
   embeddingConfig?: EmbeddingConfig;
+  rerankerConfig?: RerankerConfig;
   customInstruction?: string;
   expectedRevision?: number;
   allowLocalFallback?: boolean;
@@ -121,6 +127,7 @@ async function selectCoreMaterials(input: {
   explicitMaterialIds?: string[];
   pinnedMaterialIds?: string[];
   embeddingConfig?: EmbeddingConfig;
+  rerankerConfig?: RerankerConfig;
   workAnchors: WorkAnchor[];
   maxMaterials?: number;
   isReconstruct?: boolean;
@@ -150,16 +157,40 @@ async function selectCoreMaterials(input: {
     new Set((input.pinnedMaterialIds ?? []).map((x) => x.trim()).filter(Boolean)),
   ).slice(0, maxMaterials);
 
-  const [ragRes, poolHits] = await Promise.all([
+  const [ragRes, multiRagRes, poolHits] = await Promise.all([
     retrieveVaultRagChunks({
       userId: input.userId,
       query: queryText,
       sourceTypeFilter: 'reference_material',
       pinnedMaterialIds: cleanPinned,
       embeddingConfig: input.embeddingConfig,
-      topK: input.isReconstruct ? 22 : 16,
+      rerankerConfig: input.rerankerConfig,
+      expandNeighbors: true,
+      topK: input.isReconstruct ? 20 : 14,
       maxChunksPerSource: input.isReconstruct ? 3 : 2,
-    }).catch(() => ({ hits: [], stats: { totalSources: 0, totalChunks: 0, retrievalMode: 'bm25' as const } })),
+    }).catch(() => ({
+      hits: [],
+      stats: {
+        totalSources: 0,
+        totalChunks: 0,
+        retrievalMode: 'bm25' as const,
+        rerankMode: 'local_structural' as const,
+        filteredOutCount: 0,
+        droppedBelowThreshold: 0,
+        neighborExpandedCount: 0,
+      },
+    })),
+    input.jobJd.trim()
+      ? retrieveMultiQueryVaultRag({
+          userId: input.userId,
+          jobTitle: input.jobTitle,
+          jdText: input.jobJd,
+          pinnedMaterialIds: cleanPinned,
+          embeddingConfig: input.embeddingConfig,
+          rerankerConfig: input.rerankerConfig,
+          topK: 10,
+        }).catch(() => ({ hits: [], subQueries: [], rerankMode: 'local_structural' as const }))
+      : Promise.resolve({ hits: [], subQueries: [], rerankMode: 'local_structural' as const }),
     cleanPinned.length < maxMaterials
       ? searchMaterialsInPool({
           userId: input.userId,
@@ -172,7 +203,15 @@ async function selectCoreMaterials(input: {
 
   const ragChunksBySource = new Map<string, string[]>();
   const ragOrderedIds: string[] = [];
-  for (const h of ragRes.hits) {
+  const combinedRagHits = [...ragRes.hits];
+  const seenChunkIds = new Set(combinedRagHits.map((h) => h.chunkId));
+  for (const mh of multiRagRes.hits) {
+    if (!seenChunkIds.has(mh.chunkId)) {
+      seenChunkIds.add(mh.chunkId);
+      combinedRagHits.push(mh);
+    }
+  }
+  for (const h of combinedRagHits) {
     if (h.sourceType !== 'reference_material') continue;
     const list = ragChunksBySource.get(h.sourceId) ?? [];
     list.push(`【${h.headingPath}】\n${h.content}`);
@@ -456,10 +495,12 @@ export async function composeTailoredResumeForDraft(
     explicitMaterialIds: input.materialIds,
     pinnedMaterialIds: input.pinnedMaterialIds ?? (input.materialIds ? undefined : pinnedIds),
     embeddingConfig: input.embeddingConfig,
+    rerankerConfig: input.rerankerConfig,
     workAnchors,
     maxMaterials: activeStrategy.maxRecallMaterials ?? 8,
     isReconstruct,
   });
+  const lockedItems = current.overrides.lockedItems ?? [];
 
   const initialSelectedMaterials: HolisticSelectedMaterialItem[] = materials.map((m) => ({
     id: m.id,
@@ -593,11 +634,20 @@ export async function composeTailoredResumeForDraft(
       ? `候选人过往具备的基础工具与技术素养词根（仅作技能基线参考，严禁照抄旧段落）：${candidateSkillKeywords.join('、') || '产品规划、数据分析、跨团队协作'}`
       : `原简历简介：${existingSummary || '无'}\n原专业技能：${existingSkills.join('；') || '无'}\n原项目经历：${JSON.stringify(existingProjects.slice(0, 4))}`;
 
+    const lockedItemsHint =
+      lockedItems.length > 0
+        ? [
+            `【用户已锁定保护条款（共 ${lockedItems.length} 处，代码层会原样保留，请保持周边要点与之连贯衔接）】`,
+            ...lockedItems.map((l) => `- [${l.groupLabel}] ${l.textSnapshot}`),
+          ].join('\n')
+        : '';
+
     const prompt = [
-      `你是一位资深求职简历主笔 Agent，正在为候选人面向「${job.company} · ${job.title}」在拼接尺度【${activeStrategy.name}】下撰写整份高匹配定制简历，并输出选材溯源账本与后续微调建议。`,
+      `你是资深求职简历主笔 Agent，正在为候选人面向「${job.company} · ${job.title}」在拼接尺度【${activeStrategy.name}】下撰写整份高匹配定制简历，并输出选材溯源账本与后续微调建议。`,
       guardPrompt,
       pmStyleDirective,
       reconstructChecklist,
+      lockedItemsHint,
       '必须严格遵守以下边界与规则：',
       `1. 【硬锚点锁死】基本信息、教育背景、以及每段工作/实习经历的「公司名称、岗位头衔、在职时间」100% 绝对锁死保留（不要修改或编造新公司名），你只需为每个传入的 anchorId 生成其名下工作要点（每段 3~5 条，使用「小标题：正文」结构）。`,
       `2. ${activeStrategy.workPolicyPrompt}`,
@@ -906,6 +956,80 @@ export async function composeTailoredResumeForDraft(
     }
   }
 
+  // Code-level hard protection for user-locked items (immune even to 深度重构 reconstruct!)
+  if (lockedItems.length > 0) {
+    const lockedSummary = lockedItems.find((l) => l.sectionType === 'summary');
+    if (lockedSummary && lockedSummary.textSnapshot.trim()) {
+      composed.summary = lockedSummary.textSnapshot.trim();
+    }
+
+    workAnchors.forEach((anchor, wIdx) => {
+      const locksForWork = lockedItems.filter(
+        (l) =>
+          l.sectionType === 'work_experience' &&
+          (l.anchorId === anchor.headerId ||
+            l.groupLabel === anchor.group ||
+            (anchor.org && l.groupLabel.includes(anchor.org))),
+      );
+      if (locksForWork.length === 0) return;
+
+      let workEntry = composed.workExperiences.find((w) => w.anchorId === anchor.headerId);
+      if (!workEntry) {
+        workEntry = { anchorId: anchor.headerId, bullets: [...anchor.oldBullets] };
+        composed.workExperiences.push(workEntry);
+      } else {
+        workEntry.bullets = [...workEntry.bullets];
+      }
+
+      for (const lock of locksForWork) {
+        if (lock.bulletIndex !== undefined && lock.bulletIndex >= 0) {
+          if (lock.bulletIndex < workEntry.bullets.length) {
+            workEntry.bullets[lock.bulletIndex] = lock.textSnapshot;
+          } else {
+            workEntry.bullets.push(lock.textSnapshot);
+          }
+        } else if (!workEntry.bullets.includes(lock.textSnapshot)) {
+          workEntry.bullets.unshift(lock.textSnapshot);
+        }
+      }
+      void wIdx;
+    });
+
+    const projectLocks = lockedItems.filter((l) => l.sectionType === 'projects');
+    if (projectLocks.length > 0) {
+      const locksByGroup = new Map<string, typeof projectLocks>();
+      for (const lock of projectLocks) {
+        const list = locksByGroup.get(lock.groupLabel) ?? [];
+        list.push(lock);
+        locksByGroup.set(lock.groupLabel, list);
+      }
+      for (const [grpLabel, grpLocks] of locksByGroup.entries()) {
+        const projPrefix = grpLabel.split(/[·｜|]/)[0]?.trim() || grpLabel;
+        let targetProj = composed.projects.find(
+          (p) =>
+            p.header === grpLabel ||
+            (projPrefix && (p.header.includes(projPrefix) || projPrefix.includes(p.header.split(/[·｜|]/)[0]?.trim() || '\u0000'))),
+        );
+        if (!targetProj) {
+          targetProj = {
+            header: grpLabel,
+            bullets: [],
+          };
+          composed.projects.push(targetProj);
+        } else {
+          targetProj.bullets = [...targetProj.bullets];
+        }
+        for (const lock of grpLocks) {
+          if (lock.bulletIndex !== undefined && lock.bulletIndex >= 0 && lock.bulletIndex < targetProj.bullets.length) {
+            targetProj.bullets[lock.bulletIndex] = lock.textSnapshot;
+          } else if (!targetProj.bullets.includes(lock.textSnapshot)) {
+            targetProj.bullets.push(lock.textSnapshot);
+          }
+        }
+      }
+    }
+  }
+
   const added: ManualItem[] = [];
   if (composed.summary.trim()) {
     added.push({
@@ -1056,6 +1180,7 @@ export async function composeTailoredResumeForDraft(
     holisticPlan,
     initialContext: current.overrides.initialContext,
     stretchLedger: [],
+    ...(lockedItems.length > 0 ? { lockedItems } : {}),
     ...(prevSession ? { agentSession: prevSession } : {}),
   };
 

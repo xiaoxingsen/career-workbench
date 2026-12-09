@@ -42,6 +42,7 @@ import {
 } from '@/stores/settings-store';
 import { useTourStore } from '@/stores/tour-store';
 import { usePathname, useRouter } from '@/i18n/routing';
+import { RERANKER_PRESETS, type RerankerMode } from '@/lib/career/optimizer/rag-reranker-presets';
 import { locales, localeNames } from '@/i18n/config';
 import { cn } from '@/lib/utils';
 import { PromptPacksPanel } from './prompt-packs-panel';
@@ -64,6 +65,12 @@ export function SettingsDialog() {
     embeddingBaseURL,
     embeddingApiKey,
     embeddingModel,
+    rerankerMode,
+    rerankerBaseURL,
+    rerankerApiKey,
+    rerankerModel,
+    rerankerUseChatModel,
+    rerankerWindowSize,
     autoSave,
     autoSaveInterval,
     showLegacyModules,
@@ -72,6 +79,7 @@ export function SettingsDialog() {
     setAIBaseURL,
     setAIModel,
     setEmbeddingConfig,
+    setRerankerConfig,
     addCustomProvider,
     updateCustomProvider,
     removeCustomProvider,
@@ -668,6 +676,144 @@ export function SettingsDialog() {
                       className="mt-1 h-8 text-xs"
                     />
                   </div>
+                </div>
+              )}
+            </div>
+
+            {/* RAG Pluggable Reranker (RankLLM / Cross-Encoder / Local Structural) */}
+            <div className="space-y-3 rounded-lg border border-border/80 bg-muted/20 p-3.5">
+              <div className="space-y-1">
+                <Label className="text-sm font-medium">
+                  RAG 检索重排器（RankLLM 列表精排 / Cross-Encoder）
+                </Label>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  对双路召回的候选切片做二次相关性精排，去掉伪相关噪声；支持 RankLLM 滑动窗口精排（可复用对话模型或本地 Ollama）与 Cross-Encoder。
+                </p>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { value: 'local_structural', label: '本地结构精排（0ms）' },
+                    { value: 'rankllm', label: 'RankLLM 列表精排' },
+                    { value: 'cross_encoder', label: 'Cross-Encoder (/rerank)' },
+                  ] as Array<{ value: RerankerMode; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setRerankerConfig({ mode: opt.value })}
+                    className={cn(
+                      'rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors cursor-pointer',
+                      rerankerMode === opt.value
+                        ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                        : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {rerankerMode !== 'local_structural' && (
+                <div className="space-y-2.5 border-t border-border/60 pt-2.5">
+                  <div className="flex flex-wrap gap-1.5">
+                    {RERANKER_PRESETS.filter((p) => p.mode === rerankerMode).map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        title={preset.description}
+                        onClick={() =>
+                          setRerankerConfig({
+                            mode: preset.mode,
+                            useChatModel: preset.useChatModel === true,
+                            ...(preset.baseURL ? { baseURL: preset.baseURL } : {}),
+                            ...(preset.model ? { model: preset.model } : {}),
+                          })
+                        }
+                        className={cn(
+                          'rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer',
+                          (preset.useChatModel && rerankerUseChatModel) ||
+                            (!rerankerUseChatModel &&
+                              rerankerBaseURL === preset.baseURL &&
+                              rerankerModel === preset.model)
+                            ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {rerankerMode === 'rankllm' && (
+                    <div className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-background px-2.5 py-1.5 text-xs">
+                      <span>直接复用当前主对话模型作为 RankLLM（免另填 API Key）</span>
+                      <Switch
+                        checked={rerankerUseChatModel}
+                        onCheckedChange={(checked) => setRerankerConfig({ useChatModel: checked })}
+                      />
+                    </div>
+                  )}
+
+                  {!(rerankerMode === 'rankllm' && rerankerUseChatModel) && (
+                    <>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <Label className="text-[11px]">Reranker Base URL</Label>
+                          <Input
+                            value={rerankerBaseURL}
+                            onChange={(e) => setRerankerConfig({ baseURL: e.target.value })}
+                            placeholder={
+                              rerankerMode === 'rankllm'
+                                ? 'http://localhost:11434/v1'
+                                : 'https://api.siliconflow.cn/v1'
+                            }
+                            className="mt-1 h-8 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <Label className="text-[11px]">Reranker 模型</Label>
+                          <Input
+                            value={rerankerModel}
+                            onChange={(e) => setRerankerConfig({ model: e.target.value })}
+                            placeholder={
+                              rerankerMode === 'rankllm' ? 'qwen2.5:7b' : 'BAAI/bge-reranker-v2-m3'
+                            }
+                            className="mt-1 h-8 text-xs"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <Label className="text-[11px]">Reranker API Key（本地 Ollama 可留空）</Label>
+                        <Input
+                          type="password"
+                          value={rerankerApiKey}
+                          onChange={(e) => setRerankerConfig({ apiKey: e.target.value })}
+                          placeholder="sk-..."
+                          className="mt-1 h-8 text-xs"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {rerankerMode === 'rankllm' && (
+                    <div className="flex items-center justify-between gap-2">
+                      <Label className="text-[11px]">
+                        滑动窗口大小（每窗并发排序切片数，默认 12）
+                      </Label>
+                      <Input
+                        type="number"
+                        min={4}
+                        max={20}
+                        value={rerankerWindowSize}
+                        onChange={(e) =>
+                          setRerankerConfig({ windowSize: Number(e.target.value) || 12 })
+                        }
+                        className="h-7 w-20 text-xs"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -40,6 +40,58 @@ export function parseJsonObjectRobust(raw: string): Record<string, unknown> | nu
   }
 }
 
+/**
+ * Safely extracts and unescapes the partial string value of a JSON string field (like `replyMarkdown`)
+ * while the model is still streaming its JSON response, enabling first-token live prose rendering.
+ */
+export function extractPartialJsonStringField(rawJson: string, fieldName: string): string {
+  const keyRe = new RegExp(`"${fieldName}"\\s*:\\s*"`);
+  const match = keyRe.exec(rawJson);
+  if (!match) return '';
+
+  let idx = match.index + match[0].length;
+  let out = '';
+  while (idx < rawJson.length) {
+    const ch = rawJson[idx];
+    if (ch === '\\') {
+      if (idx + 1 >= rawJson.length) break;
+      const next = rawJson[idx + 1];
+      if (next === 'n') {
+        out += '\n';
+        idx += 2;
+      } else if (next === 'r') {
+        idx += 2;
+      } else if (next === 't') {
+        out += '\t';
+        idx += 2;
+      } else if (next === '"' || next === '\\' || next === '/') {
+        out += next;
+        idx += 2;
+      } else if (next === 'u' && idx + 5 < rawJson.length) {
+        const hex = rawJson.slice(idx + 2, idx + 6);
+        const code = Number.parseInt(hex, 16);
+        if (Number.isFinite(code)) {
+          out += String.fromCharCode(code);
+          idx += 6;
+        } else {
+          out += next;
+          idx += 2;
+        }
+      } else {
+        out += next;
+        idx += 2;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      break;
+    }
+    out += ch;
+    idx += 1;
+  }
+  return out;
+}
+
 export function cleanBulletText(raw: string): { text: string; strippedPlaceholders: string[] } {
   const trimmed = raw.trim();
   const placeholders = findMetricPlaceholders(trimmed);
@@ -96,11 +148,13 @@ export interface StreamModelPromptInput {
   reasoningHint?: string;
   fallbackGeneratingMsg?: string;
   detectSectionHint: (outputText: string) => string;
+  extractLiveReply?: (outputText: string) => string;
   onStage?: (stage: 'reasoning' | 'generating', message: string, elapsedMs: number) => void;
   onDelta?: (delta: {
     phase: 'reasoning' | 'generating';
     reasoningDelta?: string;
     textDelta?: string;
+    liveReplyMarkdown?: string;
     liveSectionHint: string;
     telemetry: HolisticTelemetrySnapshot;
   }) => void;
@@ -258,10 +312,14 @@ export async function streamModelPromptWithTelemetry(
           durationMs: now - llmStartedAt,
           ttftMs,
         });
+        const liveReplyMarkdown = input.extractLiveReply
+          ? input.extractLiveReply(outputText)
+          : '';
         input.onDelta?.({
           phase: pendingReasoningDelta && !pendingTextDelta ? 'reasoning' : pendingPhase,
           ...(pendingReasoningDelta ? { reasoningDelta: pendingReasoningDelta } : {}),
           ...(pendingTextDelta ? { textDelta: pendingTextDelta } : {}),
+          ...(liveReplyMarkdown ? { liveReplyMarkdown } : {}),
           liveSectionHint:
             pendingReasoningDelta && !pendingTextDelta
               ? input.reasoningHint || '正在深度思考岗位匹配策略与经历重组结构…'
