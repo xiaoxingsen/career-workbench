@@ -91,7 +91,7 @@ export function CareerShellBar({ summary }: { summary: NavigationSummary | null 
 
   return (
     <>
-      <div className="sticky top-14 z-30 -mx-4 mb-5 border-b border-border bg-background/95 px-4 py-2.5 backdrop-blur">
+      <div className="sticky top-14 z-30 -mx-4 mb-3 border-b border-border bg-background/95 px-4 py-2 backdrop-blur">
         <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2.5">
           <nav aria-label="求职工作台三大核心流程" className="flex flex-wrap items-center gap-1.5 overflow-x-auto pb-0.5">
             {PRIMARY_NAV.map((item, idx) => {

@@ -75,9 +75,16 @@ function extractRawReasoningDelta(rawObj: Record<string, unknown> | null): strin
   return '';
 }
 
+export interface StreamPromptImageInput {
+  dataUrl: string;
+  mimeType?: string;
+  name?: string;
+}
+
 export interface StreamModelPromptInput {
   model: LanguageModel;
   prompt: string;
+  images?: StreamPromptImageInput[];
   modelMeta?: {
     provider?: string;
     modelId?: string;
@@ -97,6 +104,29 @@ export interface StreamModelPromptInput {
     liveSectionHint: string;
     telemetry: HolisticTelemetrySnapshot;
   }) => void;
+}
+
+function parseDataUrlToImageParts(images?: StreamPromptImageInput[]): Array<{
+  type: 'image';
+  image: Buffer;
+  mediaType: string;
+}> {
+  if (!Array.isArray(images) || images.length === 0) return [];
+  const parts: Array<{ type: 'image'; image: Buffer; mediaType: string }> = [];
+  for (const img of images) {
+    if (!img || typeof img.dataUrl !== 'string') continue;
+    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i.exec(
+      img.dataUrl.trim(),
+    );
+    if (!match) continue;
+    const mediaType = (img.mimeType || match[1] || 'image/png').toLowerCase();
+    parts.push({
+      type: 'image',
+      image: Buffer.from(match[2], 'base64'),
+      mediaType,
+    });
+  }
+  return parts;
 }
 
 export interface StreamModelPromptResult {
@@ -159,6 +189,7 @@ export async function streamModelPromptWithTelemetry(
   let finalUsage: Partial<LanguageModelUsage> | null = null;
   let latestRawUsage: unknown = undefined;
   let ttftMs: number | undefined = undefined;
+  const imageParts = parseDataUrlToImageParts(input.images);
   const llmStartedAt = Date.now();
   recordAiTrace({
     category: 'llm',
@@ -167,16 +198,33 @@ export async function streamModelPromptWithTelemetry(
     provider,
     model: modelId,
     baseURL,
-    summary: `发起模型调用 ${provider || 'default'}/${modelId || 'unknown'}`,
-    detail: { promptChars: input.prompt.length },
+    summary: `发起模型调用 ${provider || 'default'}/${modelId || 'unknown'}${imageParts.length > 0 ? `（含 ${imageParts.length} 张图片）` : ''}`,
+    detail: {
+      promptChars: input.prompt.length,
+      ...(imageParts.length > 0 ? { imageCount: imageParts.length } : {}),
+    },
   });
 
   try {
+    const modelInputPayload =
+      imageParts.length > 0
+        ? {
+            messages: [
+              {
+                role: 'user' as const,
+                content: [{ type: 'text' as const, text: input.prompt }, ...imageParts],
+              },
+            ],
+          }
+        : {
+            prompt: input.prompt,
+          };
+
     const streamRes =
       typeof streamText === 'function'
         ? streamText({
             model: input.model,
-            prompt: input.prompt,
+            ...modelInputPayload,
             includeRawChunks: true,
             abortSignal: streamAbort.signal,
           })
@@ -312,7 +360,7 @@ export async function streamModelPromptWithTelemetry(
       );
       const aiRes = await generateText({
         model: input.model,
-        prompt: input.prompt,
+        ...modelInputPayload,
         abortSignal: streamAbort.signal,
       });
       outputText = aiRes.text;

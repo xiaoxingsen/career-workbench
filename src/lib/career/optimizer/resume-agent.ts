@@ -14,6 +14,7 @@ import { ALL_TEMPLATES } from '../templates';
 import type { ResumeSection } from '../render';
 import type {
   AgentDetectedIntent,
+  AgentImageAttachment,
   AgentProposedAction,
   AgentScopeKey,
   AgentSkillDefinition,
@@ -27,6 +28,7 @@ import type {
   ResumeAgentSession,
   ResumeAgentSnapshot,
   ResumeAgentStreamEvent,
+  ResumeAgentThread,
   ResumeAgentToolTrace,
   SectionProvenanceItem,
   SynthesisScaleId,
@@ -34,6 +36,11 @@ import type {
 } from '../types';
 import { classifyUserIntent } from './agent-intent';
 import { resolveEnabledAgentSkills } from './agent-skills';
+import {
+  deriveThreadTitle,
+  normalizeAgentSessionThreads,
+  upsertThreadInSession,
+} from './agent-threads';
 import { recordAiTrace } from './ai-trace-log';
 import { readMaterialsDeepDetail, searchMaterialsInPool, type MaterialPoolSearchHit } from './context';
 import { assembleManagedAgentContext } from './context-manager';
@@ -55,11 +62,17 @@ import {
   retrieveVaultRagChunks,
   type EmbeddingConfig,
 } from './vault-rag';
+import {
+  isVisionUnsupportedError,
+  sanitizeImageAttachments,
+} from './vision-support';
 
 export interface RunResumeAgentTurnInput {
   userId: string;
   draftId: string;
   userMessage: string;
+  attachments?: AgentImageAttachment[];
+  threadId?: string;
   chatMode?: ResumeAgentChatMode;
   skillId?: string;
   confirmProposedAction?: boolean;
@@ -695,10 +708,13 @@ function accumulateTelemetry(
 export async function runResumeAgentTurn(
   input: RunResumeAgentTurnInput,
 ): Promise<RunResumeAgentTurnResult> {
-  const userMessageText = input.userMessage.trim();
-  if (!userMessageText) {
+  const cleanAttachments = sanitizeImageAttachments(input.attachments);
+  const rawMessageText = input.userMessage.trim();
+  if (!rawMessageText && cleanAttachments.length === 0) {
     throw Object.assign(new Error('请输入你想追问或微调的内容'), { status: 400 });
   }
+  const userMessageText =
+    rawMessageText || '请结合我发送的图片内容帮我分析并给出建议';
 
   let currentDraft = await getDraft(input.userId, input.draftId);
   if (!currentDraft) throw Object.assign(new Error('稿件不存在'), { status: 404 });
@@ -755,7 +771,18 @@ export async function runResumeAgentTurn(
   const existingSelectedMaterials = existingPlan?.selectedMaterials ?? [];
 
   const enabledSkills = resolveEnabledAgentSkills(input.customSkills, input.disabledSkillIds);
-  const prevMessages = prevSession?.messages ?? [];
+  const normalizedThreads = normalizeAgentSessionThreads(prevSession);
+  const requestedThreadId = input.threadId?.trim();
+  const targetThread =
+    (requestedThreadId
+      ? normalizedThreads.threads.find((t) => t.id === requestedThreadId)
+      : undefined) ??
+    (!requestedThreadId ? normalizedThreads.activeThread : null);
+  const activeThreadId = targetThread?.id || requestedThreadId || `thread-${crypto.randomUUID().slice(0, 8)}`;
+  const prevMessages = targetThread?.messages ?? [];
+  const prevRollingSummary = targetThread?.rollingSummary;
+  const prevSummarizedCount = targetThread?.summarizedMessageCount;
+  const prevWorkingMemory = targetThread?.workingMemory;
   const lastAssistantMessage = [...prevMessages].reverse().find((m) => m.role === 'assistant');
   const detectedIntent = classifyUserIntent({
     userMessage: userMessageText,
@@ -828,7 +855,46 @@ export async function runResumeAgentTurn(
     role: 'user',
     content: userMessageText,
     createdAt: nowIso,
+    ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
     chatMode,
+  };
+
+  const buildUpdatedSession = (opts: {
+    messages: ResumeAgentMessage[];
+    rollingSummary?: string;
+    summarizedMessageCount?: number;
+    workingMemory?: string[];
+    activeSnapshotId?: string;
+    snapshots?: ResumeAgentSnapshot[];
+    updatedAt: string;
+  }): ResumeAgentSession => {
+    const baseSession: ResumeAgentSession = {
+      synthesisScaleId: activeStrategy.id,
+      pinnedMaterialIds,
+      ...(opts.activeSnapshotId ? { activeSnapshotId: opts.activeSnapshotId } : {}),
+      ...(normalizedThreads.threads.length > 0 ? { threads: normalizedThreads.threads } : {}),
+      activeThreadId,
+      messages: opts.messages,
+      snapshots: opts.snapshots ?? prevSession?.snapshots ?? [],
+      updatedAt: opts.updatedAt,
+    };
+    const nextTitle =
+      targetThread && targetThread.messages.length > 0
+        ? targetThread.title
+        : deriveThreadTitle(opts.messages, targetThread?.title || '主对话');
+    const updatedThread: ResumeAgentThread = {
+      id: activeThreadId,
+      title: nextTitle,
+      createdAt: targetThread?.createdAt ?? nowIso,
+      updatedAt: opts.updatedAt,
+      messages: opts.messages,
+      ...(opts.rollingSummary ? { rollingSummary: opts.rollingSummary } : {}),
+      ...(typeof opts.summarizedMessageCount === 'number'
+        ? { summarizedMessageCount: opts.summarizedMessageCount }
+        : {}),
+      ...(opts.workingMemory ? { workingMemory: opts.workingMemory } : {}),
+    };
+    return upsertThreadInSession(baseSession, updatedThread);
   };
 
   emit({
@@ -919,9 +985,9 @@ export async function runResumeAgentTurn(
     selectedMaterials: existingSelectedMaterials,
     ragHits: ragRes.hits,
     messages: prevMessages,
-    prevRollingSummary: prevSession?.rollingSummary,
-    prevSummarizedCount: prevSession?.summarizedMessageCount,
-    prevWorkingMemory: prevSession?.workingMemory,
+    prevRollingSummary,
+    prevSummarizedCount,
+    prevWorkingMemory,
   });
 
   // Offline / no-model deterministic Q&A fallback
@@ -950,17 +1016,15 @@ export async function runResumeAgentTurn(
       provenanceHighlights: existingProvenance.slice(0, 4),
       followUpSuggestions: offline.followUpSuggestions,
     };
-    const nextSession: ResumeAgentSession = {
-      synthesisScaleId: activeStrategy.id,
-      pinnedMaterialIds,
-      ...(prevSession?.activeSnapshotId ? { activeSnapshotId: prevSession.activeSnapshotId } : {}),
+    const nextSession = buildUpdatedSession({
+      activeSnapshotId: prevSession?.activeSnapshotId,
       rollingSummary: preContextManaged.updatedRollingSummary,
       summarizedMessageCount: preContextManaged.updatedSummarizedCount,
       workingMemory: preContextManaged.updatedWorkingMemory,
       messages: [...prevMessages, userMsg, assistantMsg],
       snapshots: prevSession?.snapshots ?? [],
       updatedAt: assistantMsg.createdAt,
-    };
+    });
     const savedDraft = await saveDraftAgentSessionOnly(input.userId, currentDraft.id, nextSession);
     recordTurnDone({
       mutatedResume: false,
@@ -1012,9 +1076,9 @@ export async function runResumeAgentTurn(
       selectedMaterials: activeSelectedMaterials,
       ragHits: activeRagHits,
       messages: prevMessages,
-      prevRollingSummary: prevSession?.rollingSummary,
-      prevSummarizedCount: prevSession?.summarizedMessageCount,
-      prevWorkingMemory: prevSession?.workingMemory,
+      prevRollingSummary,
+      prevSummarizedCount,
+      prevWorkingMemory,
       toolObservations,
     });
 
@@ -1067,37 +1131,62 @@ export async function runResumeAgentTurn(
       '',
       `【当前目标岗位】${job.company} · ${job.title}\nJD 摘要：\n${(job.jd ?? '').slice(0, 1800)}`,
       managedCtx.formattedContext,
+      cleanAttachments.length > 0
+        ? `【多模态图片输入】用户本轮随消息附带了 ${cleanAttachments.length} 张图片（如 JD 截图、简历排版或参考图表），请认真结合图片与文字要求进行解答或微调。`
+        : '',
       `【本轮用户输入】\n${userMessageText}`,
     ]
       .filter(Boolean)
       .join('\n\n')
       .slice(0, 30000);
 
-    const streamRes = await streamModelPromptWithTelemetry({
-      model: input.model,
-      prompt,
-      modelMeta: input.modelMeta,
-      customPricing: input.customPricing,
-      signal: input.signal,
-      startedAt,
-      reasoningHint:
-        step === 1
-          ? `已识别为【${detectedIntent.label}】，正在分析 RAG 资料并组织回应…`
-          : 'Agent 正在整合查库结果组织回复或微调方案…',
-      fallbackGeneratingMsg: 'Agent 正在生成回应…',
-      detectSectionHint: (txt) => {
-        if (txt.includes('"patch_resume"')) return '正在精确改写目标简历模块…';
-        if (txt.includes('"tool_call"')) return '正在准备调用素材库检索/深读工具…';
-        if (txt.includes('"respond_only"')) return '正在整理溯源分析与问答回复…';
-        return '正在响应你的对话指令…';
-      },
-      onStage: (stage, message, elapsedMs) => {
-        emit({ type: 'stage', stage, message, elapsedMs });
-      },
-      onDelta: (delta) => {
-        emit({ type: 'delta', ...delta });
-      },
-    });
+    let streamRes: Awaited<ReturnType<typeof streamModelPromptWithTelemetry>>;
+    try {
+      streamRes = await streamModelPromptWithTelemetry({
+        model: input.model,
+        prompt,
+        ...(cleanAttachments.length > 0 && step === 1
+          ? {
+              images: cleanAttachments.map((img) => ({
+                dataUrl: img.dataUrl,
+                mimeType: img.mimeType,
+                name: img.name,
+              })),
+            }
+          : {}),
+        modelMeta: input.modelMeta,
+        customPricing: input.customPricing,
+        signal: input.signal,
+        startedAt,
+        reasoningHint:
+          step === 1
+            ? `已识别为【${detectedIntent.label}】，正在分析 RAG 资料并组织回应…`
+            : 'Agent 正在整合查库结果组织回复或微调方案…',
+        fallbackGeneratingMsg: 'Agent 正在生成回应…',
+        detectSectionHint: (txt) => {
+          if (txt.includes('"patch_resume"')) return '正在精确改写目标简历模块…';
+          if (txt.includes('"tool_call"')) return '正在准备调用素材库检索/深读工具…';
+          if (txt.includes('"respond_only"')) return '正在整理溯源分析与问答回复…';
+          return '正在响应你的对话指令…';
+        },
+        onStage: (stage, message, elapsedMs) => {
+          emit({ type: 'stage', stage, message, elapsedMs });
+        },
+        onDelta: (delta) => {
+          emit({ type: 'delta', ...delta });
+        },
+      });
+    } catch (err) {
+      if (cleanAttachments.length > 0 && isVisionUnsupportedError(err)) {
+        throw Object.assign(
+          new Error(
+            `当前模型（${input.modelMeta?.modelId || '当前接口'}）不支持图片多模态输入，请切换支持视觉的模型（如 GPT-4o / Claude / Gemini / Ollama qwen2.5vl），或移除图片后重试。`,
+          ),
+          { status: 400 },
+        );
+      }
+      throw err;
+    }
 
     stepTelemetries.push(streamRes.telemetry);
     if (streamRes.thinkingSummary) {
@@ -1574,17 +1663,15 @@ export async function runResumeAgentTurn(
       ...(aggregatedTelemetry ? { telemetry: aggregatedTelemetry } : {}),
     };
 
-    const nextSession: ResumeAgentSession = {
-      synthesisScaleId: activeStrategy.id,
-      pinnedMaterialIds,
-      ...(prevSession?.activeSnapshotId ? { activeSnapshotId: prevSession.activeSnapshotId } : {}),
+    const nextSession = buildUpdatedSession({
+      activeSnapshotId: prevSession?.activeSnapshotId,
       rollingSummary: preContextManaged.updatedRollingSummary,
       summarizedMessageCount: preContextManaged.updatedSummarizedCount,
       workingMemory: preContextManaged.updatedWorkingMemory,
       messages: [...prevMessages, userMsg, assistantMsg],
       snapshots: prevSession?.snapshots ?? [],
       updatedAt: assistantMsg.createdAt,
-    };
+    });
 
     const savedDraft = await saveDraftAgentSessionOnly(
       input.userId,
@@ -1661,17 +1748,15 @@ export async function runResumeAgentTurn(
       ...(thinkingSummary ? { thinkingSummary } : {}),
       ...(aggregatedTelemetry ? { telemetry: aggregatedTelemetry } : {}),
     };
-    const nextSession: ResumeAgentSession = {
-      synthesisScaleId: activeStrategy.id,
-      pinnedMaterialIds,
-      ...(prevSession?.activeSnapshotId ? { activeSnapshotId: prevSession.activeSnapshotId } : {}),
+    const nextSession = buildUpdatedSession({
+      activeSnapshotId: prevSession?.activeSnapshotId,
       rollingSummary: preContextManaged.updatedRollingSummary,
       summarizedMessageCount: preContextManaged.updatedSummarizedCount,
       workingMemory: preContextManaged.updatedWorkingMemory,
       messages: [...prevMessages, userMsg, assistantMsg],
       snapshots: prevSession?.snapshots ?? [],
       updatedAt: assistantMsg.createdAt,
-    };
+    });
     const savedDraft = await saveDraftAgentSessionOnly(
       input.userId,
       currentDraft.id,
@@ -1785,9 +1870,7 @@ export async function runResumeAgentTurn(
     ...(aggregatedTelemetry ? { telemetry: aggregatedTelemetry } : {}),
   };
 
-  const nextSession: ResumeAgentSession = {
-    synthesisScaleId: activeStrategy.id,
-    pinnedMaterialIds,
+  const nextSession = buildUpdatedSession({
     activeSnapshotId: snapshotId,
     rollingSummary: preContextManaged.updatedRollingSummary,
     summarizedMessageCount: preContextManaged.updatedSummarizedCount,
@@ -1795,7 +1878,7 @@ export async function runResumeAgentTurn(
     messages: [...prevMessages, userMsg, assistantMsg],
     snapshots: [...baseSnapshots, newSnapshot].slice(-15),
     updatedAt: newSnapshot.createdAt,
-  };
+  });
 
   const updatedDraft = await applyAgentSectionsAndSession({
     userId: input.userId,

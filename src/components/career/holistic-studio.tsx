@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Columns2,
   Download,
   Eye,
   EyeOff,
@@ -58,6 +59,7 @@ import {
 import { useSettingsStore } from '@/stores/settings-store';
 import type {
   AgentDetectedIntent,
+  AgentImageAttachment,
   Draft,
   FinalRecord,
   HolisticComposeProgressEvent,
@@ -367,6 +369,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   );
   const [scaleChangedPendingRecompose, setScaleChangedPendingRecompose] = useState(false);
   const [agentRunning, setAgentRunning] = useState(false);
+  const [threadBusy, setThreadBusy] = useState(false);
   const [rollingBackId, setRollingBackId] = useState<string | null>(null);
   const [pendingAgentMsg, setPendingAgentMsg] = useState<PendingAgentUserMessage | null>(null);
   const [liveToolTraces, setLiveToolTraces] = useState<ResumeAgentToolTrace[]>([]);
@@ -377,8 +380,14 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   pinnedMaterialIdsRef.current = pinnedMaterialIds;
   synthesisScaleIdRef.current = synthesisScaleId;
 
-  // Right editor / preview control
-  const [rightView, setRightView] = useState<'edit' | 'preview'>('edit');
+  // Right editor / preview control (3 modes: preview | edit | split)
+  const [rightView, setRightView] = useState<'preview' | 'edit' | 'split'>(() => {
+    if (typeof window === 'undefined') return 'preview';
+    const saved = window.localStorage.getItem('cw_studio_right_view');
+    if (saved === 'edit' || saved === 'split' || saved === 'preview') return saved;
+    return 'preview';
+  });
+  const [finalsDrawerOpen, setFinalsDrawerOpen] = useState(false);
   const [applyOpen, setApplyOpen] = useState(false);
   const [applyFinalId, setApplyFinalId] = useState<string | null>(null);
   const [promotedKeys, setPromotedKeys] = useState<Record<string, boolean>>({});
@@ -793,12 +802,31 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     [draftId],
   );
 
+  const handleChangeRightView = useCallback((nextView: 'preview' | 'edit' | 'split') => {
+    setRightView(nextView);
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem('cw_studio_right_view', nextView);
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  }, []);
+
   const runAgentChat = useCallback(
     async (
       userMessage: string,
-      opts?: { skillId?: string; confirmProposedAction?: boolean },
+      opts?: {
+        skillId?: string;
+        confirmProposedAction?: boolean;
+        attachments?: AgentImageAttachment[];
+        threadId?: string;
+      },
     ): Promise<boolean> => {
-      const cleanMsg = userMessage.trim();
+      const cleanAttachments = Array.isArray(opts?.attachments) ? opts.attachments : [];
+      const cleanMsg =
+        userMessage.trim() ||
+        (cleanAttachments.length > 0 ? '请结合我发送的图片内容帮我分析并给出建议' : '');
       if (!cleanMsg) return false;
       composeAbortRef.current?.abort();
       const controller = new AbortController();
@@ -810,6 +838,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
       setPendingAgentMsg({
         content: cleanMsg,
+        ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
         ...(opts?.skillId ? { skillId: opts.skillId } : {}),
         ...(opts?.confirmProposedAction ? { confirmProposedAction: true } : {}),
         status: 'sending',
@@ -845,6 +874,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           },
           body: JSON.stringify({
             message: cleanMsg,
+            ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
+            ...(opts?.threadId ? { threadId: opts.threadId } : {}),
             chatMode: 'auto',
             ...(opts?.skillId ? { skillId: opts.skillId } : {}),
             ...(opts?.confirmProposedAction ? { confirmProposedAction: true } : {}),
@@ -1009,6 +1040,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           setStageMessage('已手动停止 Agent 响应');
           setPendingAgentMsg({
             content: cleanMsg,
+            ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
             ...(opts?.skillId ? { skillId: opts.skillId } : {}),
             ...(opts?.confirmProposedAction ? { confirmProposedAction: true } : {}),
             status: 'error',
@@ -1022,6 +1054,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           setError(msg);
           setPendingAgentMsg({
             content: cleanMsg,
+            ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
             ...(opts?.skillId ? { skillId: opts.skillId } : {}),
             ...(opts?.confirmProposedAction ? { confirmProposedAction: true } : {}),
             status: 'error',
@@ -1039,6 +1072,35 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       }
     },
     [draftId],
+  );
+
+  const runThreadAction = useCallback(
+    async (
+      payload:
+        | { action: 'create'; title?: string }
+        | { action: 'switch'; threadId: string }
+        | { action: 'rename'; threadId: string; title: string }
+        | { action: 'delete'; threadId: string },
+    ) => {
+      setThreadBusy(true);
+      setError(null);
+      try {
+        const res = await post<{ draft: DraftDetail }>(`/api/career/drafts/${draftId}/agent-threads`, payload);
+        if (res?.draft) {
+          setDraft(res.draft);
+          syncRevision(res.draft.revision);
+        }
+        if (payload.action === 'create' || payload.action === 'switch' || payload.action === 'delete') {
+          setPendingAgentMsg(null);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '对话操作失败';
+        toast.error(msg);
+      } finally {
+        setThreadBusy(false);
+      }
+    },
+    [draftId, syncRevision],
   );
 
   const runRollbackSnapshot = useCallback(
@@ -1357,69 +1419,64 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   }
 
   return (
-    <div className="space-y-4">
-      {/* Top Studio Header */}
-      <section className="rounded-xl border border-border bg-card p-4 text-card-foreground shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-lg font-bold text-foreground">
-                {draft.company} · {draft.jobTitle}
-              </h1>
-              <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-                第 {draft.version} 版 · 预计 {draft.pageCount || '?'} 页
+    <div className="flex flex-col gap-2.5 lg:h-[calc(100vh-146px)] lg:min-h-[580px] lg:overflow-hidden">
+      {/* Compact Top Studio Header */}
+      <section className="shrink-0 rounded-xl border border-border bg-card px-3.5 py-2.5 text-card-foreground shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <h1 className="truncate text-base font-bold text-foreground">
+              {draft.company} · {draft.jobTitle}
+            </h1>
+            <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+              第 {draft.version} 版 · 预计 {draft.pageCount || '?'} 页
+            </span>
+            {plan && (
+              <span
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                  plan.usedModel
+                    ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                    : 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
+                }`}
+              >
+                {plan.usedModel ? '✨ AI 定制完成' : '本地初排'}
               </span>
-              {plan && (
-                <span
-                  className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                    plan.usedModel
-                      ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
-                      : 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
-                  }`}
+            )}
+            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
+              {plan ? `尺度：${appliedScaleName}` : `预设：${selectedScaleName}`}
+            </span>
+            {hasPendingScaleSwitch && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200">
+                待切「{selectedScaleName}」
+                <button
+                  type="button"
+                  disabled={composing || agentRunning}
+                  onClick={() => void runCompose({ allowLocalFallback: !hasModel() })}
+                  className="font-semibold underline hover:text-amber-700 dark:hover:text-amber-100"
                 >
-                  {plan.usedModel ? '✨ AI 整份定制完成' : '本地初排'}
-                </span>
-              )}
-              <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
-                {plan ? `当前稿尺度：${appliedScaleName}` : `预设尺度：${selectedScaleName}`}
+                  立即重写
+                </button>
               </span>
-              {hasPendingScaleSwitch && (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200">
-                  待切换为「{selectedScaleName}」
-                  <button
-                    type="button"
-                    disabled={composing || agentRunning}
-                    onClick={() => void runCompose({ allowLocalFallback: !hasModel() })}
-                    className="font-semibold underline hover:text-amber-700 dark:hover:text-amber-100"
-                  >
-                    立即重写
-                  </button>
-                </span>
-              )}
-              {latestFinal && (
-                <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-900 dark:bg-emerald-950/70 dark:text-emerald-200">
-                  已定版 v{latestFinal.version}
-                </span>
-              )}
-            </div>
-            <p className="mt-1 text-xs text-muted-foreground">
-              当前稿件与 A 库底稿隔离修改；可在左侧与 Agent 多轮追问溯源或精准微调，满意后点击确认生成最终方案。
-            </p>
+            )}
+            {latestFinal && (
+              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-900 dark:bg-emerald-950/70 dark:text-emerald-200">
+                已定版 v{latestFinal.version}
+              </span>
+            )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <Button
-              size="sm"
+              size="xs"
               variant="outline"
               disabled={refreshingSync || composing || agentRunning}
               onClick={() => void manualSyncRefresh()}
               title="从本地数据库重新同步最新草稿与预览"
             >
-              <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${refreshingSync ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`mr-1 h-3 w-3 ${refreshingSync ? 'animate-spin' : ''}`} />
               {refreshingSync ? '同步中…' : '同步刷新'}
             </Button>
             <Button
-              size="sm"
+              size="xs"
               disabled={composing || agentRunning}
               onClick={() =>
                 void runCompose({
@@ -1430,13 +1487,13 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             >
               {composing ? (
                 <>
-                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="mr-1 h-3 w-3 animate-spin" />
                   AI 通盘重写中…
                 </>
               ) : (
                 <>
-                  <Sparkles className="mr-1.5 h-3.5 w-3.5" />
-                  {plan ? '重新让 AI 通盘定制' : '立即让 AI 通盘定制'}
+                  <Sparkles className="mr-1 h-3 w-3" />
+                  {plan ? '重新通盘定制' : '立即通盘定制'}
                 </>
               )}
             </Button>
@@ -1444,10 +1501,10 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         </div>
 
         {!plan && !composing && (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3.5 py-2.5 text-xs text-sky-950 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-1.5 text-xs text-sky-950 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200">
             <span>
               {hasModel()
-                ? '尚未运行整份定制重构，点击「立即让 AI 通盘定制」让 Agent 读取你的 A 库与全部项目/行业素材生成初稿。'
+                ? '尚未运行整份定制重构，点击「立即通盘定制」让 Agent 读取你的 A 库与全部项目/行业素材生成初稿。'
                 : '尚未配置 AI 模型密钥。点击右上角「设置」配好 API 后即可一键定制，或点击右侧先生成本地规则初排版。'}
             </span>
             {!hasModel() && (
@@ -1499,8 +1556,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       )}
       {notice && <Notice tone="ok">{notice}</Notice>}
 
-      {/* Two-Column Workbench */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+      {/* Two-Column Viewport-Locked Workbench */}
+      <div className="grid flex-1 min-h-0 grid-cols-1 gap-3 lg:grid-cols-12 lg:overflow-hidden">
         {/* Left Column: Persistent Interactive Resume Agent Workbench */}
         <ResumeAgentPanel
           draft={draft}
@@ -1514,8 +1571,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           onDismissScalePrompt={() => setScaleChangedPendingRecompose(false)}
           composing={composing}
           agentRunning={agentRunning}
+          threadBusy={threadBusy}
           rollingBackId={rollingBackId}
-          finalizing={busyKey === 'finalize'}
           streamStage={composing || agentRunning ? streamStage : streamStage === 'idle' ? 'done' : streamStage}
           stageMessage={stageMessage}
           liveSectionHint={liveSectionHint}
@@ -1536,29 +1593,20 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           onDismissPendingMessage={() => setPendingAgentMsg(null)}
           onStopActiveRun={stopActiveRun}
           onRollbackSnapshot={(sid) => void runRollbackSnapshot(sid)}
-          onFinalize={() => void runFinalize()}
+          onCreateThread={() => runThreadAction({ action: 'create' })}
+          onSwitchThread={(tid) => runThreadAction({ action: 'switch', threadId: tid })}
+          onRenameThread={(tid, title) => runThreadAction({ action: 'rename', threadId: tid, title })}
+          onDeleteThread={(tid) => runThreadAction({ action: 'delete', threadId: tid })}
         />
 
-        {/* Right Column: Direct Inline Editor + Live ResumePreview + Export & Apply */}
-        <section className="flex flex-col rounded-xl border border-border bg-card text-card-foreground shadow-xs lg:col-span-7">
-          {/* Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border p-3.5">
+        {/* Right Column: Independent Scroll Modes (实时预览 / 在线直编 / 分屏对照) + Export & Apply */}
+        <section className="flex h-[680px] min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xs lg:col-span-7 lg:h-full">
+          {/* Fixed Toolbar */}
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
             <div className="inline-flex rounded-lg border border-border bg-background p-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => setRightView('edit')}
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium ${
-                  rightView === 'edit'
-                    ? 'bg-foreground text-background'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <Pencil className="h-3 w-3" />
-                在线直编 + 预览
-              </button>
-              <button
-                type="button"
-                onClick={() => setRightView('preview')}
+                onClick={() => handleChangeRightView('preview')}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium ${
                   rightView === 'preview'
                     ? 'bg-foreground text-background'
@@ -1566,7 +1614,31 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                 }`}
               >
                 <Eye className="h-3 w-3" />
-                纯预览模式
+                实时预览
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeRightView('edit')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium ${
+                  rightView === 'edit'
+                    ? 'bg-foreground text-background'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <Pencil className="h-3 w-3" />
+                在线直编
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeRightView('split')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium ${
+                  rightView === 'split'
+                    ? 'bg-foreground text-background'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <Columns2 className="h-3 w-3" />
+                分屏对照
               </button>
             </div>
 
@@ -1576,7 +1648,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                 disabled={busyKey === 'template'}
                 value={draft.template}
                 onChange={(e) => void switchTemplate(e.target.value)}
-                className="h-8 max-w-[170px] rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                className="h-7 max-w-[150px] rounded-md border border-border bg-background px-2 text-xs text-foreground"
               >
                 {TEMPLATE_GROUPS.map((group) => (
                   <optgroup key={group} label={group}>
@@ -1616,6 +1688,16 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                 <FileCheck2 className="mr-1 h-3 w-3" />
                 {busyKey === 'finalize' ? '生成中…' : '确认生成最终方案'}
               </Button>
+              {finals.length > 0 && (
+                <Button
+                  size="xs"
+                  variant={finalsDrawerOpen ? 'secondary' : 'outline'}
+                  onClick={() => setFinalsDrawerOpen((v) => !v)}
+                  className="border-emerald-300 text-emerald-800 dark:border-emerald-800 dark:text-emerald-200"
+                >
+                  已定稿 ({finals.length})
+                </Button>
+              )}
               <Button
                 size="xs"
                 variant="outline"
@@ -1630,29 +1712,112 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             </div>
           </div>
 
-          {/* Right Body */}
-          <div className="space-y-5 p-4">
-            {/* Inline Section Editor */}
-            {rightView === 'edit' && resume && (
-              <InlineResumeSectionEditor
-                sections={resume.sections}
-                saving={savingSections}
-                aiBusy={composing || agentRunning}
-                promotedKeys={promotedKeys}
-                busyKey={busyKey}
-                onDirtyChange={handleInlineDirtyChange}
-                onSectionsChange={handleLiveSectionsChange}
-                onSave={(nextSections) =>
-                  void saveResumeSections(nextSections, '已保存修改并同步实时预览')
-                }
-                onPromoteProject={(key, title, period, bullets) =>
-                  void promoteProjectToMaster(key, title, period, bullets)
-                }
-              />
-            )}
+          {/* Collapsible Finalized Versions & Mock Interview Drawer */}
+          {finalsDrawerOpen && finals.length > 0 && (
+            <div className="cw-scroll max-h-44 shrink-0 space-y-2 overflow-y-auto border-b border-border bg-emerald-50/40 p-3 text-xs dark:bg-emerald-950/20">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-emerald-900 dark:text-emerald-200">
+                  已定稿版本（{finals.length} 版）
+                </span>
+                <div className="flex items-center gap-2">
+                  {latestFinal && <InterviewStarter finalId={latestFinal.id} />}
+                  <button
+                    type="button"
+                    onClick={() => setFinalsDrawerOpen(false)}
+                    className="text-muted-foreground hover:text-foreground"
+                  >
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                {finals.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-1.5"
+                  >
+                    <span>
+                      <strong>定稿 v{item.version}</strong> · {item.pageCount} 页 ·{' '}
+                      {formatTime(item.createdAt)}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => void downloadFinal(item.id, 'pdf')}
+                      >
+                        下载 PDF
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => void downloadFinal(item.id, 'docx')}
+                      >
+                        下载 Word
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
-            {/* Live Visual Preview */}
-            <div className="rounded-xl border border-border bg-zinc-100/80 p-3 dark:bg-zinc-900/60">
+          {/* Independent Scroll Body */}
+          {rightView === 'split' ? (
+            <div className="grid flex-1 min-h-0 grid-cols-1 divide-y divide-border overflow-hidden xl:grid-cols-2 xl:divide-x xl:divide-y-0">
+              <div className="cw-scroll h-full min-h-0 overflow-y-auto p-3">
+                {resume && (
+                  <InlineResumeSectionEditor
+                    sections={resume.sections}
+                    saving={savingSections}
+                    aiBusy={composing || agentRunning}
+                    promotedKeys={promotedKeys}
+                    busyKey={busyKey}
+                    onDirtyChange={handleInlineDirtyChange}
+                    onSectionsChange={handleLiveSectionsChange}
+                    onSave={(nextSections) =>
+                      void saveResumeSections(nextSections, '已保存修改并同步实时预览')
+                    }
+                    onPromoteProject={(key, title, period, bullets) =>
+                      void promoteProjectToMaster(key, title, period, bullets)
+                    }
+                  />
+                )}
+              </div>
+              <div className="cw-scroll h-full min-h-0 overflow-y-auto bg-zinc-100/80 p-3 dark:bg-zinc-900/60">
+                {previewResume ? (
+                  <div className="mx-auto w-full max-w-[794px] rounded bg-white shadow-sm">
+                    <ResumePreview resume={previewResume} />
+                  </div>
+                ) : (
+                  <pre className="whitespace-pre-wrap rounded bg-white p-4 font-sans text-xs leading-6 text-zinc-900">
+                    {draft.previewText}
+                  </pre>
+                )}
+              </div>
+            </div>
+          ) : rightView === 'edit' ? (
+            <div className="cw-scroll flex-1 min-h-0 overflow-y-auto p-3">
+              {resume && (
+                <InlineResumeSectionEditor
+                  sections={resume.sections}
+                  saving={savingSections}
+                  aiBusy={composing || agentRunning}
+                  promotedKeys={promotedKeys}
+                  busyKey={busyKey}
+                  onDirtyChange={handleInlineDirtyChange}
+                  onSectionsChange={handleLiveSectionsChange}
+                  onSave={(nextSections) =>
+                    void saveResumeSections(nextSections, '已保存修改并同步实时预览')
+                  }
+                  onPromoteProject={(key, title, period, bullets) =>
+                    void promoteProjectToMaster(key, title, period, bullets)
+                  }
+                />
+              )}
+            </div>
+          ) : (
+            <div className="cw-scroll flex-1 min-h-0 overflow-y-auto bg-zinc-100/80 p-3 dark:bg-zinc-900/60">
               {previewResume ? (
                 <div className="mx-auto w-full max-w-[794px] rounded bg-white shadow-sm">
                   <ResumePreview resume={previewResume} />
@@ -1663,48 +1828,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                 </pre>
               )}
             </div>
-
-            {/* Finalized Snapshots & Mock Interview */}
-            {finals.length > 0 && (
-              <div className="space-y-2 rounded-lg border border-emerald-200 bg-emerald-50/40 p-3 text-xs dark:border-emerald-900/60 dark:bg-emerald-950/20">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-emerald-900 dark:text-emerald-200">
-                    已定稿版本（{finals.length} 版）
-                  </span>
-                  {latestFinal && <InterviewStarter finalId={latestFinal.id} />}
-                </div>
-                <div className="space-y-1.5">
-                  {finals.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-1.5"
-                    >
-                      <span>
-                        <strong>定稿 v{item.version}</strong> · {item.pageCount} 页 ·{' '}
-                        {formatTime(item.createdAt)}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          onClick={() => void downloadFinal(item.id, 'pdf')}
-                        >
-                          下载 PDF
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          onClick={() => void downloadFinal(item.id, 'docx')}
-                        >
-                          下载 Word
-                        </Button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
+          )}
         </section>
       </div>
 
@@ -1812,39 +1936,62 @@ function InlineResumeSectionEditor({
   );
 
   return (
-    <div className="space-y-3 rounded-xl border border-border bg-background p-3.5 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <span className="font-semibold text-foreground">在线直接精修内容</span>
-          <span className="ml-2 text-[11px] text-muted-foreground">
-            支持手动编辑全部板块（含个人信息、教育要点、荣誉奖项与自定义板块）并与下方预览 1:1 实时同步；AI 改稿时仍自动保护核心经历锚点
-          </span>
+    <div className="space-y-3 rounded-xl border border-border bg-background p-3 text-xs">
+      <div className="sticky top-0 z-10 -mx-3 -mt-3 space-y-2 border-b border-border bg-background/95 px-3 py-2.5 backdrop-blur">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="font-semibold text-foreground">在线直接精修内容</span>
+            <span className="ml-2 text-[11px] text-muted-foreground">
+              支持全部板块与个人信息直编并 1:1 实时同步预览
+            </span>
+          </div>
+          <Button
+            size="xs"
+            disabled={!dirty || saving || aiBusy}
+            onClick={() => onSave(localSections)}
+            className="bg-brand text-brand-foreground hover:bg-brand-hover"
+          >
+            {saving ? (
+              <>
+                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                保存中…
+              </>
+            ) : aiBusy ? (
+              'AI 正在更新草稿…'
+            ) : dirty ? (
+              <>
+                <Check className="mr-1 h-3 w-3" />
+                保存修改到草稿
+              </>
+            ) : (
+              '已保存最新修改'
+            )}
+          </Button>
         </div>
-        <Button
-          size="xs"
-          disabled={!dirty || saving || aiBusy}
-          onClick={() => onSave(localSections)}
-          className="bg-brand text-brand-foreground hover:bg-brand-hover"
-        >
-          {saving ? (
-            <>
-              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-              保存中…
-            </>
-          ) : aiBusy ? (
-            'AI 正在更新草稿…'
-          ) : dirty ? (
-            <>
-              <Check className="mr-1 h-3 w-3" />
-              保存修改到草稿（已实时预览）
-            </>
-          ) : (
-            '已保存最新修改'
-          )}
-        </Button>
+
+        {/* Sticky Section Quick-Jump Pills */}
+        <div className="cw-scroll flex items-center gap-1 overflow-x-auto pb-0.5">
+          <span className="shrink-0 text-[10px] text-muted-foreground">快速跳转：</span>
+          {localSections
+            .filter((s) => s.visible !== false)
+            .map((sec) => (
+              <button
+                key={sec.id}
+                type="button"
+                onClick={() =>
+                  document
+                    .getElementById(`editor-sec-${sec.id}`)
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }
+                className="shrink-0 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[10px] font-medium text-foreground/85 hover:border-brand/50 hover:bg-background"
+              >
+                {sec.title || (sec.type === 'personal_info' ? '个人信息' : sec.type)}
+              </button>
+            ))}
+        </div>
       </div>
 
-      <div className="space-y-3">
+      <div className="space-y-3 pt-1">
         {localSections
           .filter((s) => s.visible !== false)
           .map((sec) => {
@@ -1860,7 +2007,7 @@ function InlineResumeSectionEditor({
                   info.politicalStatus,
               );
               return (
-                <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3">
+                <div key={sec.id} id={`editor-sec-${sec.id}`} className="scroll-mt-24 space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-semibold text-foreground">{sec.title || '个人信息'}</span>
@@ -2088,7 +2235,7 @@ function InlineResumeSectionEditor({
             if (sec.type === 'summary') {
               const content = sec.content as SummaryContent;
               return (
-                <div key={sec.id} className="space-y-1.5 rounded-lg border border-border/80 p-3">
+                <div key={sec.id} id={`editor-sec-${sec.id}`} className="scroll-mt-24 space-y-1.5 rounded-lg border border-border/80 p-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="font-semibold text-foreground">{sec.title}</div>
                     {renderSectionVisibilityActions(sec)}
@@ -2111,7 +2258,7 @@ function InlineResumeSectionEditor({
             if (sec.type === 'skills') {
               const content = sec.content as SkillsContent;
               return (
-                <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 p-3">
+                <div key={sec.id} id={`editor-sec-${sec.id}`} className="scroll-mt-24 space-y-2 rounded-lg border border-border/80 p-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="font-semibold text-foreground">{sec.title}</div>
                     <div className="flex items-center gap-2">
@@ -2199,7 +2346,7 @@ function InlineResumeSectionEditor({
             if (sec.type === 'work_experience') {
               const content = sec.content as WorkExperienceContent;
               return (
-                <div key={sec.id} className="space-y-2.5 rounded-lg border border-border/80 p-3">
+                <div key={sec.id} id={`editor-sec-${sec.id}`} className="scroll-mt-24 space-y-2.5 rounded-lg border border-border/80 p-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="font-semibold text-foreground">{sec.title}</div>
                     {renderSectionVisibilityActions(sec)}
@@ -2305,7 +2452,7 @@ function InlineResumeSectionEditor({
             if (sec.type === 'projects') {
               const content = sec.content as ProjectsContent;
               return (
-                <div key={sec.id} className="space-y-2.5 rounded-lg border border-border/80 p-3">
+                <div key={sec.id} id={`editor-sec-${sec.id}`} className="scroll-mt-24 space-y-2.5 rounded-lg border border-border/80 p-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="font-semibold text-foreground">{sec.title}</div>
                     {renderSectionVisibilityActions(sec)}
@@ -2478,7 +2625,7 @@ function InlineResumeSectionEditor({
             if (sec.type === 'education') {
               const content = sec.content as EducationContent;
               return (
-                <div key={sec.id} className="space-y-2.5 rounded-lg border border-border/80 p-3">
+                <div key={sec.id} id={`editor-sec-${sec.id}`} className="scroll-mt-24 space-y-2.5 rounded-lg border border-border/80 p-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="font-semibold text-foreground">{sec.title || '教育背景'}</div>
                     {renderSectionVisibilityActions(sec)}
@@ -2583,7 +2730,7 @@ function InlineResumeSectionEditor({
             if (sec.type === 'certifications') {
               const content = sec.content as CertificationsContent;
               return (
-                <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 p-3">
+                <div key={sec.id} id={`editor-sec-${sec.id}`} className="scroll-mt-24 space-y-2 rounded-lg border border-border/80 p-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="font-semibold text-foreground">{sec.title}</div>
                     {renderSectionVisibilityActions(sec, true)}
@@ -2646,7 +2793,7 @@ function InlineResumeSectionEditor({
             if (sec.type === 'languages') {
               const content = sec.content as LanguagesContent;
               return (
-                <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 p-3">
+                <div key={sec.id} id={`editor-sec-${sec.id}`} className="scroll-mt-24 space-y-2 rounded-lg border border-border/80 p-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="font-semibold text-foreground">{sec.title}</div>
                     {renderSectionVisibilityActions(sec, true)}
@@ -2714,7 +2861,7 @@ function InlineResumeSectionEditor({
             const customContent = (sec.content ?? {}) as CustomContent;
             const customItems = Array.isArray(customContent.items) ? customContent.items : [];
             return (
-              <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 p-3">
+              <div key={sec.id} id={`editor-sec-${sec.id}`} className="scroll-mt-24 space-y-2 rounded-lg border border-border/80 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-semibold text-foreground">{sec.title}</div>
                   <div className="flex items-center gap-2">

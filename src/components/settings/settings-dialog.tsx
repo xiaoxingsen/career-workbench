@@ -92,6 +92,7 @@ export function SettingsDialog() {
   const [customDefaultModel, setCustomDefaultModel] = useState('');
   const [customExtraModels, setCustomExtraModels] = useState('');
   const [customApiKey, setCustomApiKey] = useState('');
+  const [customSupportsVision, setCustomSupportsVision] = useState(false);
   const [customFormError, setCustomFormError] = useState('');
   const isOpen = activeModal === 'settings';
 
@@ -173,6 +174,7 @@ export function SettingsDialog() {
     setCustomDefaultModel('');
     setCustomExtraModels('');
     setCustomApiKey('');
+    setCustomSupportsVision(false);
     setCustomFormError('');
     setCustomFormOpen(true);
   };
@@ -185,6 +187,7 @@ export function SettingsDialog() {
     setCustomDefaultModel(def.defaultModel);
     setCustomExtraModels(def.models.filter((m) => m !== def.defaultModel).join(', '));
     setCustomApiKey(aiProvider === def.id ? aiApiKey : '');
+    setCustomSupportsVision(def.supportsVision === true);
     setCustomFormError('');
     setCustomFormOpen(true);
   };
@@ -214,6 +217,7 @@ export function SettingsDialog() {
         baseURL: customBaseURL,
         defaultModel: customDefaultModel,
         models: [customDefaultModel.trim(), ...extraList],
+        supportsVision: customSupportsVision ? true : undefined,
         ...(customApiKey.trim() ? { apiKey: customApiKey.trim() } : {}),
       });
     } else {
@@ -224,6 +228,7 @@ export function SettingsDialog() {
         defaultModel: customDefaultModel,
         models: extraList,
         apiKey: customApiKey,
+        ...(customSupportsVision ? { supportsVision: true } : {}),
       });
     }
     setCustomFormOpen(false);
@@ -445,6 +450,15 @@ export function SettingsDialog() {
                       className="h-8 bg-white text-xs dark:bg-zinc-950"
                     />
                   </div>
+
+                  <label className="flex cursor-pointer items-center gap-2 text-[11px] text-zinc-700 dark:text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={customSupportsVision}
+                      onChange={(e) => setCustomSupportsVision(e.target.checked)}
+                    />
+                    <span>支持图片多模态输入（勾选后强制允许发送图片；未勾选则按模型名如 gpt-4o / qwen2.5vl 自动识别）</span>
+                  </label>
 
                   {customFormError && (
                     <div className="text-rose-600">{customFormError}</div>

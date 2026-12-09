@@ -29,6 +29,14 @@ import { inspectRewriteRisks, suggestBatchProposals, suggestSkillFusionProposals
 import { loadSelectedMaterials } from './optimizer/context';
 import { findMetricPlaceholders, REWRITE_DEPTH_PRESETS } from './optimizer/pm-rubric';
 import { resolveDepthPolicyText, resolveEffectivePromptPack } from './optimizer/prompts';
+import {
+  createNewThreadInSession,
+  deleteThreadInSession,
+  normalizeAgentSessionThreads,
+  renameThreadInSession,
+  switchThreadInSession,
+  upsertThreadInSession,
+} from './optimizer/agent-threads';
 import { runFastOptimize, prepareInvestigate, executeInvestigateRun } from './optimizer/runner';
 import { listMaterialsLinkedToTarget, listTargetDirections, updateReferenceMaterial } from './materials';
 import { canonicalSection, parseEntryMeta } from './structure';
@@ -3551,6 +3559,8 @@ export async function updateDraftAgentPrefs(
       synthesisScaleId: nextScale,
       pinnedMaterialIds: nextPinned,
       ...(prevSession?.activeSnapshotId ? { activeSnapshotId: prevSession.activeSnapshotId } : {}),
+      ...(prevSession?.activeThreadId ? { activeThreadId: prevSession.activeThreadId } : {}),
+      ...(prevSession?.threads ? { threads: prevSession.threads } : {}),
       ...(prevSession?.rollingSummary ? { rollingSummary: prevSession.rollingSummary } : {}),
       ...(prevSession?.summarizedMessageCount !== undefined
         ? { summarizedMessageCount: prevSession.summarizedMessageCount }
@@ -3893,12 +3903,32 @@ export async function rollbackDraftToAgentSnapshot(params: {
     ],
   };
 
-  const nextSession: ResumeAgentSession = {
-    ...session,
-    activeSnapshotId: snapshot.id,
-    messages: [...session.messages, rollbackMsg],
-    updatedAt: nowIso,
-  };
+  const normalized = normalizeAgentSessionThreads(session);
+  const activeThread = normalized.activeThread;
+  const activeThreadId = activeThread?.id || session.activeThreadId || 'thread-main';
+  const nextThreadMessages = [...(activeThread?.messages ?? session.messages), rollbackMsg];
+  const nextSession = upsertThreadInSession(
+    {
+      ...session,
+      activeSnapshotId: snapshot.id,
+      activeThreadId,
+      ...(normalized.threads.length > 0 ? { threads: normalized.threads } : {}),
+      messages: nextThreadMessages,
+      updatedAt: nowIso,
+    },
+    {
+      id: activeThreadId,
+      title: activeThread?.title || '主对话',
+      createdAt: activeThread?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+      messages: nextThreadMessages,
+      ...(activeThread?.rollingSummary ? { rollingSummary: activeThread.rollingSummary } : {}),
+      ...(typeof activeThread?.summarizedMessageCount === 'number'
+        ? { summarizedMessageCount: activeThread.summarizedMessageCount }
+        : {}),
+      ...(activeThread?.workingMemory ? { workingMemory: activeThread.workingMemory } : {}),
+    },
+  );
 
   const restoredSections = (Array.isArray(snapshot.sections) ? snapshot.sections : []) as ResumeSection[];
   const updatedDraft = await applyAgentSectionsAndSession({
@@ -3914,4 +3944,78 @@ export async function rollbackDraftToAgentSnapshot(params: {
     draft: updatedDraft,
     restoredSnapshot: snapshot,
   };
+}
+
+/**
+ * Atomically manages Agent conversation threads (`create`, `switch`, `rename`, `delete`)
+ * inside a synchronous SQLite transaction without modifying resume sections or revision.
+ */
+export async function updateDraftAgentThreads(
+  userId: string,
+  draftId: string,
+  action:
+    | { type: 'create'; title?: string }
+    | { type: 'switch'; threadId: string }
+    | { type: 'rename'; threadId: string; title: string }
+    | { type: 'delete'; threadId: string },
+): Promise<NonNullable<Awaited<ReturnType<typeof getDraft>>>> {
+  await dbReady;
+  const result = db.transaction((tx: {
+    select: typeof db.select;
+    update: typeof db.update;
+  }) => {
+    const rows = tx
+      .select()
+      .from(careerDrafts)
+      .where(and(eq(careerDrafts.id, draftId), eq(careerDrafts.userId, userId)))
+      .limit(1)
+      .all();
+    const row = rows[0];
+    if (!row) return { found: false as const };
+
+    const latestOverrides = (row.overrides ?? {}) as Overrides;
+    const baseSession: ResumeAgentSession = latestOverrides.agentSession ?? {
+      synthesisScaleId: latestOverrides.holisticPlan?.synthesisScaleId ?? 'graft',
+      pinnedMaterialIds: [],
+      messages: [],
+      snapshots: [],
+      updatedAt: new Date().toISOString(),
+    };
+
+    let nextSession: ResumeAgentSession;
+    switch (action.type) {
+      case 'create': {
+        nextSession = createNewThreadInSession(baseSession, action.title).session;
+        break;
+      }
+      case 'switch': {
+        nextSession = switchThreadInSession(baseSession, action.threadId);
+        break;
+      }
+      case 'rename': {
+        nextSession = renameThreadInSession(baseSession, action.threadId, action.title);
+        break;
+      }
+      case 'delete': {
+        nextSession = deleteThreadInSession(baseSession, action.threadId);
+        break;
+      }
+    }
+
+    const nextOverrides: Overrides = {
+      ...latestOverrides,
+      agentSession: nextSession,
+    };
+
+    tx.update(careerDrafts)
+      .set({ overrides: nextOverrides, updatedAt: new Date() })
+      .where(and(eq(careerDrafts.id, draftId), eq(careerDrafts.userId, userId)))
+      .run();
+    return { found: true as const };
+  });
+
+  if (!result.found) throw Object.assign(new Error('稿件不存在'), { status: 404 });
+  const updated = await getDraft(userId, draftId);
+  if (!updated) throw new Error('读取更新后的稿件失败');
+  return updated;
 }

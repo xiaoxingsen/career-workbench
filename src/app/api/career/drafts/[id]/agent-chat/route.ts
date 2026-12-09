@@ -4,6 +4,7 @@ import { failure, requireUser, unauthorized } from '@/lib/career/http';
 import { runResumeAgentTurn } from '@/lib/career/optimizer/resume-agent';
 import type { CustomModelPricingOverride } from '@/lib/career/optimizer/telemetry';
 import { extractEmbeddingConfigFromRequest } from '@/lib/career/optimizer/vault-rag';
+import { sanitizeImageAttachments } from '@/lib/career/optimizer/vision-support';
 import type {
   AgentSkillDefinition,
   ResumeAgentChatMode,
@@ -41,6 +42,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const body = (await request.json().catch(() => ({}))) as {
       message?: unknown;
+      attachments?: unknown;
+      threadId?: unknown;
       chatMode?: unknown;
       skillId?: unknown;
       confirmProposedAction?: unknown;
@@ -57,6 +60,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     };
 
     const userMessage = typeof body.message === 'string' ? body.message : '';
+    const attachments = sanitizeImageAttachments(body.attachments);
+    const threadId =
+      typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : undefined;
     const chatMode: ResumeAgentChatMode = body.chatMode === 'qa_only' ? 'qa_only' : 'auto';
     const skillId =
       typeof body.skillId === 'string' && body.skillId.trim() ? body.skillId.trim() : undefined;
@@ -128,6 +134,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
               userId,
               draftId: id,
               userMessage,
+              ...(attachments.length > 0 ? { attachments } : {}),
+              ...(threadId ? { threadId } : {}),
               chatMode,
               skillId,
               confirmProposedAction,
@@ -187,6 +195,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       userId,
       draftId: id,
       userMessage,
+      ...(attachments.length > 0 ? { attachments } : {}),
+      ...(threadId ? { threadId } : {}),
       chatMode,
       skillId,
       confirmProposedAction,

@@ -26,6 +26,7 @@ import type {
   SynthesisStrategyDefinition,
 } from '../types';
 import { loadSelectedMaterials, searchMaterialsInPool } from './context';
+import { normalizeAgentSessionThreads, upsertThreadInSession } from './agent-threads';
 import { recordAiTrace } from './ai-trace-log';
 import { retrieveVaultRagChunks, type EmbeddingConfig } from './vault-rag';
 import { buildHolisticWritingStylePrompt, resolveEffectivePromptPack } from './prompts';
@@ -1107,14 +1108,32 @@ export async function composeTailoredResumeForDraft(
     ...(finalTelemetry ? { telemetry: finalTelemetry } : {}),
   };
 
-  const nextSession: ResumeAgentSession = {
+  const normalizedThreads = normalizeAgentSessionThreads(prevSession);
+  const targetThread = normalizedThreads.activeThread;
+  const targetThreadId = targetThread?.id || 'thread-main';
+  const nextThreadMessages = [...(targetThread?.messages ?? prevSession?.messages ?? []), initialAssistantMessage];
+  const baseSession: ResumeAgentSession = {
     synthesisScaleId: activeStrategy.id,
     pinnedMaterialIds: pinnedIds,
     activeSnapshotId: snapshotId,
-    messages: [...(prevSession?.messages ?? []), initialAssistantMessage],
+    ...(normalizedThreads.threads.length > 0 ? { threads: normalizedThreads.threads } : {}),
+    activeThreadId: targetThreadId,
+    messages: nextThreadMessages,
     snapshots: [...prevSnapshots, newSnapshot].slice(-15),
     updatedAt: nowIso,
   };
+  const nextSession = upsertThreadInSession(baseSession, {
+    id: targetThreadId,
+    title: targetThread?.title || '通盘初稿与主对话',
+    createdAt: targetThread?.createdAt ?? nowIso,
+    updatedAt: nowIso,
+    messages: nextThreadMessages,
+    ...(targetThread?.rollingSummary ? { rollingSummary: targetThread.rollingSummary } : {}),
+    ...(typeof targetThread?.summarizedMessageCount === 'number'
+      ? { summarizedMessageCount: targetThread.summarizedMessageCount }
+      : {}),
+    ...(targetThread?.workingMemory ? { workingMemory: targetThread.workingMemory } : {}),
+  });
 
   const finalDraft = await saveDraftAgentSessionOnly(input.userId, updatedDraft.id, nextSession);
 

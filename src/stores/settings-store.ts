@@ -22,6 +22,8 @@ export interface CustomProviderDefinition {
   baseURL: string;
   defaultModel: string;
   models: string[];
+  /** Explicit multimodal vision override (true = force allow; undefined = auto-detect by model ID). */
+  supportsVision?: boolean;
 }
 
 export const BUILTIN_PROVIDERS: BuiltinProviderPreset[] = [
@@ -219,6 +221,7 @@ interface SettingsStore {
     defaultModel: string;
     models?: string[];
     apiKey?: string;
+    supportsVision?: boolean;
   }) => string;
   updateCustomProvider: (
     id: string,
@@ -564,6 +567,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       baseURL: input.baseURL.trim(),
       defaultModel: cleanModel,
       models,
+      ...(typeof input.supportsVision === 'boolean' ? { supportsVision: input.supportsVision } : {}),
     };
     const nextList = [...customProviders, def];
     saveCustomProviders(nextList);
@@ -596,6 +600,11 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         ...(patch.name !== undefined ? { name: patch.name.trim() || item.name } : {}),
         ...(patch.protocol !== undefined ? { protocol: patch.protocol } : {}),
         ...(patch.baseURL !== undefined ? { baseURL: patch.baseURL.trim() } : {}),
+        ...(patch.supportsVision !== undefined
+          ? { supportsVision: patch.supportsVision }
+          : 'supportsVision' in patch
+            ? { supportsVision: undefined }
+            : {}),
         defaultModel,
         models,
       };

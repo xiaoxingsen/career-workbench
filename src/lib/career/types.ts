@@ -499,11 +499,22 @@ export interface ResumeAgentSnapshot {
 
 export type ResumeAgentChatMode = 'auto' | 'qa_only';
 
+export interface AgentImageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+  sizeBytes?: number;
+  width?: number;
+  height?: number;
+}
+
 export interface ResumeAgentMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   createdAt: string;
+  attachments?: AgentImageAttachment[];
   chatMode?: ResumeAgentChatMode;
   mutatedResume?: boolean;
   changedScopes?: string[];
@@ -520,10 +531,23 @@ export interface ResumeAgentMessage {
   telemetry?: HolisticTelemetrySnapshot;
 }
 
+export interface ResumeAgentThread {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: ResumeAgentMessage[];
+  rollingSummary?: string;
+  summarizedMessageCount?: number;
+  workingMemory?: string[];
+}
+
 export interface ResumeAgentSession {
   synthesisScaleId: SynthesisScaleId;
   pinnedMaterialIds: string[];
   activeSnapshotId?: string;
+  activeThreadId?: string;
+  threads?: ResumeAgentThread[];
   rollingSummary?: string;
   summarizedMessageCount?: number;
   workingMemory?: string[];

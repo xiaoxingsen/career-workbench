@@ -325,3 +325,23 @@
   0%, 100% { transform: scaleY(0.4); }
   50% { transform: scaleY(1.2); }
 }
+
+.cw-scroll {
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(113, 113, 122, 0.35) transparent;
+}
+.cw-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.cw-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.cw-scroll::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.32);
+  border-radius: 9999px;
+}
+.cw-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.55);
+}
