@@ -48,6 +48,12 @@ const IMPERATIVE_EDIT_REGEX =
 const STRICT_QA_REGEX =
   /(?:用了哪些|哪几篇|用了什么|怎么拼|为什么|理由|依据|出处|来源|参考了|基于哪|还有什么资料|库里还有|有没有.{0,12}(?:资料|素材|案例)|还缺什么|缺口|差距|短板|匹配度|胜算|面试怎么回答|怎么圆|被问到|防追问|哪几段)/;
 
+const SETTINGS_ADJUST_REGEX =
+  /(?:(?:切换|换成|调成|调整|改为|改用|设为).{0,14}(?:稳健写实|进取嫁接|深度重构|尺度|风格|策略|模板)|(?:把|将)?(?:拼接|定制)?(?:尺度|风格|策略|模板)(?:切换|换成|调成|调整|改为|改用|设为)[^，。；\n]{1,20}|(?:重|重新|再)(?:选|挑|找)[^，。；\n]{0,24}(?:素材|资料)|换(?:一批|个|组)?[^，。；\n]{0,16}(?:素材|资料)|(?:取消|解除|解锁|清空|去掉)[^，。；\n]{0,18}(?:锁定|钉住|必用|锁材)|不要用[^，。；\n]{0,16}(?:素材|资料|锁材)|把.{0,20}(?:加入|设为|取消).{0,8}(?:必用|锁材|素材)|换个.{0,10}模板)/;
+
+const SETTINGS_ADJUST_STRIP_REGEX =
+  /(?:(?:把|将)?(?:拼接|定制)?(?:尺度|风格|策略|模板)(?:切换|换成|调成|调整|改为|改用|设为)[^，。；\n]{1,20}|(?:切换|换成|调成|调整|改为|改用|设为).{0,14}(?:稳健写实|进取嫁接|深度重构|尺度|风格|策略|模板)|(?:重|重新|再)(?:选|挑|找)[^，。；\n]{0,24}(?:素材|资料)|换(?:一批|个|组)?[^，。；\n]{0,16}(?:素材|资料)|(?:取消|解除|解锁|清空|去掉)[^，。；\n]{0,18}(?:锁定|钉住|必用|锁材)(?:的?(?:素材|资料))?|不要用[^，。；\n]{0,16}(?:素材|资料|锁材)了?|换个.{0,10}模板)/g;
+
 const AMBIGUOUS_CRITIQUE_REGEX =
   /(?:是不是太|好像不太|不太贴合|不太够|不太行|有点水|有点虚|会不会更好|能不能加|要不要改|要不要换|感觉.{0,16}(?:弱|空|偏|不够|一般|长)|怎么改比较好|有什么改进|合适吗|好不好|可以加.*吗|能不能把.*加上吗)/;
 
@@ -149,9 +155,26 @@ export function classifyUserIntent(input: {
     };
   }
 
-  const hasImperativeEdit = IMPERATIVE_EDIT_REGEX.test(clean);
+  const hasSettingsAdjust = SETTINGS_ADJUST_REGEX.test(clean);
+  const cleanAfterSettings = hasSettingsAdjust
+    ? clean.replace(SETTINGS_ADJUST_STRIP_REGEX, '').trim()
+    : clean;
+  const hasImperativeEdit = IMPERATIVE_EDIT_REGEX.test(cleanAfterSettings);
   const hasStrictQa = STRICT_QA_REGEX.test(clean);
   const hasAmbiguous = AMBIGUOUS_CRITIQUE_REGEX.test(clean);
+
+  // 2.5 Settings / material pool adjustment only ("取消锁材并调成深度重构", "重新选几篇清分素材")
+  if (hasSettingsAdjust && !hasImperativeEdit) {
+    return {
+      category: 'settings_adjust',
+      policy: 'never_mutate',
+      label: '调整工作台设置/重选素材 · 不误改正文',
+      ...(detectedScopes.length > 0 ? { targetScopes: detectedScopes } : {}),
+      ...(targetIndex !== undefined ? { targetIndex } : {}),
+      ...(matchedSkill ? { matchedSkillId: matchedSkill.id, matchedSkillName: matchedSkill.name } : {}),
+      confidence: 'high',
+    };
+  }
 
   // 3. Explicit Q&A / Provenance / Search / Defense without direct imperative edit command
   if (hasStrictQa && !hasImperativeEdit) {

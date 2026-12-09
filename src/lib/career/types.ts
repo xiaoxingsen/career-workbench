@@ -415,6 +415,7 @@ export type AgentIntentCategory =
   | 'qa_provenance'
   | 'library_search'
   | 'jd_diagnosis'
+  | 'settings_adjust'
   | 'ambiguous_critique'
   | 'targeted_edit'
   | 'full_recompose';
@@ -478,7 +479,9 @@ export interface ResumeAgentToolTrace {
     | 'patch_resume'
     | 'rag_search_chunks'
     | 'rag_expand_doc'
-    | 'activate_skill';
+    | 'activate_skill'
+    | 'update_studio_settings'
+    | 'reselect_materials';
   summary: string;
   detail?: string;
   elapsedMs?: number;
@@ -509,6 +512,7 @@ export interface ResumeAgentMessage {
   detectedIntent?: AgentDetectedIntent;
   proposedAction?: AgentProposedAction;
   ragHitsCount?: number;
+  settingsChanged?: string[];
   provenanceHighlights?: SectionProvenanceItem[];
   followUpSuggestions?: string[];
   toolTraces?: ResumeAgentToolTrace[];
@@ -615,8 +619,8 @@ export interface ManualItem {
   /** Which entry it belongs to inside that section. */
   group: string;
   text: string;
-  /** Defaults to `'bullet'`; set to `'header'` for a newly generated experience entry heading. */
-  kind?: 'header' | 'bullet';
+  /** Defaults to `'bullet'`; set to `'header'` for an entry heading or `'field'` for a contact field. */
+  kind?: 'header' | 'bullet' | 'field';
   /** Provenance label shown in source inspection, e.g. `'公司素材新生成经历'`. */
   sourceLabel?: string;
 }

@@ -850,6 +850,11 @@ export function ResumeAgentPanel({
                         🔎 检索切片 ×{msg.ragHitsCount}
                       </span>
                     )}
+                    {msg.settingsChanged && msg.settingsChanged.length > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-purple-50 px-2 py-0.5 font-medium text-purple-800 dark:bg-purple-950/60 dark:text-purple-200">
+                        ⚙️ 已调整设置：{msg.settingsChanged.join(' · ')}
+                      </span>
+                    )}
                   </div>
                 )}
 
@@ -1200,7 +1205,7 @@ export function ResumeAgentPanel({
               handleSubmit();
             }
           }}
-          placeholder="直接说需求，系统自动判断改稿还是只答：如「第2段项目用了什么资料？」「第2段是不是太虚了？」「把第2段改成清分方向，不动第1段」"
+          placeholder="追问出处、修改某段，或让 Agent 调整设置（如「取消之前锁定的素材，重新找几篇 AI/Agent 资料」「调成深度重构并重排」）…"
           className="w-full rounded-lg border border-border bg-background p-2.5 text-xs text-foreground outline-none focus:border-brand"
         />
 

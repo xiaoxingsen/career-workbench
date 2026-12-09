@@ -2270,6 +2270,16 @@ const FIELD_LABELS: ReadonlyArray<readonly [string, string]> = [
   ['phone', '电话'],
   ['location', '住址'],
   ['jobIntention', '求职意向'],
+  ['age', '年龄'],
+  ['gender', '性别'],
+  ['yearsOfExperience', '工作年限'],
+  ['educationLevel', '学历'],
+  ['hometown', '籍贯'],
+  ['wechat', '微信'],
+  ['website', '个人网站'],
+  ['politicalStatus', '政治面貌'],
+  ['ethnicity', '民族'],
+  ['maritalStatus', '婚姻状况'],
 ];
 
 /** `邮箱：xk@example.com` → `xk@example.com`; a line without a label is itself. */
@@ -2386,11 +2396,23 @@ function syncOneSection(
     for (const [key, group] of FIELD_LABELS) {
       if (!(key in next)) continue;
       const pick = pickOfGroup(group, 'field');
-      if (!pick) continue;
       const wanted = String(next[key] ?? '').trim();
-      if (wanted === fieldValueOf(pick.text)) continue;
-      result.edits[pick.factId] = labelled(group, wanted);
-      result.synced += 1;
+      if (pick) {
+        if (wanted === fieldValueOf(pick.text)) continue;
+        result.edits[pick.factId] = labelled(group, wanted);
+        result.synced += 1;
+        continue;
+      }
+      if (key !== 'jobTitle' && wanted !== '' && wanted !== String(before[key] ?? '').trim()) {
+        result.added.push({
+          id: manualId('基本信息', group, labelled(group, wanted)),
+          section: '基本信息',
+          group,
+          kind: 'field',
+          text: labelled(group, wanted),
+        });
+        result.synced += 1;
+      }
     }
     return;
   }
@@ -2672,7 +2694,11 @@ export async function syncDraftEditsFromSections(
         (b) => b.id !== item.id && b.group === item.group && visible.has(b.text.trim()),
       );
       if (hasChild || visible.has(item.text.trim())) addedById.set(item.id, item);
-    } else if (visible.has(item.text.trim()) || result.added.some((next) => next.id === item.id)) {
+    } else if (
+      (item.kind === 'field' && visible.has(fieldValueOf(item.text))) ||
+      visible.has(item.text.trim()) ||
+      result.added.some((next) => next.id === item.id)
+    ) {
       addedById.set(item.id, item);
     }
   }
@@ -3424,31 +3450,62 @@ export async function exportMasterResume(
 // ───────────── interactive resume agent session & snapshot persistence ─────────────
 
 /**
- * Updates ONLY `overrides.agentSession` for read-only Q&A turns or session preferences.
- * Never touches `resume_sections`, `picks`, `facts`, or editor `revision`.
+ * Atomically updates `overrides.agentSession` (and optional `holisticPlan` metadata patch like newly
+ * re-selected `selectedMaterials`) inside one synchronous SQLite transaction without touching `edits`,
+ * `added`, `resume_sections`, or incrementing editor `revision`.
  */
 export async function saveDraftAgentSessionOnly(
   userId: string,
   draftId: string,
   agentSession: ResumeAgentSession,
+  holisticPlanPatch?: Partial<Record<'selectedMaterials' | 'synthesisScaleId', unknown>>,
 ): Promise<NonNullable<Awaited<ReturnType<typeof getDraft>>>> {
   await dbReady;
-  const current = await getDraft(userId, draftId);
-  if (!current) throw new Error('稿件不存在');
   const cappedSession: ResumeAgentSession = {
     ...agentSession,
     snapshots: (agentSession.snapshots ?? []).slice(-15),
     updatedAt: new Date().toISOString(),
   };
-  const nextOverrides: Overrides = {
-    ...current.overrides,
-    agentSession: cappedSession,
-  };
-  await db
-    .update(careerDrafts)
-    .set({ overrides: nextOverrides, updatedAt: new Date() })
-    .where(and(eq(careerDrafts.id, current.id), eq(careerDrafts.userId, userId)))
-    .run();
+
+  const found = db.transaction((tx: {
+    select: typeof db.select;
+    update: typeof db.update;
+  }) => {
+    const rows = tx
+      .select()
+      .from(careerDrafts)
+      .where(and(eq(careerDrafts.id, draftId), eq(careerDrafts.userId, userId)))
+      .limit(1)
+      .all();
+    const row = rows[0];
+    if (!row) return false;
+    const latestOverrides = (row.overrides ?? {}) as Overrides;
+    const nextPlan =
+      holisticPlanPatch && latestOverrides.holisticPlan
+        ? {
+            ...latestOverrides.holisticPlan,
+            ...(holisticPlanPatch.selectedMaterials !== undefined
+              ? { selectedMaterials: holisticPlanPatch.selectedMaterials as HolisticPlanSnapshot['selectedMaterials'] }
+              : {}),
+            ...(holisticPlanPatch.synthesisScaleId !== undefined
+              ? { synthesisScaleId: holisticPlanPatch.synthesisScaleId as SynthesisScaleId }
+              : {}),
+          }
+        : latestOverrides.holisticPlan;
+
+    const nextOverrides: Overrides = {
+      ...latestOverrides,
+      agentSession: cappedSession,
+      ...(nextPlan ? { holisticPlan: nextPlan } : {}),
+    };
+    tx.update(careerDrafts)
+      .set({ overrides: nextOverrides, updatedAt: new Date() })
+      .where(and(eq(careerDrafts.id, draftId), eq(careerDrafts.userId, userId)))
+      .run();
+    return true;
+  });
+
+  if (!found) throw new Error('稿件不存在');
   const updated = await getDraft(userId, draftId);
   if (!updated) throw new Error('读取更新后的草稿失败');
   return updated;

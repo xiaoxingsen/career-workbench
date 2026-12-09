@@ -48,6 +48,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       disabledSkillIds?: unknown;
       synthesisScaleId?: unknown;
       customSynthesisStrategy?: unknown;
+      customSynthesisStrategies?: unknown;
       pinnedMaterialIds?: unknown;
       expectedRevision?: unknown;
       allowLocalFallback?: unknown;
@@ -81,6 +82,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       typeof (body.customSynthesisStrategy as Record<string, unknown>).workPolicyPrompt === 'string'
         ? (body.customSynthesisStrategy as SynthesisStrategyDefinition)
         : undefined;
+    const customSynthesisStrategies = Array.isArray(body.customSynthesisStrategies)
+      ? body.customSynthesisStrategies.filter(
+          (x): x is SynthesisStrategyDefinition =>
+            Boolean(x && typeof x === 'object' && typeof (x as Record<string, unknown>).id === 'string'),
+        )
+      : undefined;
     const pinnedMaterialIds = Array.isArray(body.pinnedMaterialIds)
       ? body.pinnedMaterialIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
       : undefined;
@@ -129,6 +136,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
               embeddingConfig,
               synthesisScaleId,
               customSynthesisStrategy,
+              customSynthesisStrategies,
               pinnedMaterialIds,
               expectedRevision,
               allowLocalFallback,

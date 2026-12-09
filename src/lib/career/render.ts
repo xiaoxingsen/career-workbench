@@ -136,10 +136,15 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string, ov
   const sections: ResumeSection[] = [];
 
   const age = fieldValue(picked, factOf, '年龄');
+  const gender = fieldValue(picked, factOf, '性别');
+  const yearsOfExperience = fieldValue(picked, factOf, '工作年限');
   const hometown = fieldValue(picked, factOf, '籍贯');
   const educationLevel = fieldValue(picked, factOf, '学历');
   const wechat = fieldValue(picked, factOf, '微信');
   const website = fieldValue(picked, factOf, '个人网站');
+  const politicalStatus = fieldValue(picked, factOf, '政治面貌');
+  const ethnicity = fieldValue(picked, factOf, '民族');
+  const maritalStatus = fieldValue(picked, factOf, '婚姻状况');
   sections.push({
     type: 'personal_info',
     title: SECTION_TITLES.personal_info,
@@ -152,10 +157,15 @@ export function buildSections(facts: Fact[], picks: Pick[], jobTitle: string, ov
       phone: fieldValue(picked, factOf, '电话'),
       location: fieldValue(picked, factOf, '住址'),
       ...(age ? { age } : {}),
+      ...(gender ? { gender } : {}),
+      ...(yearsOfExperience ? { yearsOfExperience } : {}),
       ...(hometown ? { hometown } : {}),
       ...(educationLevel ? { educationLevel } : {}),
       ...(wechat ? { wechat } : {}),
       ...(website ? { website } : {}),
+      ...(politicalStatus ? { politicalStatus } : {}),
+      ...(ethnicity ? { ethnicity } : {}),
+      ...(maritalStatus ? { maritalStatus } : {}),
     },
   });
 

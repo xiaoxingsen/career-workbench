@@ -844,6 +844,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             disabledSkillIds: storeState.disabledSkillIds,
             pinnedMaterialIds: activePinned,
             synthesisScaleId: activeScale,
+            customSynthesisStrategies: storeState.customSynthesisStrategies,
             ...(customStrategyObj ? { customSynthesisStrategy: customStrategyObj } : {}),
             expectedRevision: latestRevisionRef.current || undefined,
             allowLocalFallback: !hasModel(),
@@ -941,9 +942,27 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         }
 
         const completed = donePayload;
+        const prevScaleBeforeTurn = synthesisScaleIdRef.current;
+        const prevTemplateBeforeTurn = draft?.template;
+        const nextAgentSession = completed.draft.overrides?.agentSession;
+
+        if (nextAgentSession?.synthesisScaleId && nextAgentSession.synthesisScaleId !== prevScaleBeforeTurn) {
+          synthesisScaleIdRef.current = nextAgentSession.synthesisScaleId;
+          setSynthesisScaleId(nextAgentSession.synthesisScaleId);
+          if (!completed.mutatedResume && completed.draft.overrides?.holisticPlan) {
+            setScaleChangedPendingRecompose(true);
+          }
+        }
+        if (Array.isArray(nextAgentSession?.pinnedMaterialIds)) {
+          pinnedMaterialIdsRef.current = nextAgentSession.pinnedMaterialIds;
+          setPinnedMaterialIds(nextAgentSession.pinnedMaterialIds);
+        }
+
         setDraft(completed.draft);
         syncRevision(completed.draft.revision);
-        if (completed.mutatedResume) {
+
+        const templateChanged = Boolean(prevTemplateBeforeTurn && completed.draft.template !== prevTemplateBeforeTurn);
+        if (completed.mutatedResume || templateChanged) {
           setConflictSections(null);
           if (completed.resume) {
             setResume({ ...completed.resume, revision: completed.draft.revision });
@@ -955,8 +974,15 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
               setResume({ ...refreshedResume, revision: completed.draft.revision });
             }
           }
+        }
+        if (completed.mutatedResume) {
           toast.success(
             `✍️ 已按指令更新：${(completed.message.changedScopes ?? ['简历内容']).join('、')}`,
+          );
+          emitSummaryRefresh();
+        } else if (completed.message.settingsChanged?.length) {
+          toast.success(
+            `⚙️ Agent 已调整设置：${completed.message.settingsChanged.join(' · ')}`,
           );
           emitSummaryRefresh();
         }
@@ -1700,7 +1726,7 @@ function InlineResumeSectionEditor({
 }) {
   const [localSections, setLocalSections] = useState<ResumeSection[]>(sections);
   const [dirty, setDirty] = useState(false);
-  const [personalInfoExpanded, setPersonalInfoExpanded] = useState(false);
+  const [morePersonalFieldsExpanded, setMorePersonalFieldsExpanded] = useState(false);
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
   const onSectionsChangeRef = useRef(onSectionsChange);
@@ -1764,7 +1790,7 @@ function InlineResumeSectionEditor({
         <div>
           <span className="font-semibold text-foreground">在线直接精修内容</span>
           <span className="ml-2 text-[11px] text-muted-foreground">
-            与下方预览 1:1 实时同步（含教育要点、荣誉奖项与全部自定义板块）；硬锚点锁定防篡改
+            支持手动编辑全部板块（含个人信息、教育要点、荣誉奖项与自定义板块）并与下方预览 1:1 实时同步；AI 改稿时仍自动保护核心经历锚点
           </span>
         </div>
         <Button
@@ -1797,116 +1823,230 @@ function InlineResumeSectionEditor({
           .map((sec) => {
             if (sec.type === 'personal_info') {
               const info = (sec.content ?? {}) as PersonalInfoContent;
-              const summaryLine = [info.fullName, info.jobTitle, info.email, info.phone]
-                .filter(Boolean)
-                .join(' · ');
+              const hasExtraFilled = Boolean(
+                info.age ||
+                  info.gender ||
+                  info.yearsOfExperience ||
+                  info.educationLevel ||
+                  info.hometown ||
+                  info.website ||
+                  info.politicalStatus,
+              );
               return (
                 <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Lock className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
                       <span className="font-semibold text-foreground">{sec.title || '个人信息'}</span>
-                      <span className="text-[11px] text-muted-foreground">{summaryLine}</span>
+                      <span className="text-[11px] text-muted-foreground">可直接修改并在下方实时预览</span>
                     </div>
                     <button
                       type="button"
-                      onClick={() => setPersonalInfoExpanded((v) => !v)}
+                      onClick={() => setMorePersonalFieldsExpanded((v) => !v)}
                       className="inline-flex items-center gap-0.5 text-[11px] text-sky-700 hover:underline dark:text-sky-300"
                     >
-                      {personalInfoExpanded ? (
+                      {morePersonalFieldsExpanded ? (
                         <>
-                          收起 <ChevronUp className="h-3 w-3" />
+                          收起更多字段 <ChevronUp className="h-3 w-3" />
                         </>
                       ) : (
                         <>
-                          调整联系方式/岗位抬头 <ChevronDown className="h-3 w-3" />
+                          + 更多个人字段{hasExtraFilled ? '（已填部分）' : ''} <ChevronDown className="h-3 w-3" />
                         </>
                       )}
                     </button>
                   </div>
-                  {personalInfoExpanded && (
-                    <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-muted-foreground">姓名</span>
+                      <input
+                        type="text"
+                        value={info.fullName ?? ''}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => ({
+                            ...s,
+                            content: { ...(s.content as PersonalInfoContent), fullName: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-muted-foreground">求职岗位抬头</span>
+                      <input
+                        type="text"
+                        value={info.jobTitle ?? ''}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => ({
+                            ...s,
+                            content: { ...(s.content as PersonalInfoContent), jobTitle: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-muted-foreground">手机 / 电话</span>
+                      <input
+                        type="text"
+                        value={info.phone ?? ''}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => ({
+                            ...s,
+                            content: { ...(s.content as PersonalInfoContent), phone: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-muted-foreground">邮箱</span>
+                      <input
+                        type="text"
+                        value={info.email ?? ''}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => ({
+                            ...s,
+                            content: { ...(s.content as PersonalInfoContent), email: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-muted-foreground">所在城市/住址</span>
+                      <input
+                        type="text"
+                        value={info.location ?? ''}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => ({
+                            ...s,
+                            content: { ...(s.content as PersonalInfoContent), location: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-muted-foreground">微信</span>
+                      <input
+                        type="text"
+                        value={info.wechat ?? ''}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => ({
+                            ...s,
+                            content: { ...(s.content as PersonalInfoContent), wechat: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                      />
+                    </label>
+                  </div>
+
+                  {morePersonalFieldsExpanded && (
+                    <div className="grid grid-cols-1 gap-2 border-t border-border/50 pt-2 sm:grid-cols-3">
                       <label className="space-y-0.5">
-                        <span className="inline-flex items-center gap-1 text-[10px] text-muted-foreground">
-                          <Lock className="h-2.5 w-2.5" /> 姓名（硬锚点锁定）
-                        </span>
+                        <span className="text-[10px] text-muted-foreground">年龄</span>
                         <input
                           type="text"
-                          value={info.fullName ?? ''}
-                          disabled
-                          className="w-full rounded border border-border bg-muted px-2 py-1 text-xs text-muted-foreground"
-                        />
-                      </label>
-                      <label className="space-y-0.5">
-                        <span className="text-[10px] text-muted-foreground">求职岗位抬头</span>
-                        <input
-                          type="text"
-                          value={info.jobTitle ?? ''}
+                          value={info.age ?? ''}
                           onChange={(e) =>
                             mutateSection(sec.id, (s) => ({
                               ...s,
-                              content: { ...(s.content as PersonalInfoContent), jobTitle: e.target.value },
+                              content: { ...(s.content as PersonalInfoContent), age: e.target.value },
                             }))
                           }
                           className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
                         />
                       </label>
                       <label className="space-y-0.5">
-                        <span className="text-[10px] text-muted-foreground">邮箱</span>
+                        <span className="text-[10px] text-muted-foreground">性别</span>
                         <input
                           type="text"
-                          value={info.email ?? ''}
+                          value={info.gender ?? ''}
                           onChange={(e) =>
                             mutateSection(sec.id, (s) => ({
                               ...s,
-                              content: { ...(s.content as PersonalInfoContent), email: e.target.value },
+                              content: { ...(s.content as PersonalInfoContent), gender: e.target.value },
                             }))
                           }
                           className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
                         />
                       </label>
                       <label className="space-y-0.5">
-                        <span className="text-[10px] text-muted-foreground">电话</span>
+                        <span className="text-[10px] text-muted-foreground">工作年限</span>
                         <input
                           type="text"
-                          value={info.phone ?? ''}
-                          onChange={(e) =>
-                            mutateSection(sec.id, (s) => ({
-                              ...s,
-                              content: { ...(s.content as PersonalInfoContent), phone: e.target.value },
-                            }))
-                          }
-                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
-                        />
-                      </label>
-                      <label className="space-y-0.5">
-                        <span className="text-[10px] text-muted-foreground">所在城市/住址</span>
-                        <input
-                          type="text"
-                          value={info.location ?? ''}
-                          onChange={(e) =>
-                            mutateSection(sec.id, (s) => ({
-                              ...s,
-                              content: { ...(s.content as PersonalInfoContent), location: e.target.value },
-                            }))
-                          }
-                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
-                        />
-                      </label>
-                      <label className="space-y-0.5">
-                        <span className="text-[10px] text-muted-foreground">微信 / 个人链接</span>
-                        <input
-                          type="text"
-                          value={info.wechat ?? info.website ?? ''}
+                          value={info.yearsOfExperience ?? ''}
                           onChange={(e) =>
                             mutateSection(sec.id, (s) => ({
                               ...s,
                               content: {
                                 ...(s.content as PersonalInfoContent),
-                                ...(info.website !== undefined && info.wechat === undefined
-                                  ? { website: e.target.value }
-                                  : { wechat: e.target.value }),
+                                yearsOfExperience: e.target.value,
                               },
+                            }))
+                          }
+                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-[10px] text-muted-foreground">学历</span>
+                        <input
+                          type="text"
+                          value={info.educationLevel ?? ''}
+                          onChange={(e) =>
+                            mutateSection(sec.id, (s) => ({
+                              ...s,
+                              content: {
+                                ...(s.content as PersonalInfoContent),
+                                educationLevel: e.target.value,
+                              },
+                            }))
+                          }
+                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-[10px] text-muted-foreground">籍贯</span>
+                        <input
+                          type="text"
+                          value={info.hometown ?? ''}
+                          onChange={(e) =>
+                            mutateSection(sec.id, (s) => ({
+                              ...s,
+                              content: { ...(s.content as PersonalInfoContent), hometown: e.target.value },
+                            }))
+                          }
+                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-[10px] text-muted-foreground">政治面貌</span>
+                        <input
+                          type="text"
+                          value={info.politicalStatus ?? ''}
+                          onChange={(e) =>
+                            mutateSection(sec.id, (s) => ({
+                              ...s,
+                              content: {
+                                ...(s.content as PersonalInfoContent),
+                                politicalStatus: e.target.value,
+                              },
+                            }))
+                          }
+                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                        />
+                      </label>
+                      <label className="space-y-0.5 sm:col-span-3">
+                        <span className="text-[10px] text-muted-foreground">个人网站 / 作品集链接</span>
+                        <input
+                          type="text"
+                          value={info.website ?? ''}
+                          onChange={(e) =>
+                            mutateSection(sec.id, (s) => ({
+                              ...s,
+                              content: { ...(s.content as PersonalInfoContent), website: e.target.value },
                             }))
                           }
                           className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
