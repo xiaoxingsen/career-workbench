@@ -2440,6 +2440,105 @@ function syncOneSection(
     return;
   }
 
+  // Custom sections (e.g. 荣誉奖项, 项目说明): body text lives in `item.description`,
+  // and item.id may be a synthetic `custom-0` when a group had only bullets and no header fact.
+  if (section.type === 'custom' && Array.isArray(next.items)) {
+    const previousItems = Array.isArray(before.items) ? (before.items as Array<Record<string, unknown>>) : [];
+    const nextItems = next.items as Array<Record<string, unknown>>;
+    const sectionPicks = picks.filter((pick) => facts.get(pick.factId)?.section === title);
+    const availableGroups = [
+      ...new Set(sectionPicks.map((pick) => facts.get(pick.factId)?.group ?? '').filter(Boolean)),
+    ];
+
+    if (section.visible === false || nextItems.length === 0) {
+      for (const pick of sectionPicks) {
+        result.removed.add(pick.factId);
+      }
+      if (sectionPicks.length > 0 || previousItems.length > 0) result.synced += 1;
+      return;
+    }
+
+    const keptGroups = new Set<string>();
+    nextItems.forEach((raw, idx) => {
+      if (!isRecord(raw)) return;
+      const headingId = typeof raw.id === 'string' ? raw.id : '';
+      const heading = headingId ? facts.get(headingId) : undefined;
+      const beforeItem =
+        previousItems.find((item) => headingId && String(item.id ?? '') === headingId) ??
+        previousItems[idx];
+      const rawTitle = String(raw.title ?? raw.name ?? '').trim();
+      const beforeTitle = beforeItem ? String(beforeItem.title ?? beforeItem.name ?? '').trim() : '';
+
+      const matchedGroup =
+        heading?.group ??
+        availableGroups.find(
+          (g) =>
+            !keptGroups.has(g) &&
+            ((beforeTitle && g === beforeTitle) || (rawTitle && g === rawTitle)),
+        ) ??
+        (beforeItem ? availableGroups[idx] : undefined) ??
+        (rawTitle || title);
+
+      keptGroups.add(matchedGroup);
+
+      if (heading && beforeItem && rawTitle !== beforeTitle) {
+        if (rawTitle) result.edits[heading.id] = rawTitle;
+        result.headingEdits[heading.id] = { title: rawTitle };
+        result.synced += 1;
+      }
+
+      const bullets = sectionPicks.filter((pick) => {
+        const fact = facts.get(pick.factId);
+        return fact?.group === matchedGroup && fact?.kind === 'bullet';
+      });
+      const descLines =
+        typeof raw.description === 'string'
+          ? raw.description
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean)
+          : [];
+      const hlLines = Array.isArray(raw.highlights)
+        ? raw.highlights.map((line) => String(line).trim()).filter(Boolean)
+        : [];
+      const nextLines = descLines.length > 0 ? descLines : hlLines;
+
+      const { pairs, onlyPrevious, onlyNext } = alignLines(
+        bullets.map((pick) => pick.text.trim()),
+        nextLines,
+      );
+      for (const [from, to] of pairs) {
+        if (bullets[from].text.trim() === nextLines[to]) continue;
+        result.edits[bullets[from].factId] = nextLines[to];
+        result.synced += 1;
+      }
+      for (const rmIdx of onlyPrevious) {
+        result.removed.add(bullets[rmIdx].factId);
+        result.synced += 1;
+      }
+      for (const addIdx of onlyNext) {
+        const text = nextLines[addIdx];
+        if (!text) continue;
+        result.added.push({
+          id: manualId(title, matchedGroup, text),
+          section: title,
+          group: matchedGroup,
+          text,
+        });
+        result.synced += 1;
+      }
+    });
+
+    for (const pick of sectionPicks) {
+      const fact = facts.get(pick.factId);
+      if (fact && !keptGroups.has(fact.group)) {
+        result.removed.add(pick.factId);
+        result.synced += 1;
+      }
+    }
+    return;
+  }
+
   // Entries: a heading line plus its bullets.
   const previousItems = Array.isArray(before.items) ? (before.items as Array<Record<string, unknown>>) : [];
   const nextItems = Array.isArray(next.items) ? (next.items as Array<Record<string, unknown>>) : [];
@@ -2551,8 +2650,13 @@ export async function syncDraftEditsFromSections(
   const visible = new Set<string>();
   const collect = (list: ResumeSection[]) => {
     for (const section of list) {
-      const content = section.content as { items?: Array<{ highlights?: unknown }> };
+      const content = section.content as { items?: Array<{ highlights?: unknown; description?: unknown }> };
       for (const item of content?.items ?? []) {
+        if (typeof item?.description === 'string') {
+          for (const line of item.description.split(/\r?\n/)) {
+            if (line.trim()) visible.add(line.trim());
+          }
+        }
         if (!Array.isArray(item?.highlights)) continue;
         for (const line of item.highlights) if (typeof line === 'string') visible.add(line.trim());
       }

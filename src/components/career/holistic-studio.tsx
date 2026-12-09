@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Download,
   Eye,
+  EyeOff,
   FileCheck2,
   FolderPlus,
   Loader2,
@@ -69,6 +70,11 @@ import type {
   SynthesisScaleId,
 } from '@/lib/career/types';
 import type {
+  CertificationsContent,
+  CustomContent,
+  EducationContent,
+  LanguagesContent,
+  PersonalInfoContent,
   ProjectsContent,
   Resume,
   ResumeSection,
@@ -376,9 +382,16 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [applyFinalId, setApplyFinalId] = useState<string | null>(null);
   const [promotedKeys, setPromotedKeys] = useState<Record<string, boolean>>({});
   const [conflictSections, setConflictSections] = useState<ResumeSection[] | null>(null);
+  const [livePreviewSections, setLivePreviewSections] = useState<ResumeSection[] | null>(null);
   const [refreshingSync, setRefreshingSync] = useState(false);
   const inlineDirtyRef = useRef(false);
+  const livePreviewSectionsRef = useRef<ResumeSection[] | null>(null);
   const prevActiveRef = useRef(active);
+
+  useEffect(() => {
+    setLivePreviewSections(null);
+    livePreviewSectionsRef.current = null;
+  }, [resume]);
 
   useEffect(() => {
     // Only keep a draft mounted in the background while a stream/AI run is actively executing.
@@ -1041,6 +1054,11 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     inlineDirtyRef.current = dirty;
   }, []);
 
+  const handleLiveSectionsChange = useCallback((nextSections: ResumeSection[]) => {
+    livePreviewSectionsRef.current = nextSections;
+    setLivePreviewSections(nextSections);
+  }, []);
+
   // Silently re-sync revision & remote state when switching back to this tab in keep-alive workspace
   useEffect(() => {
     const wasActive = prevActiveRef.current;
@@ -1088,8 +1106,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     nextSections: ResumeSection[],
     successMsg?: string,
     opts?: { forceLatest?: boolean },
-  ) => {
-    if (!resume || !draft) return;
+  ): Promise<boolean> => {
+    if (!resume || !draft) return false;
     setSavingSections(true);
     setError(null);
     const applySavedState = async (savedResume: Resume) => {
@@ -1098,6 +1116,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       setResume({ ...savedResume, revision: nextRev });
       syncRevision(nextRev);
       setConflictSections(null);
+      setLivePreviewSections(null);
+      livePreviewSectionsRef.current = null;
       const refreshedDraft = await request<DraftDetail>(`/api/career/drafts/${draft.id}`).catch(
         () => null,
       );
@@ -1116,6 +1136,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
         expectedRevision: revToSend,
       });
       await applySavedState(updated);
+      return true;
     } catch (err) {
       const status = (err as { status?: number })?.status;
       const rawMsg = err instanceof Error ? err.message : '保存修改失败';
@@ -1137,7 +1158,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
               expectedRevision: serverDraft.revision,
             });
             await applySavedState(retried);
-            return;
+            return true;
           }
 
           // Real concurrent content change on server: sync latest revision token & offer 1-click resolution
@@ -1148,7 +1169,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             '检测到后台刚更新过简历正文（如 AI 改写或其它操作）。你当前输入的文字仍保留在编辑框中，请选择「以我当前修改为准直接保存」或「加载最新稿件」。';
           setError(conflictMsg);
           toast.warning('检测到版本变动，请点击上方按钮确认保存方式');
-          return;
+          return false;
         } catch {
           // Fall through to showing error + reload action
         }
@@ -1156,8 +1177,26 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
       setError(rawMsg);
       toast.error(rawMsg);
+      return false;
     } finally {
       setSavingSections(false);
+    }
+  };
+
+  const ensureInlineEditsSaved = async (): Promise<boolean> => {
+    if (inlineDirtyRef.current && livePreviewSectionsRef.current) {
+      return await saveResumeSections(livePreviewSectionsRef.current, '已自动保存当前修改');
+    }
+    return true;
+  };
+
+  const handleExportDraft = async (format: 'pdf' | 'docx') => {
+    if (!draft) return;
+    if (!(await ensureInlineEditsSaved())) return;
+    try {
+      await downloadDraftResume(draft.resumeId, format);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : `导出 ${format.toUpperCase()} 失败`);
     }
   };
 
@@ -1185,6 +1224,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
   const runFinalize = async () => {
     if (!draft) return;
+    if (!(await ensureInlineEditsSaved())) return;
     setBusyKey('finalize');
     setError(null);
     try {
@@ -1243,6 +1283,10 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     customSynthesisStrategies,
   ).name.replace('（推荐）', '');
   const hasPendingScaleSwitch = Boolean(plan && appliedScaleId !== synthesisScaleId);
+  const previewResume = useMemo(
+    () => (resume ? { ...resume, sections: livePreviewSections ?? resume.sections } : null),
+    [resume, livePreviewSections],
+  );
 
   if (loading && !draft) {
     return (
@@ -1495,11 +1539,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
               <Button
                 size="xs"
                 variant="outline"
-                onClick={() =>
-                  void downloadDraftResume(draft.resumeId, 'pdf').catch((e) =>
-                    setError(e instanceof Error ? e.message : '导出 PDF 失败'),
-                  )
-                }
+                disabled={savingSections}
+                onClick={() => void handleExportDraft('pdf')}
               >
                 <Download className="mr-1 h-3 w-3" />
                 PDF
@@ -1507,11 +1548,8 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
               <Button
                 size="xs"
                 variant="outline"
-                onClick={() =>
-                  void downloadDraftResume(draft.resumeId, 'docx').catch((e) =>
-                    setError(e instanceof Error ? e.message : '导出 Word 失败'),
-                  )
-                }
+                disabled={savingSections}
+                onClick={() => void handleExportDraft('docx')}
               >
                 <Download className="mr-1 h-3 w-3" />
                 Word
@@ -1550,6 +1588,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                 promotedKeys={promotedKeys}
                 busyKey={busyKey}
                 onDirtyChange={handleInlineDirtyChange}
+                onSectionsChange={handleLiveSectionsChange}
                 onSave={(nextSections) =>
                   void saveResumeSections(nextSections, '已保存修改并同步实时预览')
                 }
@@ -1561,9 +1600,9 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
             {/* Live Visual Preview */}
             <div className="rounded-xl border border-border bg-zinc-100/80 p-3 dark:bg-zinc-900/60">
-              {resume ? (
+              {previewResume ? (
                 <div className="mx-auto w-full max-w-[794px] rounded bg-white shadow-sm">
-                  <ResumePreview resume={resume} />
+                  <ResumePreview resume={previewResume} />
                 </div>
               ) : (
                 <pre className="whitespace-pre-wrap rounded bg-white p-4 font-sans text-xs leading-6 text-zinc-900">
@@ -1640,6 +1679,7 @@ function InlineResumeSectionEditor({
   promotedKeys,
   busyKey,
   onDirtyChange,
+  onSectionsChange,
   onSave,
   onPromoteProject,
 }: {
@@ -1649,6 +1689,7 @@ function InlineResumeSectionEditor({
   promotedKeys: Record<string, boolean>;
   busyKey: string | null;
   onDirtyChange?: (dirty: boolean) => void;
+  onSectionsChange?: (nextSections: ResumeSection[]) => void;
   onSave: (nextSections: ResumeSection[]) => void;
   onPromoteProject: (
     key: string,
@@ -1659,8 +1700,11 @@ function InlineResumeSectionEditor({
 }) {
   const [localSections, setLocalSections] = useState<ResumeSection[]>(sections);
   const [dirty, setDirty] = useState(false);
+  const [personalInfoExpanded, setPersonalInfoExpanded] = useState(false);
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
+  const onSectionsChangeRef = useRef(onSectionsChange);
+  onSectionsChangeRef.current = onSectionsChange;
 
   useEffect(() => {
     setLocalSections(sections);
@@ -1668,11 +1712,51 @@ function InlineResumeSectionEditor({
     onDirtyChangeRef.current?.(false);
   }, [sections]);
 
-  const mutateSection = (sectionId: string, updater: (sec: ResumeSection) => ResumeSection) => {
-    setLocalSections((prev) => prev.map((s) => (s.id === sectionId ? updater(s) : s)));
+  const commitLocalSections = (next: ResumeSection[]) => {
+    setLocalSections(next);
     setDirty(true);
     onDirtyChangeRef.current?.(true);
+    onSectionsChangeRef.current?.(next);
   };
+
+  const mutateSection = (sectionId: string, updater: (sec: ResumeSection) => ResumeSection) => {
+    commitLocalSections(localSections.map((s) => (s.id === sectionId ? updater(s) : s)));
+  };
+
+  const toggleSectionVisibility = (sectionId: string, visible: boolean) => {
+    mutateSection(sectionId, (s) => ({ ...s, visible }));
+  };
+
+  const removeWholeSection = (sectionId: string) => {
+    commitLocalSections(localSections.filter((s) => s.id !== sectionId));
+  };
+
+  const hiddenSections = localSections.filter((s) => s.visible === false);
+
+  const renderSectionVisibilityActions = (sec: ResumeSection, allowDelete = false) => (
+    <div className="flex items-center gap-2">
+      <button
+        type="button"
+        onClick={() => toggleSectionVisibility(sec.id, false)}
+        className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+        title="从右侧预览和导出中隐藏此板块（可随时恢复）"
+      >
+        <EyeOff className="h-3 w-3" />
+        隐藏
+      </button>
+      {allowDelete && (
+        <button
+          type="button"
+          onClick={() => removeWholeSection(sec.id)}
+          className="inline-flex items-center gap-0.5 text-[11px] text-rose-600 hover:text-rose-700 dark:text-rose-400"
+          title="从当前简历稿件中彻底删除该板块"
+        >
+          <Trash2 className="h-3 w-3" />
+          删除板块
+        </button>
+      )}
+    </div>
+  );
 
   return (
     <div className="space-y-3 rounded-xl border border-border bg-background p-3.5 text-xs">
@@ -1680,7 +1764,7 @@ function InlineResumeSectionEditor({
         <div>
           <span className="font-semibold text-foreground">在线直接精修内容</span>
           <span className="ml-2 text-[11px] text-muted-foreground">
-            硬锚点（公司/时间/职位/教育）锁定，要点与项目经历可直接修改
+            与下方预览 1:1 实时同步（含教育要点、荣誉奖项与全部自定义板块）；硬锚点锁定防篡改
           </span>
         </div>
         <Button
@@ -1699,23 +1783,149 @@ function InlineResumeSectionEditor({
           ) : dirty ? (
             <>
               <Check className="mr-1 h-3 w-3" />
-              保存并刷新预览
+              保存修改到草稿（已实时预览）
             </>
           ) : (
-            '已同步最新预览'
+            '已保存最新修改'
           )}
         </Button>
       </div>
 
       <div className="space-y-3">
         {localSections
-          .filter((s) => s.visible !== false && s.type !== 'personal_info' && s.type !== 'education')
+          .filter((s) => s.visible !== false)
           .map((sec) => {
+            if (sec.type === 'personal_info') {
+              const info = (sec.content ?? {}) as PersonalInfoContent;
+              const summaryLine = [info.fullName, info.jobTitle, info.email, info.phone]
+                .filter(Boolean)
+                .join(' · ');
+              return (
+                <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Lock className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                      <span className="font-semibold text-foreground">{sec.title || '个人信息'}</span>
+                      <span className="text-[11px] text-muted-foreground">{summaryLine}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPersonalInfoExpanded((v) => !v)}
+                      className="inline-flex items-center gap-0.5 text-[11px] text-sky-700 hover:underline dark:text-sky-300"
+                    >
+                      {personalInfoExpanded ? (
+                        <>
+                          收起 <ChevronUp className="h-3 w-3" />
+                        </>
+                      ) : (
+                        <>
+                          调整联系方式/岗位抬头 <ChevronDown className="h-3 w-3" />
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  {personalInfoExpanded && (
+                    <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+                      <label className="space-y-0.5">
+                        <span className="inline-flex items-center gap-1 text-[10px] text-muted-foreground">
+                          <Lock className="h-2.5 w-2.5" /> 姓名（硬锚点锁定）
+                        </span>
+                        <input
+                          type="text"
+                          value={info.fullName ?? ''}
+                          disabled
+                          className="w-full rounded border border-border bg-muted px-2 py-1 text-xs text-muted-foreground"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-[10px] text-muted-foreground">求职岗位抬头</span>
+                        <input
+                          type="text"
+                          value={info.jobTitle ?? ''}
+                          onChange={(e) =>
+                            mutateSection(sec.id, (s) => ({
+                              ...s,
+                              content: { ...(s.content as PersonalInfoContent), jobTitle: e.target.value },
+                            }))
+                          }
+                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-[10px] text-muted-foreground">邮箱</span>
+                        <input
+                          type="text"
+                          value={info.email ?? ''}
+                          onChange={(e) =>
+                            mutateSection(sec.id, (s) => ({
+                              ...s,
+                              content: { ...(s.content as PersonalInfoContent), email: e.target.value },
+                            }))
+                          }
+                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-[10px] text-muted-foreground">电话</span>
+                        <input
+                          type="text"
+                          value={info.phone ?? ''}
+                          onChange={(e) =>
+                            mutateSection(sec.id, (s) => ({
+                              ...s,
+                              content: { ...(s.content as PersonalInfoContent), phone: e.target.value },
+                            }))
+                          }
+                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-[10px] text-muted-foreground">所在城市/住址</span>
+                        <input
+                          type="text"
+                          value={info.location ?? ''}
+                          onChange={(e) =>
+                            mutateSection(sec.id, (s) => ({
+                              ...s,
+                              content: { ...(s.content as PersonalInfoContent), location: e.target.value },
+                            }))
+                          }
+                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-[10px] text-muted-foreground">微信 / 个人链接</span>
+                        <input
+                          type="text"
+                          value={info.wechat ?? info.website ?? ''}
+                          onChange={(e) =>
+                            mutateSection(sec.id, (s) => ({
+                              ...s,
+                              content: {
+                                ...(s.content as PersonalInfoContent),
+                                ...(info.website !== undefined && info.wechat === undefined
+                                  ? { website: e.target.value }
+                                  : { wechat: e.target.value }),
+                              },
+                            }))
+                          }
+                          className="w-full rounded border border-border bg-card px-2 py-1 text-xs text-foreground"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
             if (sec.type === 'summary') {
               const content = sec.content as SummaryContent;
               return (
                 <div key={sec.id} className="space-y-1.5 rounded-lg border border-border/80 p-3">
-                  <div className="font-semibold text-foreground">{sec.title}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-foreground">{sec.title}</div>
+                    {renderSectionVisibilityActions(sec)}
+                  </div>
                   <textarea
                     rows={3}
                     value={content.text ?? ''}
@@ -1735,7 +1945,32 @@ function InlineResumeSectionEditor({
               const content = sec.content as SkillsContent;
               return (
                 <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 p-3">
-                  <div className="font-semibold text-foreground">{sec.title}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-foreground">{sec.title}</div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          mutateSection(sec.id, (s) => {
+                            const prev = (s.content as SkillsContent).categories ?? [];
+                            return {
+                              ...s,
+                              content: {
+                                categories: [
+                                  ...prev,
+                                  { id: `skill-cat-${Date.now()}`, name: '新增技能组', skills: [] },
+                                ],
+                              },
+                            };
+                          })
+                        }
+                        className="text-[11px] text-sky-700 hover:underline dark:text-sky-300"
+                      >
+                        + 新增类别
+                      </button>
+                      {renderSectionVisibilityActions(sec)}
+                    </div>
+                  </div>
                   {(content.categories ?? []).map((cat, cIdx) => (
                     <div key={cat.id || cIdx} className="flex flex-col gap-1 sm:flex-row sm:items-center">
                       <input
@@ -1775,6 +2010,19 @@ function InlineResumeSectionEditor({
                         placeholder="用顿号分隔技能"
                         className="flex-1 rounded border border-border bg-card px-2 py-1 text-foreground"
                       />
+                      <button
+                        type="button"
+                        aria-label="删除技能类别"
+                        onClick={() =>
+                          mutateSection(sec.id, (s) => {
+                            const prev = (s.content as SkillsContent).categories ?? [];
+                            return { ...s, content: { categories: prev.filter((_, idx) => idx !== cIdx) } };
+                          })
+                        }
+                        className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -1785,7 +2033,10 @@ function InlineResumeSectionEditor({
               const content = sec.content as WorkExperienceContent;
               return (
                 <div key={sec.id} className="space-y-2.5 rounded-lg border border-border/80 p-3">
-                  <div className="font-semibold text-foreground">{sec.title}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-foreground">{sec.title}</div>
+                    {renderSectionVisibilityActions(sec)}
+                  </div>
                   {(content.items ?? []).map((item, idx) => (
                     <div
                       key={item.id || idx}
@@ -1888,7 +2139,10 @@ function InlineResumeSectionEditor({
               const content = sec.content as ProjectsContent;
               return (
                 <div key={sec.id} className="space-y-2.5 rounded-lg border border-border/80 p-3">
-                  <div className="font-semibold text-foreground">{sec.title}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-foreground">{sec.title}</div>
+                    {renderSectionVisibilityActions(sec)}
+                  </div>
                   {(content.items ?? []).map((proj, pIdx) => {
                     const pKey = proj.id || `proj-${pIdx}`;
                     const period =
@@ -1971,6 +2225,23 @@ function InlineResumeSectionEditor({
                             >
                               + 要点
                             </button>
+                            <button
+                              type="button"
+                              aria-label="删除该项目经历"
+                              onClick={() =>
+                                mutateSection(sec.id, (s) => {
+                                  const items = (s.content as ProjectsContent).items ?? [];
+                                  return {
+                                    ...s,
+                                    content: { items: items.filter((_, i) => i !== pIdx) },
+                                  };
+                                })
+                              }
+                              className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                              title="删除该项目卡片"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
                           </div>
                         </div>
 
@@ -2037,8 +2308,370 @@ function InlineResumeSectionEditor({
               );
             }
 
-            return null;
+            if (sec.type === 'education') {
+              const content = sec.content as EducationContent;
+              return (
+                <div key={sec.id} className="space-y-2.5 rounded-lg border border-border/80 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-foreground">{sec.title || '教育背景'}</div>
+                    {renderSectionVisibilityActions(sec)}
+                  </div>
+                  {(content.items ?? []).map((edu, idx) => (
+                    <div
+                      key={edu.id || idx}
+                      className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1 font-semibold text-foreground">
+                          <Lock className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                          {[edu.degree, edu.field, edu.institution].filter(Boolean).join(' · ')}
+                          {edu.startDate
+                            ? ` (${edu.startDate} – ${edu.endDate || '至今'})`
+                            : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            mutateSection(sec.id, (s) => {
+                              const items = (s.content as EducationContent).items ?? [];
+                              return {
+                                ...s,
+                                content: {
+                                  items: items.map((ed, eIdx) =>
+                                    eIdx === idx
+                                      ? { ...ed, highlights: [...(ed.highlights ?? []), ''] }
+                                      : ed,
+                                  ),
+                                },
+                              };
+                            })
+                          }
+                          className="text-[11px] text-sky-700 hover:underline dark:text-sky-300"
+                        >
+                          + 新增补充说明
+                        </button>
+                      </div>
+                      {(edu.highlights ?? []).map((bullet, bIdx) => (
+                        <div key={bIdx} className="flex items-start gap-1.5">
+                          <textarea
+                            rows={2}
+                            value={bullet}
+                            onChange={(e) =>
+                              mutateSection(sec.id, (s) => {
+                                const items = (s.content as EducationContent).items ?? [];
+                                return {
+                                  ...s,
+                                  content: {
+                                    items: items.map((ed, eIdx) =>
+                                      eIdx === idx
+                                        ? {
+                                            ...ed,
+                                            highlights: (ed.highlights ?? []).map((b, i) =>
+                                              i === bIdx ? e.target.value : b,
+                                            ),
+                                          }
+                                        : ed,
+                                    ),
+                                  },
+                                };
+                              })
+                            }
+                            className="flex-1 rounded border border-border bg-card p-1.5 text-xs leading-5 text-foreground"
+                          />
+                          <button
+                            type="button"
+                            aria-label="删除教育说明"
+                            onClick={() =>
+                              mutateSection(sec.id, (s) => {
+                                const items = (s.content as EducationContent).items ?? [];
+                                return {
+                                  ...s,
+                                  content: {
+                                    items: items.map((ed, eIdx) =>
+                                      eIdx === idx
+                                        ? {
+                                            ...ed,
+                                            highlights: (ed.highlights ?? []).filter(
+                                              (_, i) => i !== bIdx,
+                                            ),
+                                          }
+                                        : ed,
+                                    ),
+                                  },
+                                };
+                              })
+                            }
+                            className="mt-1 rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              );
+            }
+
+            if (sec.type === 'certifications') {
+              const content = sec.content as CertificationsContent;
+              return (
+                <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-foreground">{sec.title}</div>
+                    {renderSectionVisibilityActions(sec, true)}
+                  </div>
+                  {(content.items ?? []).map((cert, idx) => (
+                    <div key={cert.id || idx} className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={cert.name}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => {
+                            const items = (s.content as CertificationsContent).items ?? [];
+                            return {
+                              ...s,
+                              content: {
+                                items: items.map((c, i) => (i === idx ? { ...c, name: e.target.value } : c)),
+                              },
+                            };
+                          })
+                        }
+                        placeholder="证书名称"
+                        className="min-w-[140px] flex-1 rounded border border-border bg-card px-2 py-1 text-foreground"
+                      />
+                      <input
+                        type="text"
+                        value={cert.issuer ?? ''}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => {
+                            const items = (s.content as CertificationsContent).items ?? [];
+                            return {
+                              ...s,
+                              content: {
+                                items: items.map((c, i) => (i === idx ? { ...c, issuer: e.target.value } : c)),
+                              },
+                            };
+                          })
+                        }
+                        placeholder="颁发机构"
+                        className="w-36 rounded border border-border bg-card px-2 py-1 text-foreground"
+                      />
+                      <button
+                        type="button"
+                        aria-label="删除证书"
+                        onClick={() =>
+                          mutateSection(sec.id, (s) => {
+                            const items = (s.content as CertificationsContent).items ?? [];
+                            return { ...s, content: { items: items.filter((_, i) => i !== idx) } };
+                          })
+                        }
+                        className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              );
+            }
+
+            if (sec.type === 'languages') {
+              const content = sec.content as LanguagesContent;
+              return (
+                <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-foreground">{sec.title}</div>
+                    {renderSectionVisibilityActions(sec, true)}
+                  </div>
+                  {(content.items ?? []).map((lang, idx) => (
+                    <div key={lang.id || idx} className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={lang.language}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => {
+                            const items = (s.content as LanguagesContent).items ?? [];
+                            return {
+                              ...s,
+                              content: {
+                                items: items.map((l, i) =>
+                                  i === idx ? { ...l, language: e.target.value } : l,
+                                ),
+                              },
+                            };
+                          })
+                        }
+                        placeholder="语种"
+                        className="w-32 rounded border border-border bg-card px-2 py-1 text-foreground"
+                      />
+                      <input
+                        type="text"
+                        value={lang.proficiency ?? ''}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => {
+                            const items = (s.content as LanguagesContent).items ?? [];
+                            return {
+                              ...s,
+                              content: {
+                                items: items.map((l, i) =>
+                                  i === idx ? { ...l, proficiency: e.target.value } : l,
+                                ),
+                              },
+                            };
+                          })
+                        }
+                        placeholder="熟练程度"
+                        className="flex-1 rounded border border-border bg-card px-2 py-1 text-foreground"
+                      />
+                      <button
+                        type="button"
+                        aria-label="删除语言"
+                        onClick={() =>
+                          mutateSection(sec.id, (s) => {
+                            const items = (s.content as LanguagesContent).items ?? [];
+                            return { ...s, content: { items: items.filter((_, i) => i !== idx) } };
+                          })
+                        }
+                        className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              );
+            }
+
+            // Custom sections (e.g., 荣誉奖项, 获奖经历, 科研经历, 项目说明, 等) + safe fallback
+            const customContent = (sec.content ?? {}) as CustomContent;
+            const customItems = Array.isArray(customContent.items) ? customContent.items : [];
+            return (
+              <div key={sec.id} className="space-y-2 rounded-lg border border-border/80 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-foreground">{sec.title}</div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        mutateSection(sec.id, (s) => {
+                          const prevItems = (s.content as CustomContent).items ?? [];
+                          return {
+                            ...s,
+                            content: {
+                              items: [
+                                ...prevItems,
+                                { id: `custom-item-${Date.now()}`, title: '新增条目', description: '' },
+                              ],
+                            },
+                          };
+                        })
+                      }
+                      className="text-[11px] text-sky-700 hover:underline dark:text-sky-300"
+                    >
+                      + 新增条目
+                    </button>
+                    {renderSectionVisibilityActions(sec, true)}
+                  </div>
+                </div>
+                {customItems.map((item, idx) => (
+                  <div
+                    key={item.id || idx}
+                    className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2.5"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={item.title ?? ''}
+                        onChange={(e) =>
+                          mutateSection(sec.id, (s) => {
+                            const prevItems = (s.content as CustomContent).items ?? [];
+                            return {
+                              ...s,
+                              content: {
+                                items: prevItems.map((it, i) =>
+                                  i === idx ? { ...it, title: e.target.value } : it,
+                                ),
+                              },
+                            };
+                          })
+                        }
+                        placeholder="条目标题"
+                        className="flex-1 rounded border border-border bg-card px-2 py-1 font-medium text-foreground"
+                      />
+                      <button
+                        type="button"
+                        aria-label="删除条目"
+                        onClick={() =>
+                          mutateSection(sec.id, (s) => {
+                            const prevItems = (s.content as CustomContent).items ?? [];
+                            return {
+                              ...s,
+                              content: { items: prevItems.filter((_, i) => i !== idx) },
+                            };
+                          })
+                        }
+                        className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                        title="删除此条"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={item.description ?? ''}
+                      onChange={(e) =>
+                        mutateSection(sec.id, (s) => {
+                          const prevItems = (s.content as CustomContent).items ?? [];
+                          return {
+                            ...s,
+                            content: {
+                              items: prevItems.map((it, i) =>
+                                i === idx ? { ...it, description: e.target.value } : it,
+                              ),
+                            },
+                          };
+                        })
+                      }
+                      placeholder="条目详细描述（换行代表多条内容）"
+                      className="w-full rounded border border-border bg-card p-1.5 text-xs leading-5 text-foreground"
+                    />
+                  </div>
+                ))}
+              </div>
+            );
           })}
+
+        {hiddenSections.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed border-border bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
+            <span>已隐藏板块（{hiddenSections.length} 个）：</span>
+            {hiddenSections.map((hs) => (
+              <span
+                key={hs.id}
+                className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-foreground"
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleSectionVisibility(hs.id, true)}
+                  className="hover:text-brand hover:underline"
+                  title="点击恢复显示"
+                >
+                  + 恢复「{hs.title}」
+                </button>
+                {hs.type !== 'personal_info' && hs.type !== 'education' && hs.type !== 'work_experience' && (
+                  <button
+                    type="button"
+                    onClick={() => removeWholeSection(hs.id)}
+                    className="ml-0.5 text-rose-600 hover:text-rose-700"
+                    title="彻底删除"
+                  >
+                    <Trash2 className="h-2.5 w-2.5" />
+                  </button>
+                )}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

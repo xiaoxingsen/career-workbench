@@ -52,6 +52,7 @@ import type { ResumeSection } from './render';
 import {
   createJob,
   generateDraft,
+  getDraft,
   saveEditorSections,
   updateDraftAgentPrefs,
 } from './service';
@@ -490,5 +491,132 @@ describe('v0.18.1: Revision conflict self-healing, atomic agent-prefs & clean-sl
     expect(passedPrompt).not.toContain('每天早晚手工勾兑银行回单旧表格');
     expect(passedPrompt).not.toContain('旧版Excel对账小工具');
     expect(passedPrompt).not.toContain('[建议核填量级');
+  });
+
+  it('4. 过滤文档噪声板块并保证定制板块（荣誉奖项/教育要点/删除自定义板块）编辑与预览 1:1 持久化同步', async () => {
+    await db.insert(careerMasterRevisions).values({
+      userId: TEST_USER_ID,
+      revision: 2,
+      facts: [
+        ...MASTER_FACTS,
+        {
+          id: 'fact-edu-hl',
+          section: '教育背景',
+          group: EDU_GROUP,
+          block: EDU_GROUP,
+          kind: 'bullet',
+          text: '主修课程：运筹学、软件工程与分布式系统',
+          tags: [],
+          confirmed: true,
+          delivery: 'live',
+          numbers: [],
+          sources: [{ file: 'master.md', location: 'L9' }],
+        },
+        {
+          id: 'fact-award-b',
+          section: '荣誉奖项',
+          group: '荣誉奖项',
+          block: '荣誉奖项',
+          kind: 'bullet',
+          text: '中国智能交通科创大赛全国前10',
+          tags: ['获奖'],
+          confirmed: true,
+          delivery: 'live',
+          numbers: [],
+          sources: [{ file: 'master.md', location: 'L10' }],
+        },
+        {
+          id: 'fact-noise-b',
+          section: '项目说明',
+          group: '基本信息｜验证结论',
+          block: '项目说明',
+          kind: 'bullet',
+          text: '本文件摘自《使用说明-V1.0.md》：84项单元测试全部通过。',
+          tags: [],
+          confirmed: true,
+          delivery: 'live',
+          numbers: [],
+          sources: [{ file: 'readme.md', location: 'L1' }],
+        },
+      ],
+      conflicts: [],
+      note: 'with awards and doc-meta noise',
+    });
+
+    const job = await createJob(TEST_USER_ID, {
+      company: '招银云创',
+      title: '清分系统产品经理',
+      jd: '负责清分规则与自动化对账体系建设。',
+    });
+    const { draft } = await generateDraft(TEST_USER_ID, job.id, {
+      pages: 0,
+      allowModel: false,
+      allowProvisional: true,
+    });
+
+    const composed = await composeTailoredResumeForDraft({
+      userId: TEST_USER_ID,
+      draftId: draft.id,
+      allowLocalFallback: true,
+    });
+
+    // 1. composeTailoredResumeForDraft 应保留真实「荣誉奖项」，自动过滤文档说明噪声「项目说明」
+    expect(composed.draft.previewText).toContain('中国智能交通科创大赛全国前10');
+    expect(composed.draft.previewText).not.toContain('使用说明-V1.0.md');
+    expect(composed.draft.overrides.removed).toContain('fact-noise-b');
+
+    // 2. 在线编辑器修改「荣誉奖项」description 与「教育背景」highlights，同时显式注入并删除「测试记录」自定义板块
+    const liveBefore = await resumeRepository.findById(composed.draft.resumeId);
+    const nextSections = (liveBefore!.sections as ResumeSection[]).map((sec) => {
+      if (sec.type === 'education') {
+        const items = ((sec.content as { items?: Array<Record<string, unknown>> })?.items ?? []).map(
+          (ed) => ({
+            ...ed,
+            highlights: ['主修课程：运筹优化与智能清分系统（已在线补充）'],
+          }),
+        );
+        return { ...sec, content: { items } };
+      }
+      if (sec.type === 'custom' && sec.title === '荣誉奖项') {
+        const items = ((sec.content as { items?: Array<Record<string, unknown>> })?.items ?? []).map(
+          (it) => ({
+            ...it,
+            description: '中国智能交通科创大赛全国前10\n2024 MathorCup 数学建模一等奖',
+          }),
+        );
+        return { ...sec, content: { items } };
+      }
+      return sec;
+    });
+
+    const saved = await saveEditorSections(
+      TEST_USER_ID,
+      composed.draft.resumeId,
+      nextSections as never,
+      composed.draft.revision,
+    );
+    expect(saved?.revision).toBe(composed.draft.revision + 1);
+
+    const afterSaveResume = await resumeRepository.findById(composed.draft.resumeId);
+    const savedSections = (afterSaveResume!.sections ?? []) as ResumeSection[];
+    const awardSec = savedSections.find((s) => s.type === 'custom' && s.title === '荣誉奖项');
+    expect(JSON.stringify(awardSec?.content)).toContain('MathorCup');
+    const eduSec = savedSections.find((s) => s.type === 'education');
+    expect(JSON.stringify(eduSec?.content)).toContain('已在线补充');
+
+    // 3. 删除「荣誉奖项」自定义板块并保存后，预览和 picks 都不再包含已删除板块内容
+    const withoutAward = (afterSaveResume!.sections as ResumeSection[]).filter(
+      (s) => !(s.type === 'custom' && s.title === '荣誉奖项'),
+    );
+    const savedDelete = await saveEditorSections(
+      TEST_USER_ID,
+      composed.draft.resumeId,
+      withoutAward as never,
+      saved!.revision,
+    );
+    expect(savedDelete?.revision).toBe(saved!.revision! + 1);
+    const draftAfterDelete = await getDraft(TEST_USER_ID, draft.id);
+    expect(draftAfterDelete?.overrides.removed).toContain('fact-award-b');
+    expect(draftAfterDelete?.previewText).not.toContain('MathorCup');
   });
 });

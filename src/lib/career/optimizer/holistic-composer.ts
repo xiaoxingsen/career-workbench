@@ -839,7 +839,8 @@ export async function composeTailoredResumeForDraft(
     }
   }
 
-  // Assemble Overrides cleanly (keep identity, education, and work/internship headers locked)
+  // Assemble Overrides cleanly (keep identity, education, and work/internship headers locked; exclude doc-meta noise sections)
+  const DOC_META_NOISE_SECTION = /^(?:项目说明|使用说明|文档说明|说明文档|验证结论|测试结论|测试记录|验收记录|更新日志|版本记录|备注|附录)$/;
   const pinned: string[] = [];
   const removed: string[] = [];
   const lockedWorkHeaderIds = new Set(workAnchors.map((w) => w.headerId));
@@ -854,6 +855,7 @@ export async function composeTailoredResumeForDraft(
       continue;
     }
     if (
+      DOC_META_NOISE_SECTION.test(f.section.trim()) ||
       f.section === '个人简介' ||
       f.section === '专业技能' ||
       f.section === '项目经历' ||
