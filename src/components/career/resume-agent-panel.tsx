@@ -60,6 +60,14 @@ import {
   type HolisticTelemetrySnapshot,
 } from '@/lib/career/optimizer/telemetry';
 import { checkModelVisionSupport } from '@/lib/career/optimizer/vision-support';
+import {
+  clampComposerTextareaPx,
+  clampDrawerHeightPx,
+  clampThreadSidebarPx,
+  DEFAULT_STUDIO_LAYOUT,
+  loadStudioLayoutPrefs,
+  saveStudioLayoutPrefs,
+} from '@/lib/career/studio-layout';
 import type {
   AgentDetectedIntent,
   AgentImageAttachment,
@@ -73,6 +81,7 @@ import type {
 } from '@/lib/career/types';
 import { useSettingsStore } from '@/stores/settings-store';
 import { HolisticTelemetryPanel, type HolisticStreamStage } from './holistic-telemetry-panel';
+import { ResizableSplitHandle } from './resizable-split-handle';
 
 type ActiveDrawer = 'none' | 'materials_provenance' | 'metrics' | 'snapshots' | 'jd';
 
@@ -280,6 +289,25 @@ export function ResumeAgentPanel({
   const [isNearBottom, setIsNearBottom] = useState(true);
   const [showScrollControls, setShowScrollControls] = useState(false);
 
+  const [threadSidebarPx, setThreadSidebarPx] = useState(DEFAULT_STUDIO_LAYOUT.threadSidebarPx);
+  const [drawerHeightPx, setDrawerHeightPx] = useState(DEFAULT_STUDIO_LAYOUT.drawerHeightPx);
+  const [composerTextareaPx, setComposerTextareaPx] = useState(
+    DEFAULT_STUDIO_LAYOUT.composerTextareaPx,
+  );
+  const threadSidebarPxRef = useRef(threadSidebarPx);
+  const drawerHeightPxRef = useRef(drawerHeightPx);
+  const composerTextareaPxRef = useRef(composerTextareaPx);
+  threadSidebarPxRef.current = threadSidebarPx;
+  drawerHeightPxRef.current = drawerHeightPx;
+  composerTextareaPxRef.current = composerTextareaPx;
+
+  useEffect(() => {
+    const prefs = loadStudioLayoutPrefs();
+    setThreadSidebarPx(prefs.threadSidebarPx);
+    setDrawerHeightPx(prefs.drawerHeightPx);
+    setComposerTextareaPx(prefs.composerTextareaPx);
+  }, []);
+
   const handleChatScroll = useCallback(() => {
     const el = chatScrollRef.current;
     if (!el) return;
@@ -481,10 +509,14 @@ export function ResumeAgentPanel({
   };
 
   return (
-    <aside className="relative flex h-[640px] min-h-0 overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xs lg:col-span-5 lg:h-full">
+    <aside className="relative flex h-[640px] w-full min-h-0 overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xs lg:h-full">
       {/* Left Multi-Conversation Thread Sidebar */}
       {sidebarOpen && (
-        <div className="flex w-44 shrink-0 flex-col border-r border-border bg-muted/20 text-xs">
+        <>
+          <div
+            style={{ width: `${threadSidebarPx}px` }}
+            className="flex shrink-0 flex-col bg-muted/20 text-xs"
+          >
           <div className="flex shrink-0 items-center justify-between gap-1 border-b border-border px-2.5 py-2">
             <span className="truncate font-semibold text-foreground">历史对话</span>
             <Button
@@ -584,6 +616,33 @@ export function ResumeAgentPanel({
             共 {Math.max(1, threads.length)} 个对话 · 共享当前简历
           </div>
         </div>
+        <ResizableSplitHandle
+          orientation="vertical"
+          ariaLabel="调节历史对话侧栏宽度"
+          title="左右拖拽调节历史对话侧栏宽度 · 双击恢复默认"
+          className="border-x border-border/70 bg-muted/20"
+          onDragDelta={(delta) =>
+            setThreadSidebarPx((prev) => {
+              const next = clampThreadSidebarPx(prev + delta);
+              threadSidebarPxRef.current = next;
+              return next;
+            })
+          }
+          onDragEnd={() => saveStudioLayoutPrefs({ threadSidebarPx: threadSidebarPxRef.current })}
+          onReset={() => {
+            const def = DEFAULT_STUDIO_LAYOUT.threadSidebarPx;
+            setThreadSidebarPx(def);
+            threadSidebarPxRef.current = def;
+            saveStudioLayoutPrefs({ threadSidebarPx: def });
+          }}
+          onStep={(dir) => {
+            const next = clampThreadSidebarPx(threadSidebarPxRef.current + dir * 16);
+            setThreadSidebarPx(next);
+            threadSidebarPxRef.current = next;
+            saveStudioLayoutPrefs({ threadSidebarPx: next });
+          }}
+        />
+        </>
       )}
 
       {/* Main Chat Column */}
@@ -828,9 +887,13 @@ export function ResumeAgentPanel({
           </div>
         </div>
 
-        {/* Bounded Collapsible Active Drawer Panel */}
+        {/* Bounded Collapsible & Resizable Active Drawer Panel */}
         {activeDrawer !== 'none' && (
-          <div className="cw-scroll max-h-56 shrink-0 space-y-2 overflow-y-auto border-b border-border bg-muted/20 p-3 text-xs">
+          <>
+            <div
+              style={{ height: `${drawerHeightPx}px` }}
+              className="cw-scroll shrink-0 space-y-2 overflow-y-auto bg-muted/20 p-3 text-xs"
+            >
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold text-foreground">
                 {activeDrawer === 'materials_provenance'
@@ -1103,6 +1166,33 @@ export function ResumeAgentPanel({
               </pre>
             )}
           </div>
+          <ResizableSplitHandle
+            orientation="horizontal"
+            ariaLabel="调节资料与出处抽屉高度"
+            title="上下拖拽调节上方抽屉展开高度 · 双击恢复默认"
+            className="border-y border-border bg-muted/15"
+            onDragDelta={(delta) =>
+              setDrawerHeightPx((prev) => {
+                const next = clampDrawerHeightPx(prev + delta);
+                drawerHeightPxRef.current = next;
+                return next;
+              })
+            }
+            onDragEnd={() => saveStudioLayoutPrefs({ drawerHeightPx: drawerHeightPxRef.current })}
+            onReset={() => {
+              const def = DEFAULT_STUDIO_LAYOUT.drawerHeightPx;
+              setDrawerHeightPx(def);
+              drawerHeightPxRef.current = def;
+              saveStudioLayoutPrefs({ drawerHeightPx: def });
+            }}
+            onStep={(dir) => {
+              const next = clampDrawerHeightPx(drawerHeightPxRef.current + dir * 24);
+              setDrawerHeightPx(next);
+              drawerHeightPxRef.current = next;
+              saveStudioLayoutPrefs({ drawerHeightPx: next });
+            }}
+          />
+          </>
         )}
 
         {/* Independent Conversation Stream Container */}
@@ -1478,7 +1568,37 @@ export function ResumeAgentPanel({
           )}
         </div>
 
-        {/* Compact Bottom Composer (Collapsible Skills + Multimodal Drop/Paste + Clean Input) */}
+        {/* Horizontal Splitter above Bottom Composer / Dialog Input */}
+        <ResizableSplitHandle
+          orientation="horizontal"
+          ariaLabel="调节输入框高度与对话历史区高度"
+          title="向上拖拽加高输入框（同时缩短上方历史流）· 双击恢复默认"
+          className="border-t border-border bg-muted/20"
+          onDragDelta={(delta) =>
+            setComposerTextareaPx((prev) => {
+              const next = clampComposerTextareaPx(prev - delta);
+              composerTextareaPxRef.current = next;
+              return next;
+            })
+          }
+          onDragEnd={() =>
+            saveStudioLayoutPrefs({ composerTextareaPx: composerTextareaPxRef.current })
+          }
+          onReset={() => {
+            const def = DEFAULT_STUDIO_LAYOUT.composerTextareaPx;
+            setComposerTextareaPx(def);
+            composerTextareaPxRef.current = def;
+            saveStudioLayoutPrefs({ composerTextareaPx: def });
+          }}
+          onStep={(dir) => {
+            const next = clampComposerTextareaPx(composerTextareaPxRef.current - dir * 16);
+            setComposerTextareaPx(next);
+            composerTextareaPxRef.current = next;
+            saveStudioLayoutPrefs({ composerTextareaPx: next });
+          }}
+        />
+
+        {/* Compact Bottom Composer (Collapsible Skills + Multimodal Drop/Paste + Resizable Input) */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -1486,7 +1606,7 @@ export function ResumeAgentPanel({
           }}
           onDragLeave={() => setDragActive(false)}
           onDrop={handleDrop}
-          className={`relative shrink-0 space-y-2 border-t border-border p-2.5 transition-colors ${
+          className={`relative shrink-0 space-y-2 p-2.5 transition-colors ${
             dragActive ? 'bg-sky-50/80 dark:bg-sky-950/30' : 'bg-muted/15'
           }`}
         >
@@ -1756,7 +1876,6 @@ export function ResumeAgentPanel({
 
           <textarea
             ref={inputRef}
-            rows={2}
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
             onPaste={handlePaste}
@@ -1766,12 +1885,13 @@ export function ResumeAgentPanel({
                 void handleSubmit();
               }
             }}
+            style={{ height: `${composerTextareaPx}px` }}
             placeholder={
               dragActive
                 ? '松开即可添加图片…'
-                : '追问出处、修改某段，或 Ctrl+V 粘贴/拖入 JD 或简历截图（视觉模型自动识别）…'
+                : '追问出处、修改某段，或 Ctrl+V 粘贴/拖入 JD 或简历截图（上方横条可拖拽拉高输入框）…'
             }
-            className="cw-scroll max-h-28 w-full rounded-lg border border-border bg-background p-2 text-xs text-foreground outline-none focus:border-brand"
+            className="cw-scroll w-full resize-none rounded-lg border border-border bg-background p-2 text-xs text-foreground outline-none focus:border-brand"
           />
 
           <div className="flex flex-wrap items-center justify-between gap-1.5">

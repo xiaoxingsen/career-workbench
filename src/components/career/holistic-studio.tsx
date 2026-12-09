@@ -1,5 +1,6 @@
 'use client';
 
+import type { CSSProperties } from 'react';
 import type { DraftPageProps } from './draft-page';
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -30,6 +31,7 @@ import { ResumePreview } from '@/components/preview/resume-preview';
 import { InterviewStarter } from './draft-editor';
 import { Notice } from './notice';
 import { QuickApplyModal } from './quick-apply-modal';
+import { ResizableSplitHandle } from './resizable-split-handle';
 import { ResumeAgentPanel, type PendingAgentUserMessage } from './resume-agent-panel';
 import { emitSummaryRefresh } from './use-dirty-guard';
 import {
@@ -49,6 +51,14 @@ import type {
 } from '@/lib/career/materials-types';
 import { type HolisticStreamStage } from './holistic-telemetry-panel';
 import { resolveSynthesisStrategy } from '@/lib/career/optimizer/synthesis-presets';
+import {
+  clampAgentPanePct,
+  clampSplitEditorPct,
+  DEFAULT_STUDIO_LAYOUT,
+  loadStudioLayoutPrefs,
+  saveStudioLayoutPrefs,
+  STUDIO_LAYOUT_PRESETS,
+} from '@/lib/career/studio-layout';
 import {
   loadCustomModelPricing,
   normalizePricingKey,
@@ -388,6 +398,29 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     return 'preview';
   });
   const [finalsDrawerOpen, setFinalsDrawerOpen] = useState(false);
+
+  // Draggable split layout proportions + focus presets (hydrated on client mount)
+  const [agentPanePct, setAgentPanePct] = useState(DEFAULT_STUDIO_LAYOUT.agentPanePct);
+  const [splitEditorPct, setSplitEditorPct] = useState(DEFAULT_STUDIO_LAYOUT.splitEditorPct);
+  const agentPanePctRef = useRef(agentPanePct);
+  const splitEditorPctRef = useRef(splitEditorPct);
+  agentPanePctRef.current = agentPanePct;
+  splitEditorPctRef.current = splitEditorPct;
+  const workbenchContainerRef = useRef<HTMLDivElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const prefs = loadStudioLayoutPrefs();
+    setAgentPanePct(prefs.agentPanePct);
+    setSplitEditorPct(prefs.splitEditorPct);
+  }, []);
+
+  const applyFocusPreset = useCallback((pct: number) => {
+    const next = clampAgentPanePct(pct);
+    setAgentPanePct(next);
+    agentPanePctRef.current = next;
+    saveStudioLayoutPrefs({ agentPanePct: next });
+  }, []);
   const [applyOpen, setApplyOpen] = useState(false);
   const [applyFinalId, setApplyFinalId] = useState<string | null>(null);
   const [promotedKeys, setPromotedKeys] = useState<Record<string, boolean>>({});
@@ -1465,6 +1498,31 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {/* 1-Click Co-Screen Proportion Presets */}
+            <div
+              className="hidden items-center rounded-lg border border-border bg-background p-0.5 text-[11px] lg:inline-flex"
+              title="快速调整左右分栏比例（也可拖拽中间分割条自由调整）"
+            >
+              {STUDIO_LAYOUT_PRESETS.map((preset) => {
+                const isMatched = Math.abs(agentPanePct - preset.agentPanePct) <= 2;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => applyFocusPreset(preset.agentPanePct)}
+                    title={preset.description}
+                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                      isMatched
+                        ? 'bg-foreground text-background'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+
             <Button
               size="xs"
               variant="outline"
@@ -1556,51 +1614,77 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       )}
       {notice && <Notice tone="ok">{notice}</Notice>}
 
-      {/* Two-Column Viewport-Locked Workbench */}
-      <div className="grid flex-1 min-h-0 grid-cols-1 gap-3 lg:grid-cols-12 lg:overflow-hidden">
+      {/* Two-Column Resizable Viewport-Locked Workbench */}
+      <div
+        ref={workbenchContainerRef}
+        style={{ '--cw-agent-pct': `${agentPanePct}%` } as CSSProperties}
+        className="flex flex-1 min-h-0 flex-col gap-3 lg:flex-row lg:gap-0 lg:overflow-hidden"
+      >
         {/* Left Column: Persistent Interactive Resume Agent Workbench */}
-        <ResumeAgentPanel
-          draft={draft}
-          job={job}
-          allMaterials={allMaterials}
-          pinnedMaterialIds={pinnedMaterialIds}
-          onChangePinnedMaterialIds={handleChangePinnedMaterialIds}
-          synthesisScaleId={synthesisScaleId}
-          onChangeSynthesisScaleId={handleChangeSynthesisScaleId}
-          scaleChangedPendingRecompose={scaleChangedPendingRecompose}
-          onDismissScalePrompt={() => setScaleChangedPendingRecompose(false)}
-          composing={composing}
-          agentRunning={agentRunning}
-          threadBusy={threadBusy}
-          rollingBackId={rollingBackId}
-          streamStage={composing || agentRunning ? streamStage : streamStage === 'idle' ? 'done' : streamStage}
-          stageMessage={stageMessage}
-          liveSectionHint={liveSectionHint}
-          elapsedMs={elapsedMs}
-          reasoningStream={reasoningStream}
-          outputStream={outputStream}
-          streamMaterials={streamMaterials}
-          liveTelemetry={liveTelemetry}
-          liveToolTraces={liveToolTraces}
-          liveIntent={liveIntent}
-          activeModelId={activeModelId}
-          activeBaseURL={activeBaseURL}
-          customRate={customRate}
-          onSaveCustomRate={handleSaveCustomRate}
-          onRunCompose={(opts) => void runCompose(opts)}
-          onSendAgentMessage={(msg, opts) => runAgentChat(msg, opts)}
-          pendingUserMessage={pendingAgentMsg}
-          onDismissPendingMessage={() => setPendingAgentMsg(null)}
-          onStopActiveRun={stopActiveRun}
-          onRollbackSnapshot={(sid) => void runRollbackSnapshot(sid)}
-          onCreateThread={() => runThreadAction({ action: 'create' })}
-          onSwitchThread={(tid) => runThreadAction({ action: 'switch', threadId: tid })}
-          onRenameThread={(tid, title) => runThreadAction({ action: 'rename', threadId: tid, title })}
-          onDeleteThread={(tid) => runThreadAction({ action: 'delete', threadId: tid })}
+        <div className="w-full min-w-0 shrink-0 lg:h-full lg:w-[var(--cw-agent-pct)]">
+          <ResumeAgentPanel
+            draft={draft}
+            job={job}
+            allMaterials={allMaterials}
+            pinnedMaterialIds={pinnedMaterialIds}
+            onChangePinnedMaterialIds={handleChangePinnedMaterialIds}
+            synthesisScaleId={synthesisScaleId}
+            onChangeSynthesisScaleId={handleChangeSynthesisScaleId}
+            scaleChangedPendingRecompose={scaleChangedPendingRecompose}
+            onDismissScalePrompt={() => setScaleChangedPendingRecompose(false)}
+            composing={composing}
+            agentRunning={agentRunning}
+            threadBusy={threadBusy}
+            rollingBackId={rollingBackId}
+            streamStage={composing || agentRunning ? streamStage : streamStage === 'idle' ? 'done' : streamStage}
+            stageMessage={stageMessage}
+            liveSectionHint={liveSectionHint}
+            elapsedMs={elapsedMs}
+            reasoningStream={reasoningStream}
+            outputStream={outputStream}
+            streamMaterials={streamMaterials}
+            liveTelemetry={liveTelemetry}
+            liveToolTraces={liveToolTraces}
+            liveIntent={liveIntent}
+            activeModelId={activeModelId}
+            activeBaseURL={activeBaseURL}
+            customRate={customRate}
+            onSaveCustomRate={handleSaveCustomRate}
+            onRunCompose={(opts) => void runCompose(opts)}
+            onSendAgentMessage={(msg, opts) => runAgentChat(msg, opts)}
+            pendingUserMessage={pendingAgentMsg}
+            onDismissPendingMessage={() => setPendingAgentMsg(null)}
+            onStopActiveRun={stopActiveRun}
+            onRollbackSnapshot={(sid) => void runRollbackSnapshot(sid)}
+            onCreateThread={() => runThreadAction({ action: 'create' })}
+            onSwitchThread={(tid) => runThreadAction({ action: 'switch', threadId: tid })}
+            onRenameThread={(tid, title) => runThreadAction({ action: 'rename', threadId: tid, title })}
+            onDeleteThread={(tid) => runThreadAction({ action: 'delete', threadId: tid })}
+          />
+        </div>
+
+        {/* Main Left <-> Right Draggable Splitter */}
+        <ResizableSplitHandle
+          orientation="vertical"
+          ariaLabel="调节 Agent 对话区与简历区宽度"
+          title="左右拖拽自由调整 Agent 对话与右侧简历比例 · 双击恢复均衡"
+          className="hidden lg:flex"
+          onDragDelta={(deltaPx) => {
+            const width = workbenchContainerRef.current?.getBoundingClientRect().width || 1200;
+            const deltaPct = (deltaPx / Math.max(320, width)) * 100;
+            setAgentPanePct((prev) => {
+              const next = clampAgentPanePct(prev + deltaPct);
+              agentPanePctRef.current = next;
+              return next;
+            });
+          }}
+          onDragEnd={() => saveStudioLayoutPrefs({ agentPanePct: agentPanePctRef.current })}
+          onReset={() => applyFocusPreset(DEFAULT_STUDIO_LAYOUT.agentPanePct)}
+          onStep={(dir) => applyFocusPreset(agentPanePctRef.current + dir * 3)}
         />
 
         {/* Right Column: Independent Scroll Modes (实时预览 / 在线直编 / 分屏对照) + Export & Apply */}
-        <section className="flex h-[680px] min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xs lg:col-span-7 lg:h-full">
+        <section className="flex h-[680px] min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xs lg:h-full">
           {/* Fixed Toolbar */}
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
             <div className="inline-flex rounded-lg border border-border bg-background p-0.5 text-xs">
@@ -1764,8 +1848,12 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
           {/* Independent Scroll Body */}
           {rightView === 'split' ? (
-            <div className="grid flex-1 min-h-0 grid-cols-1 divide-y divide-border overflow-hidden xl:grid-cols-2 xl:divide-x xl:divide-y-0">
-              <div className="cw-scroll h-full min-h-0 overflow-y-auto p-3">
+            <div
+              ref={splitContainerRef}
+              style={{ '--cw-split-pct': `${splitEditorPct}%` } as CSSProperties}
+              className="flex flex-1 min-h-0 flex-col overflow-hidden xl:flex-row"
+            >
+              <div className="cw-scroll h-[var(--cw-split-pct)] min-h-0 min-w-0 shrink-0 overflow-y-auto p-3 xl:h-full xl:w-[var(--cw-split-pct)]">
                 {resume && (
                   <InlineResumeSectionEditor
                     sections={resume.sections}
@@ -1784,7 +1872,66 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
                   />
                 )}
               </div>
-              <div className="cw-scroll h-full min-h-0 overflow-y-auto bg-zinc-100/80 p-3 dark:bg-zinc-900/60">
+
+              {/* Split Editor <-> Preview Handle (vertical on xl, horizontal below xl) */}
+              <ResizableSplitHandle
+                orientation="vertical"
+                ariaLabel="调节在线直编与实时预览宽度"
+                title="左右拖拽调整直编区与预览区宽度 · 双击恢复对半"
+                className="hidden border-x border-border bg-muted/20 xl:flex"
+                onDragDelta={(deltaPx) => {
+                  const width = splitContainerRef.current?.getBoundingClientRect().width || 800;
+                  const deltaPct = (deltaPx / Math.max(240, width)) * 100;
+                  setSplitEditorPct((prev) => {
+                    const next = clampSplitEditorPct(prev + deltaPct);
+                    splitEditorPctRef.current = next;
+                    return next;
+                  });
+                }}
+                onDragEnd={() => saveStudioLayoutPrefs({ splitEditorPct: splitEditorPctRef.current })}
+                onReset={() => {
+                  const def = DEFAULT_STUDIO_LAYOUT.splitEditorPct;
+                  setSplitEditorPct(def);
+                  splitEditorPctRef.current = def;
+                  saveStudioLayoutPrefs({ splitEditorPct: def });
+                }}
+                onStep={(dir) => {
+                  const next = clampSplitEditorPct(splitEditorPctRef.current + dir * 4);
+                  setSplitEditorPct(next);
+                  splitEditorPctRef.current = next;
+                  saveStudioLayoutPrefs({ splitEditorPct: next });
+                }}
+              />
+              <ResizableSplitHandle
+                orientation="horizontal"
+                ariaLabel="调节在线直编与实时预览高度"
+                title="上下拖拽调整直编区与预览区高度 · 双击恢复对半"
+                className="flex border-y border-border bg-muted/20 xl:hidden"
+                onDragDelta={(deltaPx) => {
+                  const height = splitContainerRef.current?.getBoundingClientRect().height || 600;
+                  const deltaPct = (deltaPx / Math.max(240, height)) * 100;
+                  setSplitEditorPct((prev) => {
+                    const next = clampSplitEditorPct(prev + deltaPct);
+                    splitEditorPctRef.current = next;
+                    return next;
+                  });
+                }}
+                onDragEnd={() => saveStudioLayoutPrefs({ splitEditorPct: splitEditorPctRef.current })}
+                onReset={() => {
+                  const def = DEFAULT_STUDIO_LAYOUT.splitEditorPct;
+                  setSplitEditorPct(def);
+                  splitEditorPctRef.current = def;
+                  saveStudioLayoutPrefs({ splitEditorPct: def });
+                }}
+                onStep={(dir) => {
+                  const next = clampSplitEditorPct(splitEditorPctRef.current + dir * 4);
+                  setSplitEditorPct(next);
+                  splitEditorPctRef.current = next;
+                  saveStudioLayoutPrefs({ splitEditorPct: next });
+                }}
+              />
+
+              <div className="cw-scroll min-h-0 min-w-0 flex-1 overflow-y-auto bg-zinc-100/80 p-3 dark:bg-zinc-900/60">
                 {previewResume ? (
                   <div className="mx-auto w-full max-w-[794px] rounded bg-white shadow-sm">
                     <ResumePreview resume={previewResume} />
