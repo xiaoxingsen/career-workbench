@@ -3466,7 +3466,9 @@ export async function saveDraftAgentSessionOnly(
   userId: string,
   draftId: string,
   agentSession: ResumeAgentSession,
-  holisticPlanPatch?: Partial<Record<'selectedMaterials' | 'synthesisScaleId', unknown>>,
+  holisticPlanPatch?: Partial<
+    Record<'selectedMaterials' | 'synthesisScaleId' | 'promptPackId' | 'promptPackName', unknown>
+  >,
 ): Promise<NonNullable<Awaited<ReturnType<typeof getDraft>>>> {
   await dbReady;
   const cappedSession: ResumeAgentSession = {
@@ -3498,6 +3500,12 @@ export async function saveDraftAgentSessionOnly(
             ...(holisticPlanPatch.synthesisScaleId !== undefined
               ? { synthesisScaleId: holisticPlanPatch.synthesisScaleId as SynthesisScaleId }
               : {}),
+            ...(holisticPlanPatch.promptPackId !== undefined
+              ? { promptPackId: String(holisticPlanPatch.promptPackId) }
+              : {}),
+            ...(holisticPlanPatch.promptPackName !== undefined
+              ? { promptPackName: String(holisticPlanPatch.promptPackName) }
+              : {}),
           }
         : latestOverrides.holisticPlan;
 
@@ -3528,6 +3536,7 @@ export async function updateDraftAgentPrefs(
   draftId: string,
   patch: {
     synthesisScaleId?: SynthesisScaleId;
+    promptPackId?: string;
     pinnedMaterialIds?: string[];
   },
 ): Promise<NonNullable<Awaited<ReturnType<typeof getDraft>>>> {
@@ -3550,6 +3559,10 @@ export async function updateDraftAgentPrefs(
       patch.synthesisScaleId !== undefined
         ? patch.synthesisScaleId
         : (prevSession?.synthesisScaleId ?? latestOverrides.holisticPlan?.synthesisScaleId ?? 'graft');
+    const nextPromptPackId =
+      patch.promptPackId !== undefined
+        ? patch.promptPackId
+        : (prevSession?.promptPackId ?? latestOverrides.initialContext?.promptPackId ?? 'auto');
     const nextPinned =
       patch.pinnedMaterialIds !== undefined
         ? patch.pinnedMaterialIds
@@ -3557,6 +3570,7 @@ export async function updateDraftAgentPrefs(
 
     const nextSession: ResumeAgentSession = {
       synthesisScaleId: nextScale,
+      ...(nextPromptPackId ? { promptPackId: nextPromptPackId } : {}),
       pinnedMaterialIds: nextPinned,
       ...(prevSession?.activeSnapshotId ? { activeSnapshotId: prevSession.activeSnapshotId } : {}),
       ...(prevSession?.activeThreadId ? { activeThreadId: prevSession.activeThreadId } : {}),

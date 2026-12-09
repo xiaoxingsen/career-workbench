@@ -51,6 +51,8 @@ import type {
 } from '@/lib/career/materials-types';
 import { type HolisticStreamStage } from './holistic-telemetry-panel';
 import { resolveSynthesisStrategy } from '@/lib/career/optimizer/synthesis-presets';
+import { recommendPromptPackKeyForJob } from '@/lib/career/optimizer/pm-rubric';
+import type { PromptPackView } from '@/lib/career/optimizer/types';
 import {
   clampAgentPanePct,
   clampSplitEditorPct,
@@ -362,6 +364,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [resume, setResume] = useState<Resume | null>(null);
   const [finals, setFinals] = useState<FinalRecord[]>([]);
   const [allMaterials, setAllMaterials] = useState<ReferenceMaterialView[]>([]);
+  const [promptPacks, setPromptPacks] = useState<PromptPackView[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [composing, setComposing] = useState(false);
@@ -377,6 +380,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   const [synthesisScaleId, setSynthesisScaleId] = useState<SynthesisScaleId>(
     defaultSynthesisScaleId || 'graft',
   );
+  const [promptPackId, setPromptPackId] = useState<string>('auto');
   const [scaleChangedPendingRecompose, setScaleChangedPendingRecompose] = useState(false);
   const [agentRunning, setAgentRunning] = useState(false);
   const [threadBusy, setThreadBusy] = useState(false);
@@ -387,8 +391,10 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
   const pinnedMaterialIdsRef = useRef<string[]>(pinnedMaterialIds);
   const synthesisScaleIdRef = useRef<SynthesisScaleId>(synthesisScaleId);
+  const promptPackIdRef = useRef<string>(promptPackId);
   pinnedMaterialIdsRef.current = pinnedMaterialIds;
   synthesisScaleIdRef.current = synthesisScaleId;
+  promptPackIdRef.current = promptPackId;
 
   // Right editor / preview control (3 modes: preview | edit | split)
   const [rightView, setRightView] = useState<'preview' | 'edit' | 'split'>(() => {
@@ -514,11 +520,12 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       setDraft(loadedDraft);
       latestRevisionRef.current = loadedDraft.revision;
 
-      const [loadedJob, loadedResume, loadedFinals, matRes] = await Promise.all([
+      const [loadedJob, loadedResume, loadedFinals, matRes, promptsRes] = await Promise.all([
         request<Job>(`/api/career/jobs/${loadedDraft.jobId}`).catch(() => null),
         request<Resume>(`/api/resume/${loadedDraft.resumeId}`).catch(() => null),
         request<FinalRecord[]>('/api/career/finals').catch(() => []),
         request<MaterialsListResponse>('/api/career/materials?limit=200').catch(() => null),
+        request<{ items?: PromptPackView[] }>('/api/career/prompts').catch(() => null),
       ]);
 
       setJob(loadedJob);
@@ -530,6 +537,9 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       );
       if (matRes?.items) {
         setAllMaterials(matRes.items);
+      }
+      if (Array.isArray(promptsRes?.items)) {
+        setPromptPacks(promptsRes.items);
       }
 
       // Never pre-fill static pool items: empty pinnedMaterialIds enables full-pool JD recall!
@@ -545,6 +555,11 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
       if (savedScale) {
         setSynthesisScaleId(savedScale);
       }
+      const savedPackId =
+        savedSession?.promptPackId ??
+        loadedDraft.overrides?.initialContext?.promptPackId ??
+        'auto';
+      setPromptPackId(savedPackId || 'auto');
       setConflictSections(null);
       setPendingAgentMsg(null);
       setError(null);
@@ -573,7 +588,11 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
   }, [loadAll]);
 
   const persistAgentPrefs = useCallback(
-    async (patch: { synthesisScaleId?: SynthesisScaleId; pinnedMaterialIds?: string[] }) => {
+    async (patch: {
+      synthesisScaleId?: SynthesisScaleId;
+      pinnedMaterialIds?: string[];
+      promptPackId?: string;
+    }) => {
       try {
         const res = await post<{ draft: DraftDetail }>(`/api/career/drafts/${draftId}/agent-prefs`, patch);
         const latestSession = res?.draft?.overrides?.agentSession;
@@ -656,6 +675,36 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     [persistAgentPrefs],
   );
 
+  const handleChangePromptPackId = useCallback(
+    (nextPackId: string) => {
+      const normalized = nextPackId.trim() || 'auto';
+      promptPackIdRef.current = normalized;
+      setPromptPackId(normalized);
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              overrides: {
+                ...prev.overrides,
+                agentSession: {
+                  ...(prev.overrides.agentSession ?? {
+                    synthesisScaleId: synthesisScaleIdRef.current,
+                    pinnedMaterialIds: pinnedMaterialIdsRef.current,
+                    messages: [],
+                    snapshots: [],
+                    updatedAt: new Date().toISOString(),
+                  }),
+                  promptPackId: normalized,
+                },
+              },
+            }
+          : prev,
+      );
+      void persistAgentPrefs({ promptPackId: normalized });
+    },
+    [persistAgentPrefs],
+  );
+
   const runCompose = useCallback(
     async (opts?: {
       instruction?: string;
@@ -703,6 +752,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           body: JSON.stringify({
             pinnedMaterialIds: activePinned,
             synthesisScaleId: activeScale,
+            promptPackId: promptPackIdRef.current,
             ...(customStrategyObj ? { customSynthesisStrategy: customStrategyObj } : {}),
             ...(opts?.instruction?.trim()
               ? { customInstruction: opts.instruction.trim() }
@@ -916,6 +966,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             disabledSkillIds: storeState.disabledSkillIds,
             pinnedMaterialIds: activePinned,
             synthesisScaleId: activeScale,
+            promptPackId: promptPackIdRef.current,
             customSynthesisStrategies: storeState.customSynthesisStrategies,
             ...(customStrategyObj ? { customSynthesisStrategy: customStrategyObj } : {}),
             expectedRevision: latestRevisionRef.current || undefined,
@@ -1015,6 +1066,7 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
 
         const completed = donePayload;
         const prevScaleBeforeTurn = synthesisScaleIdRef.current;
+        const prevPackBeforeTurn = promptPackIdRef.current;
         const prevTemplateBeforeTurn = draft?.template;
         const nextAgentSession = completed.draft.overrides?.agentSession;
 
@@ -1024,6 +1076,10 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
           if (!completed.mutatedResume && completed.draft.overrides?.holisticPlan) {
             setScaleChangedPendingRecompose(true);
           }
+        }
+        if (nextAgentSession?.promptPackId && nextAgentSession.promptPackId !== prevPackBeforeTurn) {
+          promptPackIdRef.current = nextAgentSession.promptPackId;
+          setPromptPackId(nextAgentSession.promptPackId);
         }
         if (Array.isArray(nextAgentSession?.pinnedMaterialIds)) {
           pinnedMaterialIdsRef.current = nextAgentSession.pinnedMaterialIds;
@@ -1429,6 +1485,22 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
     customSynthesisStrategies,
   ).name.replace('（推荐）', '');
   const hasPendingScaleSwitch = Boolean(plan && appliedScaleId !== synthesisScaleId);
+  const recommendedStyle = recommendPromptPackKeyForJob({
+    title: job?.title || draft?.jobTitle,
+    company: job?.company || draft?.company,
+    jd: job?.jd,
+  });
+  const recommendedStyleKey = recommendedStyle.packKey;
+  const activeStyleLabel = (() => {
+    const resolvedKey = !promptPackId || promptPackId === 'auto' ? recommendedStyleKey : promptPackId;
+    const matched = promptPacks.find(
+      (p) => p.key === resolvedKey || p.id === resolvedKey,
+    );
+    const shortName = (matched?.name || plan?.promptPackName || resolvedKey)
+      .replace(/^PM｜/, '')
+      .trim();
+    return promptPackId === 'auto' || !promptPackId ? `自动·${shortName}` : shortName;
+  })();
   const previewResume = useMemo(
     () => (resume ? { ...resume, sections: livePreviewSections ?? resume.sections } : null),
     [resume, livePreviewSections],
@@ -1476,6 +1548,12 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             )}
             <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
               {plan ? `尺度：${appliedScaleName}` : `预设：${selectedScaleName}`}
+            </span>
+            <span
+              className="rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-800 dark:bg-violet-950/60 dark:text-violet-200"
+              title="当前岗位采用的 PM 简历文风（可在左侧工作台切换或由 Agent 对话自动切换）"
+            >
+              文风：{activeStyleLabel}
             </span>
             {hasPendingScaleSwitch && (
               <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200">
@@ -1630,6 +1708,9 @@ export function HolisticStudio({ draftId, active, onRetain }: DraftPageProps) {
             onChangePinnedMaterialIds={handleChangePinnedMaterialIds}
             synthesisScaleId={synthesisScaleId}
             onChangeSynthesisScaleId={handleChangeSynthesisScaleId}
+            promptPacks={promptPacks}
+            promptPackId={promptPackId}
+            onChangePromptPackId={handleChangePromptPackId}
             scaleChangedPendingRecompose={scaleChangedPendingRecompose}
             onDismissScalePrompt={() => setScaleChangedPendingRecompose(false)}
             composing={composing}

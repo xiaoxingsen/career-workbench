@@ -385,6 +385,7 @@ export interface SynthesisStrategyDefinition {
   name: string;
   shortLabel: string;
   description: string;
+  sourceRepo?: string;
   builtin?: boolean;
   /** When true, clean recomposes suppress verbatim original bullets & previous drafts so LLMs reconstruct from scratch. */
   ignoreOriginalBullets?: boolean;
@@ -450,6 +451,7 @@ export interface AgentSkillDefinition {
   shortLabel: string;
   icon: string;
   description: string;
+  sourceRepo?: string;
   builtin?: boolean;
   enabled?: boolean;
   executionPolicy: 'read_only' | 'mutate_allowed' | 'propose_first';
@@ -544,6 +546,7 @@ export interface ResumeAgentThread {
 
 export interface ResumeAgentSession {
   synthesisScaleId: SynthesisScaleId;
+  promptPackId?: string;
   pinnedMaterialIds: string[];
   activeSnapshotId?: string;
   activeThreadId?: string;
@@ -608,6 +611,8 @@ export interface HolisticPlanSnapshot {
   metricsToVerify: HolisticMetricCheckItem[];
   customInstruction?: string;
   synthesisScaleId?: SynthesisScaleId;
+  promptPackId?: string;
+  promptPackName?: string;
   provenance?: SectionProvenanceItem[];
   followUpSuggestions?: string[];
   telemetry?: HolisticTelemetrySnapshot;

@@ -13,12 +13,18 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const body = (await request.json().catch(() => ({}))) as {
       synthesisScaleId?: unknown;
+      promptPackId?: unknown;
       pinnedMaterialIds?: unknown;
     };
 
     const synthesisScaleId: SynthesisScaleId | undefined =
       typeof body.synthesisScaleId === 'string' && body.synthesisScaleId.trim()
         ? (body.synthesisScaleId.trim() as SynthesisScaleId)
+        : undefined;
+
+    const promptPackId =
+      typeof body.promptPackId === 'string' && body.promptPackId.trim()
+        ? body.promptPackId.trim().slice(0, 64)
         : undefined;
 
     const pinnedMaterialIds = Array.isArray(body.pinnedMaterialIds)
@@ -33,6 +39,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const updatedDraft = await updateDraftAgentPrefs(userId, id, {
       ...(synthesisScaleId !== undefined ? { synthesisScaleId } : {}),
+      ...(promptPackId !== undefined ? { promptPackId } : {}),
       ...(pinnedMaterialIds !== undefined ? { pinnedMaterialIds } : {}),
     });
 

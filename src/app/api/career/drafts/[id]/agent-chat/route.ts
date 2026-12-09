@@ -50,6 +50,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       customSkills?: unknown;
       disabledSkillIds?: unknown;
       synthesisScaleId?: unknown;
+      promptPackId?: unknown;
       customSynthesisStrategy?: unknown;
       customSynthesisStrategies?: unknown;
       pinnedMaterialIds?: unknown;
@@ -80,6 +81,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const synthesisScaleId =
       typeof body.synthesisScaleId === 'string' && body.synthesisScaleId.trim()
         ? (body.synthesisScaleId.trim() as SynthesisScaleId)
+        : undefined;
+    const promptPackId =
+      typeof body.promptPackId === 'string' && body.promptPackId.trim()
+        ? body.promptPackId.trim()
         : undefined;
     const customSynthesisStrategy =
       body.customSynthesisStrategy &&
@@ -143,6 +148,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
               disabledSkillIds,
               embeddingConfig,
               synthesisScaleId,
+              promptPackId,
               customSynthesisStrategy,
               customSynthesisStrategies,
               pinnedMaterialIds,
@@ -204,6 +210,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       disabledSkillIds,
       embeddingConfig,
       synthesisScaleId,
+      promptPackId,
       customSynthesisStrategy,
       pinnedMaterialIds,
       expectedRevision,

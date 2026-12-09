@@ -40,6 +40,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       materialIds?: unknown;
       pinnedMaterialIds?: unknown;
       synthesisScaleId?: unknown;
+      promptPackId?: unknown;
       customSynthesisStrategy?: unknown;
       customInstruction?: unknown;
       expectedRevision?: unknown;
@@ -61,6 +62,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const synthesisScaleId =
       typeof body.synthesisScaleId === 'string' && body.synthesisScaleId.trim()
         ? (body.synthesisScaleId.trim() as SynthesisScaleId)
+        : undefined;
+    const promptPackId =
+      typeof body.promptPackId === 'string' && body.promptPackId.trim()
+        ? body.promptPackId.trim()
         : undefined;
     const customSynthesisStrategy =
       body.customSynthesisStrategy &&
@@ -109,6 +114,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
               materialIds,
               pinnedMaterialIds,
               synthesisScaleId,
+              promptPackId,
               customSynthesisStrategy,
               embeddingConfig,
               customInstruction,
@@ -161,6 +167,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       materialIds,
       pinnedMaterialIds,
       synthesisScaleId,
+      promptPackId,
       customSynthesisStrategy,
       embeddingConfig,
       customInstruction,

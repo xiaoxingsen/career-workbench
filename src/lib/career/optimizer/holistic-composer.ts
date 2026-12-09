@@ -29,7 +29,10 @@ import { loadSelectedMaterials, searchMaterialsInPool } from './context';
 import { normalizeAgentSessionThreads, upsertThreadInSession } from './agent-threads';
 import { recordAiTrace } from './ai-trace-log';
 import { retrieveVaultRagChunks, type EmbeddingConfig } from './vault-rag';
-import { buildHolisticWritingStylePrompt, resolveEffectivePromptPack } from './prompts';
+import {
+  buildHolisticWritingStylePrompt,
+  resolvePromptPackForDraftJob,
+} from './prompts';
 import {
   cleanBulletText,
   parseJsonObjectRobust,
@@ -55,6 +58,7 @@ export interface ComposeTailoredResumeInput {
   materialIds?: string[];
   pinnedMaterialIds?: string[];
   synthesisScaleId?: SynthesisScaleId;
+  promptPackId?: string;
   customSynthesisStrategy?: SynthesisStrategyDefinition;
   embeddingConfig?: EmbeddingConfig;
   customInstruction?: string;
@@ -488,6 +492,18 @@ export async function composeTailoredResumeForDraft(
   let finalTelemetry: HolisticTelemetrySnapshot | undefined;
   let thinkingSummary: string | undefined;
 
+  const requestedPromptPackId =
+    input.promptPackId ??
+    current.overrides.agentSession?.promptPackId ??
+    current.overrides.initialContext?.promptPackId ??
+    'auto';
+  const resolvedPackRes = await resolvePromptPackForDraftJob(
+    input.userId,
+    job,
+    requestedPromptPackId,
+  );
+  const pack = resolvedPackRes.pack;
+
   if (!input.model) {
     if (!input.allowLocalFallback) {
       throw Object.assign(new Error('请先在右上角「设置」中配置 AI 模型密钥，再生成定制简历'), {
@@ -515,12 +531,17 @@ export async function composeTailoredResumeForDraft(
     });
   } else {
     usedModel = true;
-    const pack = await resolveEffectivePromptPack(input.userId);
     const guardPrompt = buildHolisticWritingStylePrompt(
       pack.writingGuard,
       activeStrategy.id,
       activeStrategy.ignoreOriginalBullets,
     );
+    const pmStyleDirective = [
+      `【当前岗位 PM 文风：${pack.name}${resolvedPackRes.autoMatched ? `（按JD自动匹配：${resolvedPackRes.matchReason}）` : ''}】`,
+      pack.effectiveStages.rewrite,
+    ]
+      .filter(Boolean)
+      .join('\n');
     const materialsContext = materials.map((m, idx) => ({
       index: idx + 1,
       id: m.id,
@@ -575,6 +596,7 @@ export async function composeTailoredResumeForDraft(
     const prompt = [
       `你是一位资深求职简历主笔 Agent，正在为候选人面向「${job.company} · ${job.title}」在拼接尺度【${activeStrategy.name}】下撰写整份高匹配定制简历，并输出选材溯源账本与后续微调建议。`,
       guardPrompt,
+      pmStyleDirective,
       reconstructChecklist,
       '必须严格遵守以下边界与规则：',
       `1. 【硬锚点锁死】基本信息、教育背景、以及每段工作/实习经历的「公司名称、岗位头衔、在职时间」100% 绝对锁死保留（不要修改或编造新公司名），你只需为每个传入的 anchorId 生成其名下工作要点（每段 3~5 条，使用「小标题：正文」结构）。`,
@@ -1017,6 +1039,8 @@ export async function composeTailoredResumeForDraft(
     selectedMaterials,
     metricsToVerify: composed.metricsToVerify,
     synthesisScaleId: activeStrategy.id,
+    promptPackId: pack.key,
+    promptPackName: pack.name,
     provenance: finalProvenance,
     followUpSuggestions,
     ...(input.customInstruction?.trim() ? { customInstruction: input.customInstruction.trim() } : {}),
@@ -1070,7 +1094,7 @@ export async function composeTailoredResumeForDraft(
     .join('\n');
 
   const briefingContent = [
-    `已按 **【${activeStrategy.name}】** 尺度为 **${job.company} · ${job.title}** 生成通盘定制简历（${selectedMaterials.length} 份高相关参考资料参与融合，锁定 ${workAnchors.length} 段真实在职公司与时间硬锚点）。`,
+    `已按 **【${activeStrategy.name}】** 尺度 · **【${pack.name}】**${resolvedPackRes.autoMatched ? '（按 JD 自动匹配）' : ''} 文风为 **${job.company} · ${job.title}** 生成通盘定制简历（${selectedMaterials.length} 份高相关参考资料参与融合，锁定 ${workAnchors.length} 段真实在职公司与时间硬锚点）。`,
     '',
     '**核心写作策略：**',
     ...composed.strategySummary.map((s) => `- ${s}`),
@@ -1114,6 +1138,7 @@ export async function composeTailoredResumeForDraft(
   const nextThreadMessages = [...(targetThread?.messages ?? prevSession?.messages ?? []), initialAssistantMessage];
   const baseSession: ResumeAgentSession = {
     synthesisScaleId: activeStrategy.id,
+    promptPackId: requestedPromptPackId,
     pinnedMaterialIds: pinnedIds,
     activeSnapshotId: snapshotId,
     ...(normalizedThreads.threads.length > 0 ? { threads: normalizedThreads.threads } : {}),

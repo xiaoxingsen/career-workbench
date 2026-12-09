@@ -574,8 +574,8 @@ describe('v0.18.0: Personal Vault Hybrid RAG, 3-way Auto Intent, 4-Layer Context
     expect(managed.formattedContext).toContain('【第 3 层 · 个人资料库 RAG 召回的高相关语义切片（共 1 段）】');
   });
 
-  it('4. 插件化 Agent Skill 系统：7 个内置预设 + 用户自定义扩展 + 只读 Skill 防改稿物理锁', async () => {
-    expect(BUILTIN_AGENT_SKILLS).toHaveLength(7);
+  it('4. 插件化 Agent Skill 系统：8 个 GitHub 开源内置预设 + 用户自定义扩展 + 只读 Skill 防改稿物理锁', async () => {
+    expect(BUILTIN_AGENT_SKILLS).toHaveLength(8);
 
     const customSkill: AgentSkillDefinition = {
       id: 'custom-clearing-audit',
@@ -593,10 +593,10 @@ describe('v0.18.0: Personal Vault Hybrid RAG, 3-way Auto Intent, 4-Layer Context
       systemPrompt: '【已激活自定义技能：🧾 清分合规审计改写】请在项目亮点中加入分账指令与资金划拨分离校验描述。',
     };
 
-    const merged = listAllAgentSkills([customSkill], ['one-page-compact']);
+    const merged = listAllAgentSkills([customSkill], ['tech-resume']);
     expect(merged.some((s) => s.id === 'custom-clearing-audit' && s.enabled)).toBe(true);
-    expect(merged.find((s) => s.id === 'one-page-compact')?.enabled).toBe(false);
-    expect(resolveEnabledAgentSkills([customSkill], ['one-page-compact'])).toHaveLength(7);
+    expect(merged.find((s) => s.id === 'tech-resume')?.enabled).toBe(false);
+    expect(resolveEnabledAgentSkills([customSkill], ['tech-resume'])).toHaveLength(8);
 
     const job = await createJob(TEST_USER_ID, {
       company: '通联清算',
@@ -627,10 +627,10 @@ describe('v0.18.0: Personal Vault Hybrid RAG, 3-way Auto Intent, 4-Layer Context
       userId: TEST_USER_ID,
       draftId: draft.id,
       userMessage: '/interview-prep 这些清分设计如果面试官深挖怎么回答？',
-      skillId: 'interview-defense',
+      skillId: 'interview-prep',
       model: STUB_MODEL,
     });
-    expect(prepRes.message.detectedIntent?.matchedSkillId).toBe('interview-defense');
+    expect(prepRes.message.detectedIntent?.matchedSkillId).toBe('interview-prep');
     expect(prepRes.message.detectedIntent?.policy).toBe('never_mutate');
     expect(prepRes.mutatedResume).toBe(false);
 

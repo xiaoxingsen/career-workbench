@@ -12,6 +12,7 @@ import {
   EVIDENCE_ATTRIBUTION_RULES,
   REWRITE_DEPTH_PRESETS,
   matchTrackDictionaries,
+  recommendPromptPackKeyForJob,
 } from './pm-rubric';
 import type {
   ContextMaterialItem,
@@ -166,6 +167,77 @@ export async function listPromptPacks(userId: string): Promise<PromptPackView[]>
 export async function getPromptPack(userId: string, idOrKey: string): Promise<PromptPackView | null> {
   const list = await listPromptPacks(userId);
   return list.find((p) => p.id === idOrKey || p.key === idOrKey) ?? null;
+}
+
+export { recommendPromptPackKeyForJob };
+
+const PROMPT_PACK_ALIASES: Array<{ key: string; patterns: RegExp }> = [
+  { key: 'pm_ai_eval', patterns: /(?:ai|agent|评测|护栏|badcase|大模型|智能体)/i },
+  { key: 'pm_b2b_abstract', patterns: /(?:b端|tob|供应链|痛点|抽象|复用|中台|erp|wms|tms|oms)/i },
+  { key: 'pm_ops_transition', patterns: /(?:场站|具身|机器人|业务转|现场证据|结算对账)/i },
+  { key: 'pm_xyz_concise', patterns: /(?:xyz|极简|高密度|一句话)/i },
+  { key: 'pm_senior_tradeoff', patterns: /(?:资深|专家|取舍|战略|减法)/i },
+  { key: 'pm_general_real', patterns: /(?:实干|去ai味|去\s*ai\s*味|star|结果前置|默认)/i },
+];
+
+export function findPromptPackByQuery(
+  packs: PromptPackView[],
+  query: string,
+): PromptPackView | undefined {
+  const clean = query.trim();
+  if (!clean) return undefined;
+  const lower = clean.toLowerCase();
+
+  const exact = packs.find(
+    (p) => p.id.toLowerCase() === lower || p.key.toLowerCase() === lower || p.name.toLowerCase() === lower,
+  );
+  if (exact) return exact;
+
+  const partial = packs.find((p) => p.name.toLowerCase().includes(lower));
+  if (partial) return partial;
+
+  for (const alias of PROMPT_PACK_ALIASES) {
+    if (alias.patterns.test(clean)) {
+      const hit = packs.find((p) => p.key === alias.key);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+export async function resolvePromptPackForDraftJob(
+  userId: string,
+  job: { title?: string; company?: string; jd?: string },
+  requestedPackId?: string,
+): Promise<{
+  pack: EffectivePromptPack;
+  autoMatched: boolean;
+  matchReason: string;
+  allPacks: PromptPackView[];
+}> {
+  const allPacks = await listPromptPacks(userId);
+  const cleanReq = (requestedPackId ?? '').trim();
+
+  if (cleanReq && cleanReq !== 'auto') {
+    const matched = findPromptPackByQuery(allPacks, cleanReq);
+    if (matched) {
+      return {
+        pack: toEffectivePromptPack(matched),
+        autoMatched: false,
+        matchReason: `已指定「${matched.name}」`,
+        allPacks,
+      };
+    }
+  }
+
+  const rec = recommendPromptPackKeyForJob(job);
+  const recPack = allPacks.find((p) => p.key === rec.packKey) ?? (await resolveEffectivePromptPack(userId));
+  return {
+    pack: toEffectivePromptPack(recPack),
+    autoMatched: true,
+    matchReason: rec.reason,
+    allPacks,
+  };
 }
 
 export async function resolveEffectivePromptPack(

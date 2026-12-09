@@ -50,10 +50,12 @@ import {
   resolveEnabledAgentSkills,
 } from '@/lib/career/optimizer/agent-skills';
 import { normalizeAgentSessionThreads } from '@/lib/career/optimizer/agent-threads';
+import { recommendPromptPackKeyForJob } from '@/lib/career/optimizer/pm-rubric';
 import {
   listAllSynthesisStrategies,
   resolveSynthesisStrategy,
 } from '@/lib/career/optimizer/synthesis-presets';
+import type { PromptPackView } from '@/lib/career/optimizer/types';
 import {
   formatCostCny,
   type CustomModelPricingOverride,
@@ -107,6 +109,9 @@ interface ResumeAgentPanelProps {
   onChangePinnedMaterialIds: (nextIds: string[]) => void;
   synthesisScaleId: SynthesisScaleId;
   onChangeSynthesisScaleId: (scaleId: SynthesisScaleId) => void;
+  promptPacks?: PromptPackView[];
+  promptPackId?: string;
+  onChangePromptPackId?: (packId: string) => void;
   scaleChangedPendingRecompose?: boolean;
   onDismissScalePrompt?: () => void;
   composing: boolean;
@@ -155,6 +160,9 @@ export function ResumeAgentPanel({
   onChangePinnedMaterialIds,
   synthesisScaleId,
   onChangeSynthesisScaleId,
+  promptPacks = [],
+  promptPackId = 'auto',
+  onChangePromptPackId,
   scaleChangedPendingRecompose = false,
   onDismissScalePrompt,
   composing,
@@ -235,7 +243,8 @@ export function ResumeAgentPanel({
   );
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [skillsExpanded, setSkillsExpanded] = useState(false);
+  const [activeSlashIdx, setActiveSlashIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [editingThreadTitle, setEditingThreadTitle] = useState('');
 
@@ -353,14 +362,55 @@ export function ResumeAgentPanel({
     );
   }, [allMaterials, matSearch]);
 
-  const slashSuggestions = useMemo(() => {
-    const trimmed = inputText.trimStart();
-    if (!trimmed.startsWith('/')) return [];
-    const token = trimmed.split(/\s/)[0].toLowerCase();
-    return enabledSkills.filter(
-      (s) => s.slash.toLowerCase().startsWith(token) || s.name.toLowerCase().includes(token.slice(1)),
+  const recommendedStyle = useMemo(
+    () =>
+      recommendPromptPackKeyForJob({
+        title: job?.title || draft.jobTitle,
+        company: job?.company || draft.company,
+        jd: job?.jd,
+      }),
+    [job?.title, job?.company, job?.jd, draft.jobTitle, draft.company],
+  );
+  const recommendedStyleKey = recommendedStyle.packKey;
+  const builtinPromptPacks = useMemo(
+    () => promptPacks.filter((p) => p.builtin),
+    [promptPacks],
+  );
+  const customPromptPacks = useMemo(
+    () => promptPacks.filter((p) => !p.builtin),
+    [promptPacks],
+  );
+  const recommendedPackName = useMemo(() => {
+    const matched = promptPacks.find(
+      (p) => p.key === recommendedStyleKey || p.id === recommendedStyleKey,
     );
-  }, [enabledSkills, inputText]);
+    return (matched?.name || recommendedStyleKey).replace(/^PM｜/, '').trim();
+  }, [promptPacks, recommendedStyleKey]);
+  const normalizedPromptPackValue = useMemo(() => {
+    if (!promptPackId || promptPackId === 'auto') return 'auto';
+    const matched = promptPacks.find((p) => p.key === promptPackId || p.id === promptPackId);
+    return matched ? matched.key : 'auto';
+  }, [promptPackId, promptPacks]);
+
+  const trimmedSlashHead = inputText.trimStart();
+  const isSlashTokenActive =
+    !slashDismissed &&
+    trimmedSlashHead.startsWith('/') &&
+    !/\s/.test(trimmedSlashHead);
+
+  const slashSuggestions = useMemo(() => {
+    if (!isSlashTokenActive) return [];
+    const q = trimmedSlashHead.slice(1).toLowerCase();
+    if (!q) return enabledSkills;
+    return enabledSkills.filter((s) => {
+      const hay = `${s.slash} ${s.name} ${s.shortLabel} ${s.description} ${s.sourceRepo || ''} ${s.triggerKeywords.join(' ')}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [enabledSkills, isSlashTokenActive, trimmedSlashHead]);
+
+  useEffect(() => {
+    setActiveSlashIdx(0);
+  }, [trimmedSlashHead, isSlashTokenActive]);
 
   const toggleDrawer = (key: Exclude<ActiveDrawer, 'none'>) => {
     setActiveDrawer((prev) => (prev === key ? 'none' : key));
@@ -478,22 +528,10 @@ export function ResumeAgentPanel({
     }
   };
 
-  const triggerSkillQuick = (skill: AgentSkillDefinition) => {
-    if (isBusy) return;
+  const selectSlashSkill = (skill: AgentSkillDefinition) => {
     setSelectedSkillId(skill.id);
-    if (skill.executionPolicy === 'read_only' || skill.executionPolicy === 'propose_first') {
-      if (!inputText.trim() && pendingAttachments.length === 0) {
-        void onSendAgentMessage(`${skill.slash} 请运行「${skill.name}」`, {
-          skillId: skill.id,
-          ...(activeThreadId ? { threadId: activeThreadId } : {}),
-        });
-        setSelectedSkillId(null);
-        return;
-      }
-    }
-    if (!inputText.trim()) {
-      setInputText(`${skill.slash} `);
-    }
+    setInputText(`${skill.slash} `);
+    setSlashDismissed(true);
     inputRef.current?.focus();
   };
 
@@ -725,6 +763,40 @@ export function ResumeAgentPanel({
               <SlidersHorizontal className="h-3 w-3" />
               自定义
             </button>
+          </div>
+
+          {/* Per-Job PM Writing Style Selector */}
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="shrink-0 text-[10px] font-medium text-muted-foreground">PM 文风</span>
+            <select
+              value={normalizedPromptPackValue}
+              disabled={isBusy || !onChangePromptPackId}
+              onChange={(e) => onChangePromptPackId?.(e.target.value)}
+              aria-label="选择当前岗位 PM 文风"
+              title={`当前文风推荐依据：${recommendedStyle.reason}`}
+              className="h-6 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground outline-none focus:border-brand"
+            >
+              <option value="auto">✨ 自动按JD（{recommendedPackName}）</option>
+              {builtinPromptPacks.length > 0 && (
+                <optgroup label="6 套内置 PM 文风">
+                  {builtinPromptPacks.map((pack) => (
+                    <option key={pack.id} value={pack.key}>
+                      {pack.name.replace(/^PM｜/, '')}
+                      {pack.key === recommendedStyleKey ? '（JD 推荐）' : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {customPromptPacks.length > 0 && (
+                <optgroup label="自定义提示词包">
+                  {customPromptPacks.map((pack) => (
+                    <option key={pack.id} value={pack.key}>
+                      {pack.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
           </div>
 
           {scaleChangedPendingRecompose && (
@@ -1598,7 +1670,7 @@ export function ResumeAgentPanel({
           }}
         />
 
-        {/* Compact Bottom Composer (Collapsible Skills + Multimodal Drop/Paste + Resizable Input) */}
+        {/* Compact Bottom Composer (Slash Command Skills + Multimodal Drop/Paste + Resizable Input) */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -1610,62 +1682,6 @@ export function ResumeAgentPanel({
             dragActive ? 'bg-sky-50/80 dark:bg-sky-950/30' : 'bg-muted/15'
           }`}
         >
-          {/* Compact Single-Row Skills Bar */}
-          <div className="flex items-center justify-between gap-2 text-[11px]">
-            <div className="cw-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto pb-0.5">
-              <button
-                type="button"
-                onClick={() => setSkillsExpanded((v) => !v)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-muted"
-                title="展开或收起全部技能简介"
-              >
-                <Zap className="h-3 w-3 text-amber-500" />
-                技能
-              </button>
-              {enabledSkills.map((sk) => {
-                const isPicked = selectedSkillId === sk.id;
-                return (
-                  <button
-                    key={sk.id}
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => triggerSkillQuick(sk)}
-                    title={`${sk.slash} · ${sk.description}`}
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] transition cursor-pointer ${
-                      isPicked
-                        ? 'border-brand bg-brand text-brand-foreground'
-                        : 'border-border bg-background text-foreground/85 hover:border-foreground/30'
-                    }`}
-                  >
-                    <span>{sk.icon}</span>
-                    <span>{sk.shortLabel}</span>
-                  </button>
-                );
-              })}
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowSkillManager((v) => !v)}
-              className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-brand hover:underline"
-              title="管理或新建自定义 Agent 技能"
-            >
-              <Settings2 className="h-3 w-3" />
-              管理
-            </button>
-          </div>
-
-          {skillsExpanded && !showSkillManager && (
-            <div className="cw-scroll max-h-28 space-y-1 overflow-y-auto rounded-lg border border-border bg-background p-2 text-[11px]">
-              {enabledSkills.map((sk) => (
-                <div key={sk.id} className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-foreground">
-                    {sk.icon} {sk.name} <code className="text-[10px] text-muted-foreground">{sk.slash}</code>
-                  </span>
-                  <span className="truncate text-muted-foreground">{sk.description}</span>
-                </div>
-              ))}
-            </div>
-          )}
 
           {/* Custom Skill Manager Panel */}
           {showSkillManager && (
@@ -1683,9 +1699,16 @@ export function ResumeAgentPanel({
                     className="flex items-center justify-between gap-2 rounded border border-border/70 px-2 py-1"
                   >
                     <div className="min-w-0">
-                      <div className="truncate font-medium">
-                        {sk.icon} {sk.name}{' '}
+                      <div className="flex items-center gap-1.5 truncate font-medium">
+                        <span>
+                          {sk.icon} {sk.name}
+                        </span>
                         <span className="text-[10px] text-muted-foreground">{sk.slash}</span>
+                        {sk.sourceRepo && (
+                          <span className="rounded bg-muted px-1 py-0.2 text-[9px] font-normal text-muted-foreground">
+                            {sk.sourceRepo}
+                          </span>
+                        )}
                       </div>
                       <div className="truncate text-[10px] text-muted-foreground">{sk.description}</div>
                     </div>
@@ -1838,25 +1861,74 @@ export function ResumeAgentPanel({
             </div>
           )}
 
-          {/* Floating Slash Skill Picker */}
-          {slashSuggestions.length > 0 && !isBusy && (
-            <div className="cw-scroll max-h-36 space-y-1 overflow-y-auto rounded-lg border border-border bg-background p-1.5 shadow-md">
-              {slashSuggestions.map((sk) => (
+          {/* Floating Slash Command Skill Palette (Triggered by typing /) */}
+          {isSlashTokenActive && !isBusy && (
+            <div className="cw-scroll max-h-60 overflow-y-auto rounded-lg border border-border bg-background p-1.5 shadow-lg">
+              <div className="mb-1 flex items-center justify-between gap-2 border-b border-border/70 px-1.5 pb-1 text-[10px] text-muted-foreground">
+                <span>GitHub 开源简历技能 · ↑↓ 选择 · Enter 插入 · Esc 关闭</span>
                 <button
-                  key={sk.id}
                   type="button"
                   onClick={() => {
-                    setSelectedSkillId(sk.id);
-                    setInputText(`${sk.slash} `);
+                    setShowSkillManager((v) => !v);
+                    setSlashDismissed(true);
                   }}
-                  className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-xs hover:bg-muted"
+                  className="inline-flex items-center gap-0.5 font-medium text-brand hover:underline"
                 >
-                  <span className="font-medium text-foreground">
-                    {sk.icon} {sk.slash} · {sk.name}
-                  </span>
-                  <span className="truncate text-[10px] text-muted-foreground">{sk.description}</span>
+                  <Settings2 className="h-2.5 w-2.5" />
+                  管理/新建技能
                 </button>
-              ))}
+              </div>
+              {slashSuggestions.length === 0 ? (
+                <div className="px-2 py-2 text-[11px] text-muted-foreground">
+                  未匹配到技能，可直接删除 `/` 提问或点击右上角「管理/新建技能」。
+                </div>
+              ) : (
+                <div className="space-y-0.5">
+                  {slashSuggestions.map((sk, idx) => {
+                    const isActive = idx === Math.min(activeSlashIdx, slashSuggestions.length - 1);
+                    const policyLabel =
+                      sk.executionPolicy === 'read_only'
+                        ? '只读分析'
+                        : sk.executionPolicy === 'propose_first'
+                          ? '先出建议'
+                          : '直改简历';
+                    return (
+                      <button
+                        key={sk.id}
+                        type="button"
+                        onMouseEnter={() => setActiveSlashIdx(idx)}
+                        onClick={() => selectSlashSkill(sk)}
+                        className={`flex w-full flex-col gap-0.5 rounded px-2 py-1.5 text-left text-xs transition ${
+                          isActive ? 'bg-brand/10 ring-1 ring-brand/30' : 'hover:bg-muted'
+                        }`}
+                      >
+                        <div className="flex w-full items-center justify-between gap-2">
+                          <span className="truncate font-medium text-foreground">
+                            {sk.icon}{' '}
+                            <code className="rounded bg-muted px-1 py-0.2 text-[11px] font-semibold text-foreground">
+                              {sk.slash}
+                            </code>{' '}
+                            {sk.name}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {sk.sourceRepo && (
+                              <span className="hidden max-w-[165px] truncate rounded bg-muted px-1.5 py-0.5 text-[9px] text-muted-foreground sm:inline">
+                                {sk.sourceRepo}
+                              </span>
+                            )}
+                            <span className="rounded border border-border px-1 py-0.5 text-[9px] text-muted-foreground">
+                              {policyLabel}
+                            </span>
+                          </div>
+                        </div>
+                        <span className="truncate text-[10px] text-muted-foreground">
+                          {sk.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -1877,9 +1949,40 @@ export function ResumeAgentPanel({
           <textarea
             ref={inputRef}
             value={inputText}
-            onChange={(e) => setInputText(e.target.value)}
+            onChange={(e) => {
+              setInputText(e.target.value);
+              setSlashDismissed(false);
+            }}
             onPaste={handlePaste}
             onKeyDown={(e) => {
+              if (isSlashTokenActive && slashSuggestions.length > 0 && !isBusy) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setActiveSlashIdx((prev) => (prev + 1) % slashSuggestions.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setActiveSlashIdx(
+                    (prev) => (prev - 1 + slashSuggestions.length) % slashSuggestions.length,
+                  );
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setSlashDismissed(true);
+                  return;
+                }
+                if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                  e.preventDefault();
+                  const picked =
+                    slashSuggestions[Math.min(activeSlashIdx, slashSuggestions.length - 1)];
+                  if (picked) {
+                    selectSlashSkill(picked);
+                  }
+                  return;
+                }
+              }
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 void handleSubmit();
@@ -1889,7 +1992,7 @@ export function ResumeAgentPanel({
             placeholder={
               dragActive
                 ? '松开即可添加图片…'
-                : '追问出处、修改某段，或 Ctrl+V 粘贴/拖入 JD 或简历截图（上方横条可拖拽拉高输入框）…'
+                : '输入问题或指令，键入 / 查看全部 GitHub 开源技能，或 Ctrl+V 粘贴 JD/简历截图…'
             }
             className="cw-scroll w-full resize-none rounded-lg border border-border bg-background p-2 text-xs text-foreground outline-none focus:border-brand"
           />
@@ -1931,14 +2034,14 @@ export function ResumeAgentPanel({
                 type="button"
                 disabled={isBusy}
                 onClick={() =>
-                  void onSendAgentMessage('/jd-gap 帮我诊断下当前简历对照这份JD还有哪些短板？', {
-                    skillId: 'jd-diagnosis',
+                  void onSendAgentMessage('/ats-audit 帮我对比 JD 做一次 ATS 关键词体检和短板诊断', {
+                    skillId: 'ats-audit',
                     ...(activeThreadId ? { threadId: activeThreadId } : {}),
                   })
                 }
                 className="rounded border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
               >
-                🎯 JD诊断
+                🎯 ATS体检
               </button>
             </div>
 

@@ -44,7 +44,13 @@ import {
 import { recordAiTrace } from './ai-trace-log';
 import { readMaterialsDeepDetail, searchMaterialsInPool, type MaterialPoolSearchHit } from './context';
 import { assembleManagedAgentContext } from './context-manager';
-import { buildHolisticWritingStylePrompt, resolveEffectivePromptPack } from './prompts';
+import {
+  buildHolisticWritingStylePrompt,
+  findPromptPackByQuery,
+  recommendPromptPackKeyForJob,
+  resolvePromptPackForDraftJob,
+  toEffectivePromptPack,
+} from './prompts';
 import {
   cleanBulletText,
   parseJsonObjectRobust,
@@ -80,6 +86,7 @@ export interface RunResumeAgentTurnInput {
   disabledSkillIds?: string[];
   embeddingConfig?: EmbeddingConfig;
   synthesisScaleId?: SynthesisScaleId;
+  promptPackId?: string;
   customSynthesisStrategy?: SynthesisStrategyDefinition;
   customSynthesisStrategies?: SynthesisStrategyDefinition[];
   pinnedMaterialIds?: string[];
@@ -762,6 +769,20 @@ export async function runResumeAgentTurn(
     input.synthesisScaleId ?? prevSession?.synthesisScaleId ?? currentDraft.overrides.holisticPlan?.synthesisScaleId,
     allCustomStrategies,
   );
+  let activePromptPackPref =
+    input.promptPackId ??
+    prevSession?.promptPackId ??
+    currentDraft.overrides.initialContext?.promptPackId ??
+    'auto';
+  const initialPackRes = await resolvePromptPackForDraftJob(
+    input.userId,
+    job,
+    activePromptPackPref,
+  );
+  const allPromptPacks = initialPackRes.allPacks;
+  let activePack = initialPackRes.pack;
+  let activePackAuto = initialPackRes.autoMatched;
+  let promptPackChanged = false;
   let pinnedMaterialIds = [...(input.pinnedMaterialIds ?? prevSession?.pinnedMaterialIds ?? [])];
 
   const liveSections = cloneSections((liveResume.sections ?? []) as unknown[]);
@@ -870,6 +891,7 @@ export async function runResumeAgentTurn(
   }): ResumeAgentSession => {
     const baseSession: ResumeAgentSession = {
       synthesisScaleId: activeStrategy.id,
+      promptPackId: activePromptPackPref,
       pinnedMaterialIds,
       ...(opts.activeSnapshotId ? { activeSnapshotId: opts.activeSnapshotId } : {}),
       ...(normalizedThreads.threads.length > 0 ? { threads: normalizedThreads.threads } : {}),
@@ -1039,9 +1061,8 @@ export async function runResumeAgentTurn(
     };
   }
 
-  const pack = await resolveEffectivePromptPack(input.userId);
   let guardPrompt = buildHolisticWritingStylePrompt(
-    pack.writingGuard,
+    activePack.writingGuard,
     activeStrategy.id,
     activeStrategy.ignoreOriginalBullets,
   );
@@ -1094,10 +1115,15 @@ export async function runResumeAgentTurn(
               : `【自动意图识别结果：${detectedIntent.label} · 精准改稿模式】如用户需要新素材/调尺度，先调用 reselect_materials / update_studio_settings；再输出 action="patch_resume"，只修改目标部分（targetScopes=${JSON.stringify(detectedIntent.targetScopes ?? [])}，targetIndex=${detectedIntent.targetIndex ?? '未指定'}），其他段落保持不动！`;
 
     const availableScalesDesc = allStrategies.map((s) => `${s.id}(${s.name})`).join('、');
+    const availablePacksDesc = [
+      'auto(按JD自动匹配)',
+      ...allPromptPacks.map((p) => `${p.key}(${p.name})`),
+    ].join('、');
 
     const prompt = [
       `你是「${job.company} · ${job.title}」的专属简历定制 Agent，正在与候选人进行多轮交互。`,
       guardPrompt,
+      `【当前岗位 PM 文风：${activePack.name}${activePackAuto ? '（按JD自动匹配）' : ''}】\n可选文风：${availablePacksDesc}\n${activePack.effectiveStages.rewrite}`,
       modeRule,
       activeSkill ? activeSkill.systemPrompt : '',
       `当前拼接尺度：【${activeStrategy.name}】（id=${activeStrategy.id}；可选尺度：${availableScalesDesc}；当前必用锁材数：${pinnedMaterialIds.length}）\n${activeStrategy.workPolicyPrompt}\n${activeStrategy.projectPolicyPrompt}`,
@@ -1106,7 +1132,7 @@ export async function runResumeAgentTurn(
         ? [
             '你每一轮必须只输出一个合法 JSON 对象，可在以下动作中选择：',
             '1) 调用工具深入查个人资料库，或主动调整工作台设置/重选素材（不再死锁初次选择的8个素材）：',
-            '   - 调整工作台设置（改拼接尺度/解锁或增删必用素材/换简历模板）：{"action":"tool_call","tool":"update_studio_settings","args":{"synthesisScaleId":"可选如reconstruct/graft/faithful","pinnedMaterialsAction":"keep|clear|replace|add|remove","materialIds":["可选素材id或标题"],"template":"可选模板id或中文名"},"reason":"说明要调整的设置"}',
+            '   - 调整工作台设置（改拼接尺度/切换PM文风/解锁或增删必用素材/换简历模板）：{"action":"tool_call","tool":"update_studio_settings","args":{"synthesisScaleId":"可选如reconstruct/graft/faithful","promptPackId":"可选如auto或pm_ai_eval/pm_b2b_abstract/pm_ops_transition/pm_xyz_concise/pm_senior_tradeoff/pm_general_real","pinnedMaterialsAction":"keep|clear|replace|add|remove","materialIds":["可选素材id或标题"],"template":"可选模板id或中文名"},"reason":"说明要调整的设置"}',
             '   - 按新要求脱离旧素材重新筛选全库素材（默认清空旧必用锁材并替换当前参考素材清单）：{"action":"tool_call","tool":"reselect_materials","args":{"query":"检索关键词","count":6,"positioning":"","excludeIds":[],"pinSelected":false,"clearOldPins":true,"replaceActiveList":true},"reason":"说明为什么重选这批素材"}',
             '   - RAG 换词深检切片：{"action":"tool_call","tool":"rag_search_chunks","args":{"query":"搜索关键词"},"reason":"说明检索原因"}',
             '   - 展开某篇文档相邻切片：{"action":"tool_call","tool":"rag_expand_doc","args":{"sourceId":"文档或素材id"},"reason":"说明展开哪篇原文"}',
@@ -1226,11 +1252,45 @@ export async function runResumeAgentTurn(
           if (foundScale) {
             activeStrategy = foundScale;
             guardPrompt = buildHolisticWritingStylePrompt(
-              pack.writingGuard,
+              activePack.writingGuard,
               activeStrategy.id,
               activeStrategy.ignoreOriginalBullets,
             );
             changes.push(`拼接尺度 → ${foundScale.name.replace('（推荐）', '')}`);
+          }
+        }
+
+        const rawPack = typeof args.promptPackId === 'string' ? args.promptPackId.trim() : '';
+        if (rawPack) {
+          if (rawPack.toLowerCase() === 'auto') {
+            activePromptPackPref = 'auto';
+            const rec = recommendPromptPackKeyForJob(job);
+            const recView = allPromptPacks.find((p) => p.key === rec.packKey);
+            if (recView) {
+              activePack = toEffectivePromptPack(recView);
+              activePackAuto = true;
+              promptPackChanged = true;
+              guardPrompt = buildHolisticWritingStylePrompt(
+                activePack.writingGuard,
+                activeStrategy.id,
+                activeStrategy.ignoreOriginalBullets,
+              );
+              changes.push(`PM 文风 → 自动按JD(${activePack.name})`);
+            }
+          } else {
+            const foundPack = findPromptPackByQuery(allPromptPacks, rawPack);
+            if (foundPack) {
+              activePromptPackPref = foundPack.key;
+              activePack = toEffectivePromptPack(foundPack);
+              activePackAuto = false;
+              promptPackChanged = true;
+              guardPrompt = buildHolisticWritingStylePrompt(
+                activePack.writingGuard,
+                activeStrategy.id,
+                activeStrategy.ignoreOriginalBullets,
+              );
+              changes.push(`PM 文风 → ${foundPack.name}`);
+            }
           }
         }
 
@@ -1288,6 +1348,7 @@ export async function runResumeAgentTurn(
 
         await updateDraftAgentPrefs(input.userId, currentDraft.id, {
           synthesisScaleId: activeStrategy.id,
+          promptPackId: activePromptPackPref,
           pinnedMaterialIds,
         });
 
@@ -1405,6 +1466,7 @@ export async function runResumeAgentTurn(
 
         await updateDraftAgentPrefs(input.userId, currentDraft.id, {
           synthesisScaleId: activeStrategy.id,
+          promptPackId: activePromptPackPref,
           pinnedMaterialIds,
         });
 
@@ -1678,9 +1740,16 @@ export async function runResumeAgentTurn(
       currentDraft.id,
       nextSession,
       selectedMaterialsReplaced
-        ? { selectedMaterials: activeSelectedMaterials, synthesisScaleId: activeStrategy.id }
-        : settingsChanged.length > 0
-          ? { synthesisScaleId: activeStrategy.id }
+        ? {
+            selectedMaterials: activeSelectedMaterials,
+            synthesisScaleId: activeStrategy.id,
+            ...(promptPackChanged ? { promptPackId: activePack.key, promptPackName: activePack.name } : {}),
+          }
+        : settingsChanged.length > 0 || promptPackChanged
+          ? {
+              synthesisScaleId: activeStrategy.id,
+              ...(promptPackChanged ? { promptPackId: activePack.key, promptPackName: activePack.name } : {}),
+            }
           : undefined,
     );
     if (templateSwitched) {
@@ -1801,10 +1870,12 @@ export async function runResumeAgentTurn(
   const nextPlan: HolisticPlanSnapshot = {
     generatedAt: existingPlan?.generatedAt ?? nowIso,
     usedModel: true,
-    strategySummary: existingPlan?.strategySummary ?? [`按「${activeStrategy.name}」局部微调定制`],
+    strategySummary: existingPlan?.strategySummary ?? [`按「${activeStrategy.name} · ${activePack.name}」局部微调定制`],
     selectedMaterials: Array.from(mergedSelectedMap.values()),
     metricsToVerify: patchApplied.nextMetrics,
     synthesisScaleId: activeStrategy.id,
+    promptPackId: activePack.key,
+    promptPackName: activePack.name,
     provenance: patchApplied.nextProvenance,
     followUpSuggestions,
     ...(aggregatedTelemetry ? { telemetry: aggregatedTelemetry } : {}),

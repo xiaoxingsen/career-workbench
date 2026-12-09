@@ -391,3 +391,179 @@ export function matchTrackDictionaries(queryText: string, directionKey?: string)
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, 2).map((s) => s.entry);
 }
+
+const STYLE_JD_RULES: Array<{
+  packKey: string;
+  label: string;
+  keywords: string[];
+}> = [
+  {
+    packKey: 'pm_ai_eval',
+    label: 'AI / Agent 评测闭环与护栏',
+    keywords: [
+      'ai',
+      'llm',
+      '大模型',
+      'agent',
+      '智能体',
+      'rag',
+      '评测',
+      'badcase',
+      'prompt',
+      'fde',
+      '多模态',
+      'aigc',
+      '算法产品',
+      '知识库',
+      '工作流编排',
+      'copilot',
+      'langchain',
+      'dify',
+    ],
+  },
+  {
+    packKey: 'pm_ops_transition',
+    label: '业务/场站转产品与具身',
+    keywords: [
+      '具身',
+      '机器人',
+      '机械臂',
+      'vla',
+      '场站',
+      '园区',
+      '产线',
+      '现场交付',
+      '现场实施',
+      '结算对账',
+      '稽核',
+      '一线业务',
+      '售后转',
+      '业务转',
+      'poc',
+      'sim2real',
+      '遥操作',
+    ],
+  },
+  {
+    packKey: 'pm_b2b_abstract',
+    label: 'B 端 / 供应链痛点抽象与复用',
+    keywords: [
+      'b端',
+      'to b',
+      'tob',
+      'saas',
+      'erp',
+      'wms',
+      'tms',
+      'oms',
+      'bms',
+      '供应链',
+      '物流',
+      '中台',
+      '清分',
+      '结算',
+      '财务',
+      '权限',
+      '状态机',
+      '计价',
+      '履约',
+      '调度',
+      '仓储',
+      '台账',
+      '账单',
+      'saas系统',
+    ],
+  },
+  {
+    packKey: 'pm_senior_tradeoff',
+    label: '资深视角取舍与战略减法',
+    keywords: [
+      '总监',
+      '专家',
+      '负责人',
+      '首席',
+      '高级产品',
+      '资深产品',
+      'p7',
+      'p8',
+      '战略',
+      '商业化',
+      '从0到1',
+      '0-1',
+      '产品架构',
+      '复杂取舍',
+    ],
+  },
+  {
+    packKey: 'pm_xyz_concise',
+    label: '极简高密度 Google X-Y-Z',
+    keywords: [
+      '外企',
+      'english',
+      'global',
+      '出海',
+      '国际化',
+      'c端',
+      'toc',
+      '增长',
+      '用户产品',
+      'ab test',
+      '留存',
+      '转化率',
+      '海外',
+    ],
+  },
+];
+
+/**
+ * Pure deterministic matcher recommending one of the 6 built-in PM prompt packs
+ * for a target job based on title (+3 per hit) and JD (+1 per hit). Safe for both server and browser bundles.
+ */
+export function recommendPromptPackKeyForJob(job: {
+  title?: string;
+  company?: string;
+  jd?: string;
+}): { packKey: string; reason: string } {
+  const titleLower = `${job.title ?? ''} ${job.company ?? ''}`.toLowerCase();
+  const jdLower = (job.jd ?? '').toLowerCase();
+
+  let bestPackKey = 'pm_general_real';
+  let bestScore = 0;
+  let bestHits: string[] = [];
+
+  for (const rule of STYLE_JD_RULES) {
+    let score = 0;
+    const matchedKeywords: string[] = [];
+    for (const kw of rule.keywords) {
+      let hit = false;
+      if (titleLower.includes(kw)) {
+        score += 3;
+        hit = true;
+      }
+      if (jdLower.includes(kw)) {
+        score += 1;
+        hit = true;
+      }
+      if (hit) matchedKeywords.push(kw);
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestPackKey = rule.packKey;
+      bestHits = matchedKeywords;
+    }
+  }
+
+  if (bestScore < 2) {
+    return {
+      packKey: 'pm_general_real',
+      reason: '通用岗位默认采用「实干去 AI 味（结果前置 STAR）」',
+    };
+  }
+
+  const matchedLabel =
+    STYLE_JD_RULES.find((r) => r.packKey === bestPackKey)?.label ?? bestPackKey;
+  return {
+    packKey: bestPackKey,
+    reason: `命中「${bestHits.slice(0, 3).join(' / ')}」→ ${matchedLabel}`,
+  };
+}
